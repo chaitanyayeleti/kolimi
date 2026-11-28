@@ -45,6 +45,7 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
+              - 'supply-chain/**'
               - '.cargo/**'
               - '.github/workflows/**'
             desktop_app:
