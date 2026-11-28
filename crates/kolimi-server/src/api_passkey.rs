@@ -322,7 +322,7 @@ pub async fn login_begin(
 ) -> Response {
     // Key the lockout on (account, source) so one client cannot lock an
     // account out for everyone.
-    let lockout_key = format!("passkey:{}:{}", req.username, ip);
+    let lockout_key = format!("passkey:{}:{}", req.username.to_lowercase(), ip);
     if state.lockout.check(&lockout_key).is_some() {
         return too_many();
     }
@@ -368,7 +368,7 @@ pub async fn login_finish(
         .get(axum::http::header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let lockout_key = format!("passkey:{}:{}", req.username, ip);
+    let lockout_key = format!("passkey:{}:{}", req.username.to_lowercase(), ip);
     if state.lockout.check(&lockout_key).is_some() {
         return too_many();
     }

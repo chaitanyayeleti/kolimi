@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use axum::http::Method;
+use percent_encoding::percent_decode_str;
 
 /// Scopes accepted by the API.
 pub const VALID_SCOPES: &[&str] = &[
@@ -165,10 +166,56 @@ fn safe_method(method: &Method) -> bool {
     )
 }
 
+/// Canonicalizes an HTTP request path for security checks.
+///
+/// Decodes each slash-separated segment once and rejects malformed UTF-8,
+/// encoded path separators (`%2F`, `%5C`), backslashes, NUL/control bytes,
+/// and dot segments (`.`, `..`). Collapses repeated slashes and trims trailing
+/// slashes (preserving `"/"`). Returns `None` on malformed input so callers
+/// fail closed.
+pub(crate) fn normalize_path(raw: &str) -> Option<String> {
+    if !raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let decoded = percent_decode_str(seg).decode_utf8().ok()?;
+        if decoded.is_empty()
+            || decoded == "."
+            || decoded == ".."
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.bytes().any(|b| b == 0 || b.is_ascii_control())
+        {
+            return None;
+        }
+        segments.push(decoded.into_owned());
+    }
+    if segments.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", segments.join("/")))
+    }
+}
+
+fn has_path_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
 /// Whether a scoped token may call `path` with `method`.
 ///
 /// Deny-by-default: anything not listed needs `*`.
 pub fn authorize_scope(method: &Method, path: &str, scopes: &ScopeSet) -> bool {
+    let Some(path) = normalize_path(path) else {
+        return false;
+    };
+    let path = path.as_str();
     if scopes.is_full() {
         return true;
     }
@@ -194,19 +241,19 @@ pub fn authorize_scope(method: &Method, path: &str, scopes: &ScopeSet) -> bool {
 
     // WebDAV. Calendar/address-book trees get their own scope; principal and
     // well-known discovery is shared by every DAV client.
-    if path == "/dav" || path == "/dav/" {
+    if path == "/dav" {
         return !write && scopes.any_dav_read();
     }
-    if path.starts_with("/dav/calendars") {
+    if has_path_prefix(path, "/dav/calendars") {
         return scopes.calendar(write);
     }
-    if path.starts_with("/dav/addressbooks") {
+    if has_path_prefix(path, "/dav/addressbooks") {
         return scopes.contacts(write);
     }
-    if path.starts_with("/dav/principals") {
+    if has_path_prefix(path, "/dav/principals") {
         return !write && scopes.any_dav_read();
     }
-    if path == "/dav" || path.starts_with("/dav/") {
+    if path.starts_with("/dav/") {
         return scopes.files(write);
     }
     if path == "/.well-known/caldav" {
@@ -229,13 +276,19 @@ pub fn authorize_scope(method: &Method, path: &str, scopes: &ScopeSet) -> bool {
         return true;
     }
 
+    if path == "/api/files/key" {
+        if !write {
+            return scopes.files(false) || scopes.sync();
+        }
+        return method == Method::PUT && (scopes.files(true) || scopes.sync());
+    }
+
     if path == "/api/browse"
         || path == "/api/search"
         || path == "/api/preview"
         || path == "/api/files/info"
         || path == "/api/files/manifest"
-        || path.starts_with("/api/files/key")
-        || path.starts_with("/api/files/share-key")
+        || has_path_prefix(path, "/api/files/share-key")
     {
         return !write && (scopes.files(false) || scopes.sync());
     }
@@ -246,17 +299,17 @@ pub fn authorize_scope(method: &Method, path: &str, scopes: &ScopeSet) -> bool {
         return write && (scopes.files(true) || scopes.sync());
     }
 
-    if path.starts_with("/api/chunks") {
+    if has_path_prefix(path, "/api/chunks") {
         return if write {
             scopes.files(true) || scopes.sync()
         } else {
             scopes.files(false) || scopes.sync()
         };
     }
-    if path.starts_with("/api/sync") {
+    if has_path_prefix(path, "/api/sync") {
         return !write && (scopes.files(false) || scopes.sync());
     }
-    if path.starts_with("/api/trash") || path.starts_with("/api/versions") {
+    if has_path_prefix(path, "/api/trash") || has_path_prefix(path, "/api/versions") {
         return if write {
             scopes.files(true) || scopes.sync()
         } else {
@@ -267,10 +320,10 @@ pub fn authorize_scope(method: &Method, path: &str, scopes: &ScopeSet) -> bool {
     // Encryption/keyring/MLS and share metadata are all part of the sync
     // transport. Sharing itself is allowed so a sync client can maintain the
     // MLS groups that govern encrypted shared folders.
-    if path.starts_with("/api/e2ee") || path.starts_with("/api/mls") {
+    if has_path_prefix(path, "/api/e2ee") || has_path_prefix(path, "/api/mls") {
         return scopes.sync();
     }
-    if path.starts_with("/api/shares") || path.starts_with("/api/groups") {
+    if has_path_prefix(path, "/api/shares") || has_path_prefix(path, "/api/groups") {
         return scopes.sync();
     }
 
@@ -397,5 +450,50 @@ mod tests {
             "/api/me/app-passwords/3",
             &calendar
         ));
+    }
+
+    #[test]
+    fn encoded_paths_and_file_key_writes_respect_scopes() {
+        let files_read = set(&["files:read"]);
+        let files_write = set(&["files:write"]);
+        let sync = set(&["sync"]);
+
+        // Percent-encoded WebDAV routes must not bypass calendar/addressbook checks.
+        assert!(!authorize_scope(
+            &Method::from_bytes(b"PROPFIND").unwrap(),
+            "/dav/%63alendars/alice/",
+            &files_write
+        ));
+        assert!(!authorize_scope(
+            &Method::GET,
+            "/dav/%61ddressbooks/alice/",
+            &files_write
+        ));
+        assert!(!authorize_scope(
+            &Method::GET,
+            "/dav/calendars%2falice/",
+            &files_write
+        ));
+        assert!(!authorize_scope(&Method::GET, "/%61pi/users", &sync));
+        assert!(!authorize_scope(
+            &Method::GET,
+            "/api/../api/browse",
+            &files_read
+        ));
+
+        // PUT /api/files/key is allowed for files:write and sync, denied for read-only.
+        assert!(authorize_scope(&Method::GET, "/api/files/key", &files_read));
+        assert!(!authorize_scope(
+            &Method::PUT,
+            "/api/files/key",
+            &files_read
+        ));
+        assert!(authorize_scope(
+            &Method::PUT,
+            "/api/files/key",
+            &files_write
+        ));
+        assert!(authorize_scope(&Method::PUT, "/api/files/key", &sync));
+        assert!(!authorize_scope(&Method::DELETE, "/api/files/key", &sync));
     }
 }

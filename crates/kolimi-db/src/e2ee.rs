@@ -372,6 +372,33 @@ impl Db {
         Ok(result.rows_affected())
     }
 
+    /// Removes the share keys for `(node_id, recipient_id)` only if no other
+    /// direct user share or group share via membership still covers `node_id`.
+    pub async fn delete_share_keys_if_unshared(
+        &self,
+        node_id: i64,
+        recipient_id: i64,
+    ) -> Result<u64, DbError> {
+        let result = sqlx::query(
+            "DELETE FROM e2ee_share_keys
+             WHERE node_id = ?1 AND recipient_id = ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM shares s
+                   WHERE s.node_id = ?1
+                     AND ((s.kind = 'user' AND s.recipient_user_id = ?2)
+                          OR (s.kind = 'group'
+                              AND s.recipient_group_id IN (
+                                  SELECT group_id FROM group_members WHERE user_id = ?2
+                              )))
+               )",
+        )
+        .bind(node_id)
+        .bind(recipient_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Removes every wrapped key for a node (e.g. a revoked group share).
     pub async fn delete_share_keys_for_node(&self, node_id: i64) -> Result<u64, DbError> {
         let result = sqlx::query("DELETE FROM e2ee_share_keys WHERE node_id = ?")
@@ -382,7 +409,7 @@ impl Db {
     }
 
     /// Removes a member's wrapped keys for every node shared to a group
-    /// (called when the member leaves the group).
+    /// unless the user still holds another share covering the node.
     pub async fn delete_share_keys_for_group_member(
         &self,
         group_id: i64,
@@ -390,10 +417,20 @@ impl Db {
     ) -> Result<u64, DbError> {
         let result = sqlx::query(
             "DELETE FROM e2ee_share_keys
-             WHERE recipient_id = ?
+             WHERE recipient_id = ?1
                AND node_id IN (
                    SELECT node_id FROM shares
-                   WHERE kind = 'group' AND recipient_group_id = ?
+                   WHERE kind = 'group' AND recipient_group_id = ?2
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM shares s
+                   WHERE s.node_id = e2ee_share_keys.node_id
+                     AND ((s.kind = 'user' AND s.recipient_user_id = ?1)
+                          OR (s.kind = 'group'
+                              AND s.recipient_group_id != ?2
+                              AND s.recipient_group_id IN (
+                                  SELECT group_id FROM group_members WHERE user_id = ?1
+                              )))
                )",
         )
         .bind(user_id)

@@ -2158,7 +2158,8 @@ textarea:focus {
   margin: 0.5rem 0 1rem;
 }
 
-.totp-enroll .qr svg {
+.totp-enroll .qr svg,
+.totp-enroll .qr img {
   background: #fff;
   padding: 8px;
   border-radius: 8px;
@@ -2522,7 +2523,8 @@ textarea:focus {
   border-radius: 10px;
 }
 
-.qr svg {
+.qr svg,
+.qr img {
   display: block;
   width: 180px;
   height: 180px;

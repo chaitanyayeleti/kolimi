@@ -94,6 +94,9 @@ fn month(value: u8) -> Option<Month> {
 /// is_floating)`.
 fn parse_dt(value: &str) -> Option<(i64, bool, bool)> {
     let value = value.trim();
+    if !value.is_ascii() {
+        return None;
+    }
     let (body, offset, qualified) = if let Some(stripped) = value.strip_suffix('Z') {
         (stripped, 0i64, true)
     } else if value.len() > 5 {
@@ -138,7 +141,7 @@ fn parse_dt(value: &str) -> Option<(i64, bool, bool)> {
         let stamp = PrimitiveDateTime::new(date, time)
             .assume_utc()
             .unix_timestamp()
-            - offset;
+            .checked_sub(offset)?;
         return Some((stamp, false, !qualified));
     }
     None
@@ -159,27 +162,27 @@ fn parse_duration(value: &str) -> Option<i64> {
             }
             'T' => in_time = true,
             'W' => {
-                total += number * 604_800;
+                total = total.checked_add(number.checked_mul(604_800)?)?;
                 number = 0;
                 saw_unit = true;
             }
             'D' => {
-                total += number * 86_400;
+                total = total.checked_add(number.checked_mul(86_400)?)?;
                 number = 0;
                 saw_unit = true;
             }
             'H' => {
-                total += number * 3_600;
+                total = total.checked_add(number.checked_mul(3_600)?)?;
                 number = 0;
                 saw_unit = true;
             }
             'M' if in_time => {
-                total += number * 60;
+                total = total.checked_add(number.checked_mul(60)?)?;
                 number = 0;
                 saw_unit = true;
             }
             'S' => {
-                total += number;
+                total = total.checked_add(number)?;
                 number = 0;
                 saw_unit = true;
             }
@@ -234,9 +237,13 @@ fn interval(component: &Component) -> Option<(i64, i64, bool)> {
             if let Some(duration) =
                 prop(component, "DURATION").and_then(|property| parse_duration(&property.value))
             {
-                return Some((start, start + duration, floating && !is_date));
+                return Some((start, start.saturating_add(duration), floating && !is_date));
             }
-            let end = if is_date { start + 86_400 } else { start };
+            let end = if is_date {
+                start.saturating_add(86_400)
+            } else {
+                start
+            };
             Some((start, end, floating && !is_date))
         }
         (None, Some((end, _, _))) => Some((end, end, floating)),
@@ -250,7 +257,7 @@ fn component_overlaps(component: &Component, range: &TimeRange) -> bool {
         return true;
     };
     let (start, end) = if floating {
-        (start - 86_400, end + 86_400)
+        (start.saturating_sub(86_400), end.saturating_add(86_400))
     } else {
         (start, end)
     };
@@ -495,6 +502,24 @@ UID:r\r\nDTSTART:20261001T090000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCAL
         assert_eq!(parse_duration("PT1H30M"), Some(5400));
         assert_eq!(parse_duration("P2D"), Some(172_800));
         assert_eq!(parse_duration("P1W"), Some(604_800));
+    }
+
+    #[test]
+    fn rejects_non_ascii_dates_and_overflowing_durations() {
+        assert_eq!(parse_dt("é20261012"), None);
+        assert_eq!(parse_dt("20261012T090000\u{00e9}Z"), None);
+        assert_eq!(parse_duration("P99999999999999999999D"), None);
+        assert_eq!(parse_duration("P200000000000000D"), None);
+
+        let floating = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+UID:huge\r\nDTSTART:20261012T090000\r\nDURATION:PT9223372036854775807S\r\n\
+END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let mut event = comp("VEVENT");
+        event.time_range = Some(TimeRange {
+            start: Some("20261011T000000Z".to_string()),
+            end: Some("20261013T000000Z".to_string()),
+        });
+        assert!(calendar_matches(floating, &root(event)));
     }
 
     #[test]

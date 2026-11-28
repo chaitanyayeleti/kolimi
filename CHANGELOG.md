@@ -4,6 +4,35 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+- Sync path validation now rejects Windows drive/UNC paths, colon components,
+  reserved device names, trailing dots/spaces, and case-insensitive `.kolimi`.
+  A malicious or compromised server can no longer escape the local sync root
+  on Windows or overwrite the client state directory on case-insensitive
+  filesystems.
+- QR codes are rendered as inert `<img>` data URLs instead of SVG inserted via
+  `inner_html`; scripts, event handlers, and script URIs in server-provided
+  SVG can no longer execute in the app origin.
+- Public-link unlock sessions are inserted only while the link's password hash
+  still matches the hash that was verified. Password changes therefore revoke
+  in-flight unlock attempts as well as existing sessions.
+- Browse mount encryption flags fail closed on database errors instead of
+  reporting an encrypted mount as plaintext.
+- Autostart `.desktop` entries escape `%` field codes in the executable path.
+
+### Fixed
+- Shared-mount and inherited-folder encryption is reflected consistently in
+  browse, sync shared-tree, preview, and WebDAV COPY/MOVE.
+- Share-key cleanup preserves keys covered by direct user or other group
+  shares; MLS keyring writes use an epoch/revision CAS transaction; MLS key
+  package expiry is validated and capped.
+- App-password scope checks canonicalize percent-encoded paths, and
+  `PUT /api/files/key` is allowed for `files:write`/`sync`.
+- WebDAV lock tokens use 32 random bytes, and calendar date/duration parsing
+  handles overflow without panicking.
+
 ## [0.7.2] - 2026-11-22
 
 ### Security

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::app::{plural, relative_time};
-use crate::components::{ErrorText, Icon, sanitize_svg};
+use crate::components::{ErrorText, Icon, qr_data_url};
 
 /// A credential change waiting for re-authentication.
 #[derive(Clone)]
@@ -594,7 +594,7 @@ pub(crate) fn PasskeysPanel() -> impl IntoView {
                             let secret = begin["secret"].as_str().unwrap_or_default().to_string();
                             view! {
                                 <div class="totp-enroll">
-                                    <div class="qr" inner_html=sanitize_svg(&svg)></div>
+                                    <div class="qr"><img src=qr_data_url(&svg) alt="QR code"/></div>
                                     <p class="muted">
                                         "Scan the QR code, or add this secret manually:"
                                     </p>

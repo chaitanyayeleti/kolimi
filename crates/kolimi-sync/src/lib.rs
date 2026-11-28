@@ -276,6 +276,10 @@ struct State {
     /// their tracked files.
     #[serde(default)]
     dirs: BTreeMap<String, i64>,
+    /// Encrypted folder prefixes (relative paths) learned from the server.
+    /// `None` means no full snapshot has recorded them yet.
+    #[serde(default)]
+    encrypted_dirs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,7 +419,7 @@ pub async fn sync_once_rooted(config: &SyncConfig, remote: &str) -> Result<SyncR
     // The server's folder flags are the source of truth; local
     // `encrypted_roots` is only a fallback for older servers.
     let mut policy = EncryptPolicy {
-        prefixes: Vec::new(),
+        prefixes: state.encrypted_dirs.clone().unwrap_or_default(),
         fallback: config
             .e2ee
             .as_ref()
@@ -423,10 +427,12 @@ pub async fn sync_once_rooted(config: &SyncConfig, remote: &str) -> Result<SyncR
             .unwrap_or_default(),
     };
     let mut report = SyncReport::default();
-    // A server restored from an older backup can rewind the feed. A client
-    // whose sequence is ahead must fall back to a full snapshot.
+    // A server restored from an older backup can rewind the feed, and a state
+    // file from before encrypted_dirs persistence lacks folder policy; fall
+    // back to a full snapshot in either case.
     let head = change_head(&http).await?;
-    let mut full = !matches!((state.change_seq, head), (Some(seq), Some(head)) if head >= seq);
+    let mut full = state.encrypted_dirs.is_none()
+        || !matches!((state.change_seq, head), (Some(seq), Some(head)) if head >= seq);
     if !full {
         if !apply_incremental_changes(
             &http,
@@ -434,7 +440,7 @@ pub async fn sync_once_rooted(config: &SyncConfig, remote: &str) -> Result<SyncR
             &root,
             e2ee.as_ref(),
             mls.as_mut(),
-            &policy,
+            &mut policy,
             &mut state,
             &mut report,
         )
@@ -688,18 +694,66 @@ async fn server_path_map(
     Ok(map)
 }
 
-/// Rejects a server-controlled relative path that could escape the sync root.
+fn is_safe_component(part: &str) -> bool {
+    if part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.contains(['/', '\\', ':'])
+        || part.ends_with(' ')
+        || part.ends_with('.')
+        || part.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return false;
+    }
+    // Windows reserves these names (case-insensitively) in every directory,
+    // with or without an extension. A sync mirror must not create them.
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or(part)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Rejects a server-controlled relative path that could escape the sync root
+/// or touch internal `.kolimi` state.
 ///
-/// Remote tree entries are untrusted: a `..` component, an absolute path, or a
-/// Windows separator would otherwise let `local_dir.join(rel)` read or write
-/// outside the mirror.
+/// Remote tree entries are untrusted: a `..` component, `.kolimi`, control
+/// characters, an absolute path, or a Windows separator would otherwise let
+/// `local_dir.join(rel)` corrupt sync state or write outside the mirror.
 fn safe_rel(rel: &str) -> Result<(), SyncError> {
+    let mut parts = rel.split('/');
+    let first = parts.next().unwrap_or("");
     let unsafe_path = rel.is_empty()
         || rel.starts_with('/')
-        || rel.contains('\\')
-        || rel
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..");
+        || first.eq_ignore_ascii_case(".kolimi")
+        || !is_safe_component(first)
+        || !parts.all(is_safe_component);
     if unsafe_path {
         return Err(SyncError::Protocol(format!("unsafe remote path: {rel:?}")));
     }
@@ -2745,7 +2799,10 @@ async fn load_shared_names(http: &Http, e2ee: Option<&E2ee>) -> Result<Vec<Share
         let Ok(payload) = serde_json::from_slice::<ShareNamePayload>(&metadata) else {
             continue;
         };
-        if payload.v != 1 {
+        if payload.v != 1
+            || payload.name.eq_ignore_ascii_case(".kolimi")
+            || !is_safe_component(&payload.name)
+        {
             continue;
         }
         let key = payload
@@ -3033,6 +3090,7 @@ async fn pull(
 ) -> Result<(), SyncError> {
     if replace_policy {
         policy.prefixes = encrypted_dirs.to_vec();
+        state.encrypted_dirs = Some(encrypted_dirs.to_vec());
     }
 
     for (rel, file) in remote {
@@ -3299,6 +3357,53 @@ fn remove_local_file(
     Ok(())
 }
 
+fn set_encrypted_dir(policy: &mut EncryptPolicy, state: &mut State, rel: &str, encrypted: bool) {
+    if encrypted {
+        if !policy.prefixes.iter().any(|p| p == rel) {
+            policy.prefixes.push(rel.to_string());
+        }
+        let dirs = state.encrypted_dirs.get_or_insert_with(Vec::new);
+        if !dirs.iter().any(|p| p == rel) {
+            dirs.push(rel.to_string());
+        }
+    } else {
+        policy.prefixes.retain(|p| p != rel);
+        if let Some(dirs) = state.encrypted_dirs.as_mut() {
+            dirs.retain(|p| p != rel);
+        }
+    }
+}
+
+fn remove_encrypted_prefix(policy: &mut EncryptPolicy, state: &mut State, rel: &str) {
+    let sub = format!("{rel}/");
+    policy.prefixes.retain(|p| p != rel && !p.starts_with(&sub));
+    if let Some(dirs) = state.encrypted_dirs.as_mut() {
+        dirs.retain(|p| p != rel && !p.starts_with(&sub));
+    }
+}
+
+fn move_encrypted_prefix(
+    policy: &mut EncryptPolicy,
+    state: &mut State,
+    from_rel: &str,
+    to_rel: &str,
+) {
+    let sub = format!("{from_rel}/");
+    let rewrite = |list: &mut Vec<String>| {
+        for p in list.iter_mut() {
+            if p == from_rel {
+                *p = to_rel.to_string();
+            } else if let Some(rest) = p.strip_prefix(&sub) {
+                *p = format!("{to_rel}/{rest}");
+            }
+        }
+    };
+    rewrite(&mut policy.prefixes);
+    if let Some(dirs) = state.encrypted_dirs.as_mut() {
+        rewrite(dirs);
+    }
+}
+
 /// Applies change-feed rows incrementally: file upserts, directory creates,
 /// deletes, and moves. Returns `false` only when a row is outside this fast
 /// path (unknown op/kind, missing fields, or an old server), which makes the
@@ -3310,7 +3415,7 @@ async fn apply_incremental_changes(
     root: &str,
     e2ee: Option<&E2ee>,
     mut mls: Option<&mut crate::mls::MlsClient>,
-    policy: &EncryptPolicy,
+    policy: &mut EncryptPolicy,
     state: &mut State,
     report: &mut SyncReport,
 ) -> Result<bool, SyncError> {
@@ -3346,11 +3451,19 @@ async fn apply_incremental_changes(
                         continue;
                     };
                     if rel.is_empty() {
+                        if kind == Some("dir")
+                            && let Some(encrypted) = change["encrypted"].as_bool()
+                        {
+                            set_encrypted_dir(policy, state, "", encrypted);
+                        }
                         applied = seq;
                         continue;
                     }
                     match kind {
                         Some("dir") => {
+                            if let Some(encrypted) = change["encrypted"].as_bool() {
+                                set_encrypted_dir(policy, state, &rel, encrypted);
+                            }
                             // A locally deleted directory may reappear in the
                             // feed as our own earlier MKCOL. Do not recreate
                             // it; push will delete it remotely.
@@ -3393,6 +3506,7 @@ async fn apply_incremental_changes(
                         applied = seq;
                         continue;
                     };
+                    remove_encrypted_prefix(policy, state, &rel);
                     apply_remote_delete(config, state, report, &rel)?;
                 }
                 "move" => {
@@ -3414,11 +3528,20 @@ async fn apply_incremental_changes(
                                 )? {
                                     return Ok(false);
                                 }
+                                move_encrypted_prefix(policy, state, &from_rel, &to_rel);
+                                if kind == Some("dir")
+                                    && let Some(encrypted) = change["encrypted"].as_bool()
+                                {
+                                    set_encrypted_dir(policy, state, &to_rel, encrypted);
+                                }
                             }
                             // Moved into this sync root from outside it:
                             // treat the destination as a create.
                             _ => match kind {
                                 Some("dir") => {
+                                    if let Some(encrypted) = change["encrypted"].as_bool() {
+                                        set_encrypted_dir(policy, state, &to_rel, encrypted);
+                                    }
                                     create_local_dir(config, state, report, &to_rel)?;
                                     state.created_dirs.insert(server_path.to_string());
                                 }
@@ -3452,6 +3575,7 @@ async fn apply_incremental_changes(
                         // Moved out of this sync root: remove the old copy.
                         _ => {
                             if let Some(from_rel) = from_rel.filter(|rel| !rel.is_empty()) {
+                                remove_encrypted_prefix(policy, state, &from_rel);
                                 apply_remote_delete(config, state, report, &from_rel)?;
                             }
                         }
@@ -4493,8 +4617,27 @@ async fn push(
                 Some((mount, inside)) => mount.encode(&inside)?.0,
                 None => continue,
             }
+        } else if group_is_dir {
+            let depth_diff = files[0]
+                .0
+                .split('/')
+                .count()
+                .saturating_sub(key.split('/').count());
+            let from_stored = stored_paths.get(&files[0].0).and_then(|sample| {
+                let mut current = sample.as_str();
+                for _ in 0..depth_diff {
+                    current = current.rsplit_once('/')?.0;
+                }
+                (!current.is_empty() && current != root).then(|| current.to_string())
+            });
+            match from_stored {
+                Some(stored) => stored,
+                None => remote_rel(root, &key, policy, e2ee)?,
+            }
+        } else if let Some(stored) = stored_paths.get(&key) {
+            stored.clone()
         } else {
-            format!("{root}/{key}")
+            remote_rel(root, &key, policy, e2ee)?
         };
         let path = format!("/dav{}", encode_path(&target));
         let status = http.delete(&path).await?;
@@ -4796,6 +4939,20 @@ mod root_tests {
         assert!(safe_rel("a//b").is_err());
         assert!(safe_rel("a\\b").is_err());
         assert!(safe_rel("./a").is_err());
+        assert!(safe_rel(".kolimi").is_err());
+        assert!(safe_rel(".kolimi/state.json").is_err());
+        assert!(safe_rel("a\0b").is_err());
+        assert!(safe_rel("a\nb").is_err());
+        assert!(safe_rel("C:/Windows/Temp/evil.txt").is_err());
+        assert!(safe_rel("C:evil.txt").is_err());
+        assert!(safe_rel(".KOLIMI/state.json").is_err());
+        assert!(safe_rel("CON").is_err());
+        assert!(safe_rel("a.").is_err());
+        assert!(safe_rel("a ").is_err());
+        assert!(!super::is_safe_component("foo/bar"));
+        assert!(!super::is_safe_component(".."));
+        assert!(!super::is_safe_component("C:"));
+        assert!(super::is_safe_component("normal.txt"));
     }
 
     #[test]

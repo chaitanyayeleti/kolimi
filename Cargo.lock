@@ -3163,6 +3163,7 @@ version = "0.7.2"
 dependencies = [
  "axum",
  "blake3",
+ "getrandom 0.4.3",
  "httpdate",
  "icalendar",
  "kolimi-auth",

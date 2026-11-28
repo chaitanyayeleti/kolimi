@@ -52,9 +52,17 @@ pub async fn reauth(
     };
     let password = req.password.as_deref().filter(|value| !value.is_empty());
     let code = req.code.as_deref().filter(|value| !value.is_empty());
-    let password_ok = password.is_some_and(|candidate| {
-        password::verify_password(&account.password_hash, candidate).unwrap_or(false)
-    });
+    let password_ok = if let Some(candidate) = password {
+        let hash = account.password_hash.clone();
+        let candidate = candidate.to_owned();
+        tokio::task::spawn_blocking(move || password::verify_password(&hash, &candidate))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let (verified, method) = match totp {
         Some((secret_b32, last_step)) => {
             // With TOTP enrolled, re-authentication requires both the

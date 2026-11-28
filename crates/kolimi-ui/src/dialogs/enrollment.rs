@@ -3,6 +3,8 @@ use kolimi_crypto::MasterKey;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::components::qr_data_url;
+
 /// Starts and finishes the browser's own device enrollment.
 #[component]
 pub(crate) fn EnrollmentPanel(
@@ -132,12 +134,16 @@ pub(crate) fn EnrollmentPanel(
                                     </p>
                                     <details>
                                         <summary class="muted">"Approval code (advanced)"</summary>
-                                        <div
-                                            class="qr"
-                                            inner_html=crate::e2ee::qr_svg(
-                                                &format!("kolimi-enroll:{id}:{code}"),
-                                            )
-                                        ></div>
+                                        <div class="qr">
+                                            <img
+                                                src=qr_data_url(
+                                                    &crate::e2ee::qr_svg(
+                                                        &format!("kolimi-enroll:{id}:{code}"),
+                                                    ),
+                                                )
+                                                alt="QR code"
+                                            />
+                                        </div>
                                         <p class="muted">"Enrollment " {id}</p>
                                         <p class="muted">"Code " {code}</p>
                                     </details>

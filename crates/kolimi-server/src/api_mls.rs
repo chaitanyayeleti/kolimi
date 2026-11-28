@@ -173,9 +173,17 @@ pub async fn put_key_package(
         }
         None => None,
     };
-    let expires_at = req
-        .expires_at
-        .or_else(|| Some(kolimi_db::now_millis() + MLS_KEY_PACKAGE_TTL_MILLIS));
+    let now = kolimi_db::now_millis();
+    let max_expires_at = now.saturating_add(MLS_KEY_PACKAGE_TTL_MILLIS);
+    let expires_at = match req.expires_at {
+        Some(ts) => {
+            if ts <= now {
+                return api::bad_request("expires_at must be in the future");
+            }
+            Some(ts.min(max_expires_at))
+        }
+        None => Some(max_expires_at),
+    };
     match state
         .db
         .set_mls_key_package(

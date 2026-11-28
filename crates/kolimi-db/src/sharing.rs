@@ -180,19 +180,33 @@ impl Db {
                 .fetch_all(&self.pool)
                 .await?;
         let mut tx = self.begin_write().await?;
-        for (node_id,) in &node_ids {
-            for (member_id,) in &member_ids {
-                sqlx::query("DELETE FROM e2ee_share_keys WHERE node_id = ? AND recipient_id = ?")
-                    .bind(node_id)
-                    .bind(member_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
         let result = sqlx::query("DELETE FROM groups WHERE id = ?")
             .bind(group_id)
             .execute(&mut *tx)
             .await?;
+        for (node_id,) in &node_ids {
+            for (member_id,) in &member_ids {
+                sqlx::query(
+                    "DELETE FROM e2ee_share_keys
+                     WHERE node_id = ?1 AND recipient_id = ?2
+                       AND NOT EXISTS (
+                           SELECT 1 FROM shares s
+                           WHERE s.node_id = ?1
+                             AND ((s.kind = 'user' AND s.recipient_user_id = ?2)
+                                  OR (s.kind = 'group'
+                                      AND s.recipient_group_id != ?3
+                                      AND s.recipient_group_id IN (
+                                          SELECT group_id FROM group_members WHERE user_id = ?2
+                                      )))
+                       )",
+                )
+                .bind(node_id)
+                .bind(member_id)
+                .bind(group_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit().await?;
         if result.rows_affected() > 0 {
             self.bump_shares_epoch();
@@ -230,10 +244,19 @@ impl Db {
             // transaction so the removal is all-or-nothing.
             sqlx::query(
                 "DELETE FROM e2ee_share_keys
-                 WHERE recipient_id = ?
+                 WHERE recipient_id = ?1
                    AND node_id IN (
                        SELECT node_id FROM shares
-                       WHERE kind = 'group' AND recipient_group_id = ?
+                       WHERE kind = 'group' AND recipient_group_id = ?2
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM shares s
+                       WHERE s.node_id = e2ee_share_keys.node_id
+                         AND ((s.kind = 'user' AND s.recipient_user_id = ?1)
+                              OR (s.kind = 'group'
+                                  AND s.recipient_group_id IN (
+                                      SELECT group_id FROM group_members WHERE user_id = ?1
+                                  )))
                    )",
             )
             .bind(user_id)
@@ -674,17 +697,27 @@ impl Db {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Updates a link's password hash (`None` clears the password).
+    /// Updates a link's password hash (`None` clears the password) and
+    /// revokes any active link sessions so stale unlock cookies cannot outlive
+    /// a password change or removal.
     pub async fn update_share_password(
         &self,
         share_id: i64,
         password_hash: Option<&str>,
     ) -> Result<bool, DbError> {
+        let mut tx = self.begin_write().await?;
         let result = sqlx::query("UPDATE shares SET password_hash = ? WHERE id = ?")
             .bind(password_hash)
             .bind(share_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if result.rows_affected() > 0 {
+            sqlx::query("DELETE FROM link_sessions WHERE share_id = ?")
+                .bind(share_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -737,6 +770,37 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Records an unlock session only while the link's password hash still
+    /// equals `expected_password_hash`.
+    ///
+    /// This closes the race between verifying an old password and inserting
+    /// the session: if the owner changed or cleared the password in between,
+    /// the conditional insert affects no rows.
+    pub async fn create_link_session_checked(
+        &self,
+        share_id: i64,
+        token_hash: &[u8],
+        expires_at: i64,
+        expected_password_hash: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let result = sqlx::query(
+            "INSERT INTO link_sessions (share_id, token_hash, created_at, expires_at)
+             SELECT ?, ?, ?, ?
+             WHERE EXISTS (
+                 SELECT 1 FROM shares WHERE id = ? AND password_hash IS ?
+             )",
+        )
+        .bind(share_id)
+        .bind(token_hash)
+        .bind(now_millis())
+        .bind(expires_at)
+        .bind(share_id)
+        .bind(expected_password_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Finds a live unlock session by cookie-token hash.
@@ -1055,6 +1119,29 @@ mod tests {
             .unwrap();
         let session = db.find_link_session(&hash).await.unwrap().unwrap();
         assert_eq!(session.share_id, share.id);
+
+        // A stale password hash cannot mint a session.
+        assert!(
+            !db.create_link_session_checked(
+                share.id,
+                &[7u8; 32],
+                now_millis() + 1000,
+                Some("different-hash"),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            db.create_link_session_checked(
+                share.id,
+                &[7u8; 32],
+                now_millis() + 1000,
+                Some("$argon2id$..."),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(db.find_link_session(&[7u8; 32]).await.unwrap().is_some());
 
         db.create_link_session(share.id, &[8u8; 32], now_millis() - 1)
             .await

@@ -547,6 +547,122 @@ async fn bearer_token_authenticates_sync() {
     server.handle.abort();
 }
 
+#[tokio::test]
+async fn incremental_sync_persists_encrypted_dirs_and_propagates_local_delete() {
+    let server = start_server().await;
+    let root = tempfile::tempdir().unwrap();
+    let local = root.path().join("sync");
+    std::fs::create_dir_all(local.join("Secret")).unwrap();
+
+    // Configure E2EE keyring on server and mark /Secret encrypted on the
+    // server only (no local `encrypted_roots` fallback).
+    let (keyring, _) = kolimi_sync::create_keyring_with_params(
+        "e2ee passphrase 123",
+        &kolimi_crypto::Argon2Params {
+            m_cost: 1024,
+            t_cost: 1,
+            p_cost: 1,
+        },
+    )
+    .unwrap();
+    let mut cfg = config(&server.url, &local);
+    cfg.e2ee = Some(kolimi_sync::E2eeOptions {
+        passphrase: Some("e2ee passphrase 123".to_string()),
+        recovery_code: None,
+        prf_secret: None,
+        encrypted_roots: Vec::new(),
+        mls: false,
+    });
+    kolimi_sync::upload_keyring(&cfg, &keyring).await.unwrap();
+
+    let client = reqwest::Client::new();
+    let mkcol = client
+        .request(
+            reqwest::Method::from_bytes(b"MKCOL").unwrap(),
+            format!("{}/dav/Secret", server.url),
+        )
+        .basic_auth("alice", Some(PASS))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol.status(), reqwest::StatusCode::CREATED);
+    let enc = client
+        .post(format!("{}/api/files/encrypt", server.url))
+        .basic_auth("alice", Some(PASS))
+        .json(&serde_json::json!({ "path": "/Secret", "encrypted": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enc.status(), reqwest::StatusCode::OK);
+
+    std::fs::write(local.join("Secret/one.txt"), b"first secret").unwrap();
+    sync_once(&cfg).await.unwrap();
+
+    // Second file created locally: next pass must run incrementally (no tree
+    // walk), still encrypt Secret/two.txt from persisted encrypted_dirs.
+    let trees_before = server.tree_gets.load(Ordering::SeqCst);
+    std::fs::write(local.join("Secret/two.txt"), b"second secret").unwrap();
+    sync_once(&cfg).await.unwrap();
+    assert_eq!(
+        server.tree_gets.load(Ordering::SeqCst),
+        trees_before,
+        "second pass should stay incremental"
+    );
+
+    // Server must have received an encoded/encrypted node, never plaintext
+    // `two.txt`.
+    let dav_plain = client
+        .get(format!("{}/dav/Secret/two.txt", server.url))
+        .basic_auth("alice", Some(PASS))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dav_plain.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let listing: serde_json::Value = client
+        .get(format!("{}/api/browse?path=%2FSecret", server.url))
+        .basic_auth("alice", Some(PASS))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = listing["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| entry["encrypted"] == true));
+    assert!(
+        entries.iter().all(|entry| entry["name"] != "two.txt"),
+        "name must be encrypted on server: {entries:?}"
+    );
+
+    // Deleting the local file must delete the encoded remote node and not
+    // resurrect on the following pass.
+    std::fs::remove_file(local.join("Secret/two.txt")).unwrap();
+    let deletes_before = server.dav_deletes.load(Ordering::SeqCst);
+    sync_once(&cfg).await.unwrap();
+    assert_eq!(
+        server.dav_deletes.load(Ordering::SeqCst),
+        deletes_before + 1
+    );
+
+    let after: serde_json::Value = client
+        .get(format!("{}/api/browse?path=%2FSecret", server.url))
+        .basic_auth("alice", Some(PASS))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after["entries"].as_array().unwrap().len(), 1);
+
+    sync_once(&cfg).await.unwrap();
+    assert!(!local.join("Secret/two.txt").exists());
+
+    server.handle.abort();
+}
+
 fn walkdir(root: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {

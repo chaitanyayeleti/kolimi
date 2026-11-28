@@ -574,7 +574,7 @@ impl Vfs {
     }
 }
 
-fn shared_suffix(segments: &[String]) -> Option<&[String]> {
+pub(crate) fn shared_suffix(segments: &[String]) -> Option<&[String]> {
     if segments.first().map(String::as_str) == Some(SHARED_MOUNT) {
         Some(&segments[1..])
     } else {

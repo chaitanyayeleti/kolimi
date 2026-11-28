@@ -731,14 +731,20 @@ impl Db {
         if_epoch: i64,
         if_revision: i64,
     ) -> Result<bool, DbError> {
-        let Some(group) = self.mls_group(node_id).await? else {
+        let mut tx = self.begin_write().await?;
+        let current_epoch: Option<(i64,)> =
+            sqlx::query_as("SELECT epoch FROM mls_node_groups WHERE node_id = ?")
+                .bind(node_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((group_epoch,)) = current_epoch else {
             return Err(DbError::NotFound("mls group".to_string()));
         };
-        if group.epoch != if_epoch || epoch != if_epoch {
+        if group_epoch != if_epoch || epoch != if_epoch {
             return Ok(false);
         }
         let now = now_millis();
-        match if_revision {
+        let updated = match if_revision {
             0 => {
                 // The caller saw no keyring. Insert revision 1 atomically;
                 // a concurrent creator makes this a conflict.
@@ -753,9 +759,9 @@ impl Db {
                 .bind(payload)
                 .bind(updated_by)
                 .bind(now)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
-                Ok(result.rows_affected() == 1)
+                result.rows_affected() == 1
             }
             revision => {
                 let result = sqlx::query(
@@ -769,11 +775,15 @@ impl Db {
                 .bind(node_id)
                 .bind(epoch)
                 .bind(revision)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
-                Ok(result.rows_affected() == 1)
+                result.rows_affected() == 1
             }
+        };
+        if updated {
+            tx.commit().await?;
         }
+        Ok(updated)
     }
 
     /// The **current epoch's** encrypted share keyring.
@@ -1022,5 +1032,17 @@ mod tests {
         let messages = db.mls_messages(root.id, 0, 10).await.unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].epoch, 1);
+
+        // Stale-epoch keyring write fails CAS inside write tx.
+        assert!(
+            !db.set_mls_keyring(root.id, 0, b"stale", user, 0, 0)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.set_mls_keyring(root.id, 1, b"fresh", user, 1, 0)
+                .await
+                .unwrap()
+        );
     }
 }

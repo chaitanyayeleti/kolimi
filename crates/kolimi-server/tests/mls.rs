@@ -1012,3 +1012,65 @@ async fn group_state_acl_epochs_and_share_keyring() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn key_package_rejects_expired_and_clamps_excessive_expiry() {
+    let (_dir, _state, app) = setup().await;
+    let past = kolimi_db::now_millis() - 10_000;
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/api/mls/key-packages",
+        "alice",
+        Some(
+            json!({
+                "device_id": "alice-dev",
+                "payload": STANDARD.encode(b"kp"),
+                "expires_at": past,
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let now = kolimi_db::now_millis();
+    let ten_years = now + 10 * 365 * 24 * 60 * 60 * 1000;
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/api/mls/key-packages",
+        "alice",
+        Some(
+            json!({
+                "device_id": "alice-dev",
+                "payload": STANDARD.encode(b"kp2"),
+                "expires_at": ten_years,
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, packages) = send(
+        &app,
+        "GET",
+        "/api/mls/key-packages/alice",
+        "bob",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{packages}");
+    let stored = packages["packages"][0]["expires_at"].as_i64().unwrap();
+    let max_ttl = 30 * 24 * 60 * 60 * 1000;
+    assert!(
+        stored <= now + max_ttl + 10_000,
+        "expires_at {stored} exceeded 30-day server cap"
+    );
+}

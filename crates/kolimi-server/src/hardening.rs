@@ -66,7 +66,7 @@ const MAX_KEYS: usize = 10_000;
 
 struct Bucket {
     count: u32,
-    start: Instant,
+    expires_at: Instant,
 }
 
 /// A bounded, per-key fixed-window rate limiter.
@@ -88,7 +88,7 @@ impl RateLimiter {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > MAX_KEYS {
-            map.retain(|_, bucket| now.duration_since(bucket.start) < window);
+            map.retain(|_, bucket| now < bucket.expires_at);
         }
         // Hard cap: a flood of unique keys (e.g. spoofed X-Forwarded-For) must
         // not grow the map without bound. Evict arbitrary entries until under
@@ -101,11 +101,11 @@ impl RateLimiter {
         }
         let bucket = map.entry(key.to_string()).or_insert(Bucket {
             count: 0,
-            start: now,
+            expires_at: now + window,
         });
-        if now.duration_since(bucket.start) >= window {
+        if now >= bucket.expires_at {
             bucket.count = 0;
-            bucket.start = now;
+            bucket.expires_at = now + window;
         }
         bucket.count += 1;
         bucket.count <= max
@@ -303,6 +303,23 @@ mod tests {
         assert!(!limiter.allow("k", 1, Duration::from_millis(20)));
         std::thread::sleep(Duration::from_millis(40));
         assert!(limiter.allow("k", 1, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn short_window_sweep_does_not_evict_longer_active_buckets() {
+        let limiter = RateLimiter::new();
+        // Fill the map to the retention cap with long-window buckets.
+        for i in 0..MAX_KEYS {
+            assert!(limiter.allow(&format!("long-{i}"), 1, Duration::from_secs(60)));
+        }
+        // The next insert pushes the map over MAX_KEYS and arms the sweep.
+        assert!(limiter.allow("trigger", 1, Duration::from_millis(10)));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(limiter.allow("sweep", 1, Duration::from_millis(10)));
+        assert!(
+            !limiter.allow("long-0", 1, Duration::from_secs(60)),
+            "longer window bucket must remain blocked"
+        );
     }
 
     #[test]

@@ -628,11 +628,21 @@ async fn copy_move(
         return StatusCode::FORBIDDEN.into_response();
     }
     // Never copy or move encrypted content over DAV: reading the source or
-    // overwriting the destination would cross the plaintext boundary.
+    // writing into or over an encrypted destination would cross the plaintext boundary.
+    match vfs.path_is_encrypted(user_id, source).await {
+        Ok(true) => return encrypted_forbidden(),
+        Ok(false) => {}
+        Err(e) => return vfs_error(e),
+    }
     if let Ok(Some(access)) = vfs.stat_access(user_id, source).await
         && is_encrypted(vfs, access.node.id).await
     {
         return encrypted_forbidden();
+    }
+    match vfs.path_is_encrypted(user_id, &destination).await {
+        Ok(true) => return encrypted_forbidden(),
+        Ok(false) => {}
+        Err(e) => return vfs_error(e),
     }
     if let Ok(Some(access)) = vfs.stat_access(user_id, &destination).await
         && is_encrypted(vfs, access.node.id).await

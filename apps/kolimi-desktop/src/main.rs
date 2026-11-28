@@ -662,6 +662,37 @@ fn normalize_server(server: &str) -> String {
     server.trim().trim_end_matches('/').to_string()
 }
 
+fn validate_server_url(raw: &str) -> Result<Url, String> {
+    let normalized = normalize_server(raw);
+    let url = Url::parse(&normalized).map_err(|error| format!("invalid server URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("server URL must use http:// or https:// with a valid host".to_string());
+    }
+    Ok(url)
+}
+
+fn origin_matches(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn desktop_entry_exec(exe: &Path) -> Result<String, String> {
+    let raw = exe
+        .to_str()
+        .ok_or_else(|| "executable path contains non-UTF-8 characters".to_string())?;
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("executable path contains control characters".to_string());
+    }
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('`', "\\`")
+        .replace('$', "\\$")
+        .replace('%', "%%");
+    Ok(format!("\"{escaped}\" --hidden"))
+}
+
 fn normalize_remote(remote: &str) -> String {
     let trimmed = remote.trim().trim_matches('/');
     if trimmed.is_empty() {
@@ -805,15 +836,15 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
                 .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
         }
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let exec_line = desktop_entry_exec(&exe)?;
         let contents = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
              Name=Kolimi\n\
              Comment=Kolimi desktop client (background sync)\n\
-             Exec={} --hidden\n\
+             Exec={exec_line}\n\
              X-GNOME-Autostart-enabled=true\n\
              Terminal=false\n",
-            exe.display()
         );
         let tmp = path.with_extension("desktop.tmp");
         std::fs::write(&tmp, contents)
@@ -1191,13 +1222,15 @@ async fn revoke_app_password(server: &str, username: &str, password: &str) {
 // ---------------------------------------------------------------------------
 
 fn open_main(app: &AppHandle, server: &str) -> Result<(), String> {
+    let server_url = validate_server_url(server)?;
+    let base = server_url.as_str().trim_end_matches('/');
+    let url = Url::parse(&format!("{base}/app/"))
+        .map_err(|error| format!("invalid server URL: {error}"))?;
     if let Some(window) = app.get_webview_window("main") {
         // Navigate the existing window to the requested server instead of
         // just focusing the stale URL.
-        let base = server.trim_end_matches('/');
-        let target = format!("{base}/app/");
-        let escaped = target.replace('\\', "\\\\").replace('\'', "\\'");
-        let _ = window.eval(format!("window.location.href = '{escaped}'"));
+        let target_literal = serde_json::to_string(url.as_str()).map_err(|e| e.to_string())?;
+        let _ = window.eval(format!("window.location.href = {target_literal}"));
         let _ = window.show();
         let _ = window.set_focus();
         push_status_to_main(app, &current_status(app));
@@ -1205,13 +1238,11 @@ fn open_main(app: &AppHandle, server: &str) -> Result<(), String> {
         run_sync(app.clone());
         return Ok(());
     }
-    let base = server.trim_end_matches('/');
-    let url = Url::parse(&format!("{base}/app/"))
-        .map_err(|error| format!("invalid server URL: {error}"))?;
     // The injected "Sync folders" button navigates to a sentinel path that we
     // intercept here (blocking the navigation) to open the Accounts & Sync
     // window. This avoids granting IPC to the remote server origin.
     let nav_handle = app.clone();
+    let initial_url = url.clone();
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url))
         .title("Kolimi")
         .inner_size(1100.0, 720.0)
@@ -1220,8 +1251,18 @@ fn open_main(app: &AppHandle, server: &str) -> Result<(), String> {
             let app = window.app_handle();
             push_status_to_main(app, &current_status(app));
         })
-        .on_navigation(move |url| {
-            if url.path() == SETTINGS_SENTINEL {
+        .on_navigation(move |candidate| {
+            let allowed = origin_matches(candidate, &initial_url)
+                || load_settings_file().is_ok_and(|settings| {
+                    settings.accounts.iter().any(|account| {
+                        validate_server_url(&account.server)
+                            .is_ok_and(|acc_url| origin_matches(candidate, &acc_url))
+                    })
+                });
+            if !allowed {
+                return false;
+            }
+            if candidate.path() == SETTINGS_SENTINEL {
                 open_settings(&nav_handle);
                 return false;
             }
@@ -1695,8 +1736,11 @@ async fn sign_in(
     password: String,
     code: Option<String>,
 ) -> Result<SignInResult, String> {
-    let server = normalize_server(&server);
-    if server.is_empty() || username.is_empty() {
+    let server = validate_server_url(&server)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    if username.is_empty() {
         return Err("server and username are required".to_string());
     }
     let code = code.unwrap_or_default();
@@ -3082,5 +3126,29 @@ mod tests {
         assert!(html.contains("src=\"app.js\""));
         assert!(include_str!("../ui/style.css").contains("--accent"));
         assert!(include_str!("../ui/app.js").contains("get_settings"));
+    }
+
+    #[test]
+    fn server_url_validation_and_autostart_quoting() {
+        assert!(validate_server_url("https://kolimi.example.com/").is_ok());
+        assert!(validate_server_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_server_url("javascript:alert(1)").is_err());
+        assert!(validate_server_url("file:///etc/passwd").is_err());
+
+        let a = Url::parse("https://kolimi.example.com/app/").unwrap();
+        let b = Url::parse("https://kolimi.example.com/settings").unwrap();
+        let c = Url::parse("https://evil.example/app/").unwrap();
+        assert!(origin_matches(&a, &b));
+        assert!(!origin_matches(&a, &c));
+
+        assert_eq!(
+            desktop_entry_exec(Path::new("/opt/My Kolimi/bin")).unwrap(),
+            "\"/opt/My Kolimi/bin\" --hidden"
+        );
+        assert_eq!(
+            desktop_entry_exec(Path::new("/opt/100%f/bin")).unwrap(),
+            "\"/opt/100%%f/bin\" --hidden"
+        );
+        assert!(desktop_entry_exec(Path::new("/bad\nexec")).is_err());
     }
 }

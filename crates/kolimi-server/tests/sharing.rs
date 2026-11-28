@@ -1092,3 +1092,404 @@ async fn shareable_lists_users_and_groups() {
     assert_eq!(users, vec![ALICE, CAROL]);
     assert_eq!(shareable["groups"][0], "team");
 }
+
+#[tokio::test]
+async fn shared_encrypted_folder_blocks_webdav_put_copy_move_and_preview_and_marks_sync_trees() {
+    let server = setup().await;
+    mkdir(&server, ALICE, "/dav/EncVault").await;
+    mkdir(&server, ALICE, "/dav/EncVault/sub").await;
+    let (status, _, _) = send(
+        &server.app,
+        json_request(
+            "POST",
+            "/api/files/encrypt",
+            ALICE,
+            &json!({ "path": "/EncVault", "encrypted": true }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Put a file directly under /EncVault/sub via chunk + manifest API so
+    // /EncVault/sub/notes.txt exists inside an inherited encrypted folder.
+    let data = b"ciphertext-blob";
+    let hash = kolimi_chunk::Hash::of(data).to_hex();
+    let (status, _, _) = send(
+        &server.app,
+        request("PUT", &format!("/api/chunks/{hash}"), ALICE, Some(data)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _, _) = send(
+        &server.app,
+        json_request(
+            "PUT",
+            "/api/files?path=%2FEncVault%2Fsub%2Fnotes.txt",
+            ALICE,
+            &json!({
+                "version": 1,
+                "chunks": [{ "hash": hash, "len": data.len() }],
+                "size": data.len(),
+                "wrapped_key": STANDARD.encode(b"wrapped"),
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    mkdir(&server, ALICE, "/dav/plain").await;
+    assert_eq!(
+        upload(&server, ALICE, "/dav/plain/a.txt", b"plaintext").await,
+        StatusCode::CREATED
+    );
+    let (status, _) = share(&server, ALICE, "/EncVault", "user", Some(BOB), "write").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = share(&server, ALICE, "/EncVault/sub", "user", Some(BOB), "write").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = share(&server, ALICE, "/plain", "user", Some(BOB), "write").await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // WebDAV PUT into shared encrypted folder fails with 403.
+    assert_eq!(
+        upload(
+            &server,
+            BOB,
+            "/dav/Shared%20with%20me/EncVault/plain.txt",
+            b"bad"
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    // COPY and MOVE into own or shared encrypted folder fail with 403.
+    for method in ["COPY", "MOVE"] {
+        let (status, _, _) = send(
+            &server.app,
+            Request::builder()
+                .method(method)
+                .uri("/dav/plain/a.txt")
+                .header(header::AUTHORIZATION, basic(ALICE))
+                .header("destination", "/dav/EncVault/leak.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, _, _) = send(
+            &server.app,
+            Request::builder()
+                .method(method)
+                .uri("/dav/Shared%20with%20me/plain/a.txt")
+                .header(header::AUTHORIZATION, basic(BOB))
+                .header("destination", "/dav/Shared%20with%20me/EncVault/leak.txt")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // Preview on shared encrypted folder contents must refuse (415).
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            "GET",
+            "/api/preview?path=%2FShared%20with%20me%2FEncVault%2Fsub%2Fnotes.txt&size=64",
+            BOB,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Browse and shared-tree reflect inherited encryption accurately.
+    let (status, _, body) = send(
+        &server.app,
+        request("GET", "/api/browse?path=%2F", BOB, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let root_listing = json_body(&body);
+    let shared_mounts = root_listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["shared"] == true)
+        .collect::<Vec<_>>();
+    assert!(
+        shared_mounts
+            .iter()
+            .any(|e| e["name"] == "sub" && e["encrypted"] == true),
+        "shared subfolder under encrypted EncVault must report encrypted=true: {shared_mounts:?}"
+    );
+
+    let (status, _, body) = send(
+        &server.app,
+        request("GET", "/api/sync/shared-tree", BOB, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tree = json_body(&body);
+    let tree_entries = tree["entries"].as_array().unwrap();
+    assert!(
+        tree_entries
+            .iter()
+            .filter(|e| e["path"].as_str().is_some_and(|p| p.contains("notes.txt")))
+            .all(|e| e["encrypted"] == true),
+        "shared-tree entries under encrypted ancestors must report encrypted=true: {tree_entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn password_change_revokes_existing_public_link_sessions() {
+    let server = setup().await;
+    mkdir(&server, ALICE, "/dav/pub").await;
+    assert_eq!(
+        upload(&server, ALICE, "/dav/pub/readme.txt", b"hello").await,
+        StatusCode::CREATED
+    );
+    let (status, _, body) = send(
+        &server.app,
+        json_request(
+            "POST",
+            "/api/shares",
+            ALICE,
+            &json!({
+                "path": "/pub",
+                "kind": "link",
+                "permission": "read",
+                "password": "first-password-123",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{:?}", json_body(&body));
+    let created = json_body(&body);
+    let share_id = created["id"].as_i64().unwrap();
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let (status, headers, _) = send(
+        &server.app,
+        Request::builder()
+            .method("POST")
+            .uri(format!("/public/{token}/unlock"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "password": "first-password-123" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let link_cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").to_string())
+        .find(|s| s.starts_with(&format!("kolimi_link_{share_id}=")))
+        .unwrap();
+
+    // Active cookie can access the public listing before password rotation.
+    let (status, _, _) = send(
+        &server.app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/public/{token}/list"))
+            .header(header::COOKIE, &link_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Owner updates link password; old unlock session must immediately fail.
+    let (status, _, _) = send(
+        &server.app,
+        json_request(
+            "PATCH",
+            &format!("/api/shares/{share_id}"),
+            ALICE,
+            &json!({ "password": "second-password-456" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &server.app,
+        Request::builder()
+            .method("GET")
+            .uri(format!("/public/{token}/list"))
+            .header(header::COOKIE, &link_cookie)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn concurrent_public_drop_uploads_do_not_overwrite() {
+    let server = setup().await;
+    mkdir(&server, ALICE, "/dav/drop").await;
+    let (status, _, body) = send(
+        &server.app,
+        json_request(
+            "POST",
+            "/api/shares",
+            ALICE,
+            &json!({
+                "path": "/drop",
+                "kind": "link",
+                "permission": "write",
+                "password": "",
+                "max_files": 10,
+                "max_bytes": 4096,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let token = json_body(&body)["token"].as_str().unwrap().to_string();
+
+    let futures = (0..6).map(|i| {
+        let app = server.app.clone();
+        let token = token.clone();
+        async move {
+            let payload = format!("upload-{i}");
+            let len = payload.len().to_string();
+            send(
+                &app,
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/public/{token}/upload?name=report.txt"))
+                    .header(header::CONTENT_LENGTH, len)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+        }
+    });
+    let results = futures_util::future::join_all(futures).await;
+    let mut names = std::collections::HashSet::new();
+    for (status, _, body) in results {
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let uploaded = json_body(&body);
+        names.insert(uploaded["name"].as_str().unwrap().to_string());
+    }
+    assert_eq!(names.len(), 6, "concurrent drops must get distinct names");
+
+    let (status, _, body) = send(
+        &server.app,
+        request("GET", "/api/browse?path=%2Fdrop", ALICE, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["entries"].as_array().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn leaving_group_preserves_share_keys_when_direct_share_remains() {
+    let server = setup().await;
+    mkdir(&server, ALICE, "/dav/teamdoc").await;
+    let alice = server.state.db.find_user(ALICE).await.unwrap().unwrap();
+    let bob = server.state.db.find_user(BOB).await.unwrap().unwrap();
+    let doc = server
+        .state
+        .vfs
+        .resolve(alice.id, "/teamdoc")
+        .await
+        .unwrap();
+    server
+        .state
+        .db
+        .set_share_key(doc.id, bob.id, b"wrapped-for-bob")
+        .await
+        .unwrap();
+
+    let group = server.state.db.create_group("Team").await.unwrap();
+    server
+        .state
+        .db
+        .add_group_member(group.id, bob.id)
+        .await
+        .unwrap();
+
+    let (status, user_share) = share(&server, ALICE, "/teamdoc", "user", Some(BOB), "read").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let user_share_id = user_share["id"].as_i64().unwrap();
+
+    let (status, group_share) =
+        share(&server, ALICE, "/teamdoc", "group", Some("Team"), "write").await;
+    assert_eq!(status, StatusCode::CREATED);
+    let group_share_id = group_share["id"].as_i64().unwrap();
+
+    // Leaving the group share must preserve Bob's wrapped key while the direct
+    // user share still exists.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            "DELETE",
+            &format!("/api/shares/{group_share_id}"),
+            BOB,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        server
+            .state
+            .db
+            .share_key(doc.id, bob.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the group itself also preserves keys covered by other shares.
+    server
+        .state
+        .db
+        .add_group_member(group.id, bob.id)
+        .await
+        .unwrap();
+    assert!(server.state.db.delete_group(group.id).await.unwrap());
+    assert!(
+        server
+            .state
+            .db
+            .share_key(doc.id, bob.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Revoking the final direct share clears the key.
+    let (status, _, _) = send(
+        &server.app,
+        request(
+            "DELETE",
+            &format!("/api/shares/{user_share_id}"),
+            ALICE,
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        server
+            .state
+            .db
+            .share_key(doc.id, bob.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

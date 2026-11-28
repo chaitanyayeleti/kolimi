@@ -190,26 +190,41 @@ pub async fn browse(
 
 async fn mount_entries(state: &AppState, user_id: i64) -> Result<Vec<Value>, kolimi_vfs::VfsError> {
     let mounts = state.vfs.received_mounts(user_id).await?;
-    // Encrypted flags are per owner tree; mounts are few, so one lookup
-    // per distinct owner.
+    // Encrypted flags are per owner tree; mounts are few, so batch lookups per
+    // distinct owner, checking both direct file keys and inherited folder flags.
+    let mut ids_by_owner: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::new();
+    for mount in &mounts {
+        ids_by_owner
+            .entry(mount.owner_id)
+            .or_default()
+            .push(mount.node_id);
+    }
     let mut encrypted_by_owner: std::collections::HashMap<i64, std::collections::HashSet<i64>> =
         std::collections::HashMap::new();
+    for (owner_id, node_ids) in ids_by_owner {
+        let mut set: std::collections::HashSet<i64> = state
+            .db
+            .encrypted_node_ids(owner_id)
+            .await?
+            .into_iter()
+            .collect();
+        let paths = state
+            .db
+            .node_paths_with_encryption(owner_id, &node_ids)
+            .await?;
+        for (node_id, (_, _, inherited)) in paths {
+            if inherited {
+                set.insert(node_id);
+            }
+        }
+        encrypted_by_owner.insert(owner_id, set);
+    }
     let mut out = Vec::with_capacity(mounts.len());
     for mount in &mounts {
-        let set = match encrypted_by_owner.get(&mount.owner_id) {
-            Some(set) => set.clone(),
-            None => {
-                let ids: std::collections::HashSet<i64> = state
-                    .db
-                    .encrypted_node_ids(mount.owner_id)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                encrypted_by_owner.insert(mount.owner_id, ids.clone());
-                ids
-            }
-        };
+        let is_encrypted = encrypted_by_owner
+            .get(&mount.owner_id)
+            .is_some_and(|set| set.contains(&mount.node_id));
         out.push(json!({
             "name": mount.name,
             "path": format!("/{SHARED_MOUNT}/{}", mount.name),
@@ -220,7 +235,7 @@ async fn mount_entries(state: &AppState, user_id: i64) -> Result<Vec<Value>, kol
             "shared": true,
             "owner": mount.owner_username,
             "permission": mount.permission.as_str(),
-            "encrypted": set.contains(&mount.node_id),
+            "encrypted": is_encrypted,
         }));
     }
     Ok(out)

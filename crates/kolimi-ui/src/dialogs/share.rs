@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::app::{encode, plural};
-use crate::components::{Icon, Modal, sanitize_svg};
+use crate::components::{Icon, Modal, qr_data_url};
 
 #[component]
 pub(crate) fn ShareDialog(
@@ -520,7 +520,7 @@ pub(crate) fn ShareDialog(
                                         }}
                                     </p>
                                     <code>{full.clone()}</code>
-                                    <div class="qr" inner_html=sanitize_svg(&qr)></div>
+                                    <div class="qr"><img src=qr_data_url(&qr) alt="QR code"/></div>
                                     {password
                                         .map(|password| {
                                             view! { <p>{format!("Password: {password}")}</p> }

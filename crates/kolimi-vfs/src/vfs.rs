@@ -159,6 +159,51 @@ impl Vfs {
     /// declared encrypted.
     pub async fn path_is_encrypted(&self, user_id: i64, raw: &str) -> Result<bool, VfsError> {
         let segments = path::parse(raw)?;
+        if let Some(rest) = crate::authz::shared_suffix(&segments) {
+            if rest.is_empty() {
+                return Ok(false);
+            }
+            let mounts = self.received_mounts(user_id).await?;
+            let Some(mount) = mounts.iter().find(|mount| mount.name == rest[0]) else {
+                return Ok(false);
+            };
+            let ancestors = self
+                .db
+                .node_paths_with_encryption(mount.owner_id, &[mount.node_id])
+                .await?;
+            if ancestors
+                .get(&mount.node_id)
+                .is_some_and(|(_, _, encrypted)| *encrypted)
+            {
+                return Ok(true);
+            }
+            if self.db.is_encrypted(mount.node_id).await? {
+                return Ok(true);
+            }
+            let Some(mount_row) = self
+                .db
+                .node_by_id(mount.owner_id, mount.node_id)
+                .await?
+                .filter(|node| node.trashed_at.is_none())
+            else {
+                return Ok(false);
+            };
+            let mut node = Node::from_db(mount_row)?;
+            if node.encrypted && node.is_dir() {
+                return Ok(true);
+            }
+            for segment in &rest[1..] {
+                let Some(child) = self.db.find_child(mount.owner_id, node.id, segment).await?
+                else {
+                    break;
+                };
+                node = Node::from_db(child)?;
+                if node.encrypted && node.is_dir() {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let mut node = self.root(user_id).await?;
         if node.encrypted {
             return Ok(true);
@@ -374,6 +419,67 @@ impl Vfs {
         self.record_usage(user_id, new_bytes).await?;
         self.finalize_put_at(user_id, parent_id, name, existing, &manifest)
             .await
+    }
+
+    /// Streams a body into a new file inside `parent_id`, picking the first
+    /// unused name (`name`, `name (2)`, ...) atomically on insertion so
+    /// concurrent public-drop uploads never overwrite each other.
+    pub async fn put_stream_unique<B, E>(
+        &self,
+        user_id: i64,
+        parent_id: i64,
+        name: &str,
+        stream: impl Stream<Item = Result<B, E>> + Unpin,
+        max_bytes: u64,
+    ) -> Result<Node, VfsError>
+    where
+        B: AsRef<[u8]>,
+        E: Display,
+    {
+        let max_bytes = self.quota_cap(user_id, max_bytes).await?;
+        let (manifest, _size, new_bytes) =
+            self.store.ingest_stream(user_id, stream, max_bytes).await?;
+        self.record_usage(user_id, new_bytes).await?;
+        let content_id = manifest.content_id();
+        let now = kolimi_db::now_millis();
+        for index in 1..=500 {
+            let candidate = unique_suffixed_name(name, index);
+            match self
+                .db
+                .insert_node(
+                    user_id,
+                    Some(parent_id),
+                    &candidate,
+                    "file",
+                    Some(content_id.as_bytes()),
+                    manifest.size as i64,
+                    now,
+                )
+                .await
+            {
+                Ok(node) => {
+                    let path = self.change_path(user_id, parent_id, &candidate).await?;
+                    self.db
+                        .record_change(
+                            user_id,
+                            &path,
+                            "upsert",
+                            Some(content_id.as_bytes()),
+                            manifest.size as i64,
+                            now,
+                            None,
+                        )
+                        .await?;
+                    let _ = self.db.touch_node(user_id, parent_id, now).await;
+                    return Node::from_db(node);
+                }
+                Err(kolimi_db::DbError::Conflict(_)) => continue,
+                Err(e) => return Err(VfsError::Db(e)),
+            }
+        }
+        Err(VfsError::Conflict(
+            "too many files with that name".to_string(),
+        ))
     }
 
     pub(crate) async fn finalize_put_at(
@@ -641,6 +747,12 @@ impl Vfs {
             _ => {
                 let (access, name) = self.resolve_parent_access(caller_id, raw).await?;
                 access.perm.require(crate::Perm::Write)?;
+                if existing_access
+                    .as_ref()
+                    .is_some_and(|existing| existing.node.is_dir())
+                {
+                    return Err(VfsError::IsCollection);
+                }
                 let owner_path = self
                     .change_path(access.owner_id, access.node.id, &name)
                     .await?;
@@ -1191,6 +1303,18 @@ fn quota_error(limit: u64) -> VfsError {
     VfsError::Store(kolimi_store::StoreError::TooLarge { limit })
 }
 
+fn unique_suffixed_name(name: &str, index: u32) -> String {
+    if index <= 1 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            format!("{stem} ({index}).{extension}")
+        }
+        _ => format!("{name} ({index})"),
+    }
+}
+
 pub(crate) fn to_db(node: &Node) -> DbNode {
     DbNode {
         id: node.id,
@@ -1713,5 +1837,66 @@ mod tests {
             .unwrap();
         assert!(vfs.stat(bob.id, "/secret.txt").await.unwrap().is_none());
         assert!(vfs.read(bob.id, "/secret.txt").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn path_is_encrypted_follows_shared_mounts_and_ancestors() {
+        let (dir, vfs, alice) = setup().await;
+        let db = Db::connect(&dir.path().join("test.db")).await.unwrap();
+        let bob = db.create_user("bob", "hash").await.unwrap();
+        vfs.mkdir(alice, "/EncVault").await.unwrap();
+        let vault = vfs.resolve(alice, "/EncVault").await.unwrap();
+        vfs.db
+            .set_folder_encrypted(alice, vault.id, true)
+            .await
+            .unwrap();
+        vfs.mkdir(alice, "/EncVault/sub").await.unwrap();
+        let sub = vfs.resolve(alice, "/EncVault/sub").await.unwrap();
+        vfs.db
+            .create_share(
+                alice,
+                sub.id,
+                "user",
+                Some(bob.id),
+                None,
+                "write",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            vfs.path_is_encrypted(bob.id, "/Shared with me/sub")
+                .await
+                .unwrap()
+        );
+        assert!(
+            vfs.path_is_encrypted(bob.id, "/Shared with me/sub/new.txt")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !vfs.path_is_encrypted(bob.id, "/Shared with me")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_manifest_rejects_directories() {
+        let (_dir, vfs, alice) = setup().await;
+        vfs.mkdir(alice, "/folder").await.unwrap();
+        let manifest = kolimi_chunk::Manifest {
+            version: kolimi_chunk::Manifest::VERSION,
+            chunks: Vec::new(),
+            size: 0,
+        };
+        assert!(matches!(
+            vfs.commit_manifest(alice, "/folder", &manifest, None, None)
+                .await,
+            Err(VfsError::IsCollection)
+        ));
     }
 }

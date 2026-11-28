@@ -587,3 +587,65 @@ async fn mfa_setup_blocks_the_api_until_totp_is_enabled() {
     .await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn scoped_app_password_blocks_percent_encoded_bypass_and_basic_me_bypass() {
+    let (_dir, _state, app) = setup().await;
+    let (status, cookies) = login(&app).await;
+    assert_eq!(status, StatusCode::OK);
+    let session_cookie = cookie(&cookies, "kolimi_session");
+    let csrf = cookie(&cookies, "kolimi_csrf");
+    let cookie_header = format!("kolimi_session={session_cookie}; kolimi_csrf={csrf}");
+
+    // HTTP Basic is still blocked on /api/me while allowed on /api/me/usage.
+    let (status, _, _) = send(
+        &app,
+        "GET",
+        "/api/me",
+        None,
+        &[("authorization", basic(PASS))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body, _) = send(
+        &app,
+        "POST",
+        "/api/me/app-passwords",
+        Some(json!({ "name": "Files only", "scopes": ["files:write"] })),
+        &[
+            ("content-type", "application/json".to_string()),
+            ("cookie", cookie_header),
+            ("x-csrf-token", csrf),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let app_password = body["token"].as_str().unwrap().to_string();
+
+    // Percent-encoding `calendars` must not slip past scope checks under `files:write`.
+    let (status, body, _) = send(
+        &app,
+        "PROPFIND",
+        "/dav/%63alendars/alice/",
+        None,
+        &[("authorization", basic(&app_password))],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["insufficient_scope"], true);
+
+    // PUT /api/files/key is authorized for `files:write` (reaches handler, not 403).
+    let (status, body, _) = send(
+        &app,
+        "PUT",
+        "/api/files/key",
+        Some(json!({ "path": "/missing.txt", "wrapped_key": STANDARD.encode(b"wrapped") })),
+        &[
+            ("content-type", "application/json".to_string()),
+            ("authorization", basic(&app_password)),
+        ],
+    )
+    .await;
+    assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+}

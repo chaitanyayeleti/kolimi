@@ -418,7 +418,7 @@ fn PasswordChange(view: RwSignal<View>) -> impl IntoView {
     let submit = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
         let new = new_password.get_untracked();
-        if new.chars().count() < 8 {
+        if new.chars().count() < 10 {
             error.set("Use at least 10 characters for the new password".to_string());
             return;
         }

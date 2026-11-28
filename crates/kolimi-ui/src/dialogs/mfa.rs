@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::app::{Logo, View, cycle_theme, signed_in_view};
-use crate::components::{ErrorText, Icon, Notice, sanitize_svg};
+use crate::components::{ErrorText, Icon, Notice, qr_data_url};
 
 fn sign_out() {
     if let Some(window) = web_sys::window() {
@@ -168,7 +168,7 @@ pub(crate) fn MfaSetup(view: RwSignal<View>) -> impl IntoView {
                                     begin["secret"].as_str().unwrap_or_default().to_string();
                                 view! {
                                     <div class="totp-enroll">
-                                        <div class="qr" inner_html=sanitize_svg(&svg)></div>
+                                        <div class="qr"><img src=qr_data_url(&svg) alt="QR code"/></div>
                                         <p class="muted">
                                             "Scan the QR code, or add this secret manually:"
                                         </p>

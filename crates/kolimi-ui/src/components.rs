@@ -342,13 +342,16 @@ pub fn EmptyState(
     }
 }
 
-/// Sanitizes SVG content to prevent XSS via `inner_html`.
-pub(crate) fn sanitize_svg(svg: &str) -> String {
-    svg.replace("<script", "<!-script")
-        .replace("</script>", "<-/script>")
-        .replace("onload=", "data-onload=")
-        .replace("onerror=", "data-onerror=")
-        .replace("onclick=", "data-onclick=")
+/// Encodes an SVG QR code as an inert image data URL.
+///
+/// SVG loaded through `<img>` cannot run scripts, event handlers, or script
+/// URIs, unlike SVG inserted with `inner_html`. The server-provided QR markup
+/// therefore never becomes active DOM.
+pub(crate) fn qr_data_url(svg: &str) -> String {
+    format!(
+        "data:image/svg+xml;base64,{}",
+        STANDARD.encode(svg.as_bytes())
+    )
 }
 
 fn device_display_name(device: &MlsDevice) -> String {
@@ -489,12 +492,12 @@ mod wasm_tests {
     }
 
     #[wasm_bindgen_test]
-    fn sanitize_svg_strips_scripts() {
-        let out = sanitize_svg("<svg><script>alert(1)</script><rect onload='x'/></svg>");
-        assert!(!out.contains("<script"));
-        assert!(!out.contains("</script>"));
-        // onload= is rewritten to data-onload= so it is inert.
-        assert!(out.contains("data-onload="));
+    fn qr_svg_is_loaded_as_inert_image_data() {
+        let url = qr_data_url("<svg><script>alert(1)</script></svg>");
+        assert!(url.starts_with("data:image/svg+xml;base64,"));
+        let encoded = url.split_once(',').expect("data URL payload").1;
+        let decoded = STANDARD.decode(encoded).expect("valid base64");
+        assert_eq!(decoded, b"<svg><script>alert(1)</script></svg>");
     }
 
     #[wasm_bindgen_test]

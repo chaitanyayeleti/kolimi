@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Extension, MatchedPath, Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -1198,7 +1198,7 @@ pub async fn handler(
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     };
-    (
+    let mut response = (
         [
             (header::VARY, "Accept"),
             (header::CACHE_CONTROL, "no-store"),
@@ -1206,7 +1206,16 @@ pub async fn handler(
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    if wants_html {
+        response.headers_mut().insert(
+            header::HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            ),
+        );
+    }
+    response
 }
 
 #[cfg(test)]

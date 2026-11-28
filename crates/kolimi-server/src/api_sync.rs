@@ -261,9 +261,10 @@ pub async fn shared_tree(
         }
         display.insert(key, name);
     }
+    type OwnerNodeMap = HashMap<i64, (Option<i64>, String, bool)>;
     let mut nodes_cache: HashMap<i64, Vec<kolimi_db::Node>> = HashMap::new();
     let mut encrypted_cache: HashMap<i64, std::collections::HashSet<i64>> = HashMap::new();
-    let mut info_cache: HashMap<i64, HashMap<i64, (Option<i64>, String)>> = HashMap::new();
+    let mut info_cache: HashMap<i64, OwnerNodeMap> = HashMap::new();
 
     for share in shares {
         if !seen.insert((share.owner_id, share.node_id)) {
@@ -289,11 +290,11 @@ pub async fn shared_tree(
         let nodes = &nodes_cache[&share.owner_id];
         let encrypted = &encrypted_cache[&share.owner_id];
 
-        // Build the id→(parent, name) map once per owner, not per share.
+        // Build the id→(parent, name, encrypted) map once per owner, not per share.
         if let std::collections::hash_map::Entry::Vacant(entry) = info_cache.entry(share.owner_id) {
-            let mut info: HashMap<i64, (Option<i64>, String)> = HashMap::new();
+            let mut info: OwnerNodeMap = HashMap::new();
             for node in nodes {
-                info.insert(node.id, (node.parent_id, node.name.clone()));
+                info.insert(node.id, (node.parent_id, node.name.clone(), node.encrypted));
             }
             entry.insert(info);
         }
@@ -303,19 +304,25 @@ pub async fn shared_tree(
             if node.kind != "file" {
                 continue;
             }
-            // The node itself, or a descendant of the shared directory.
+            // The node itself, or a descendant of the shared directory. Walk all
+            // the way to the owner root so folder-level encryption above the
+            // share mount point propagates to every descendant entry.
             let mut current = Some(node.id);
             let mut relative = Vec::new();
             let mut belongs = false;
+            let mut is_node_encrypted = encrypted.contains(&node.id) || node.encrypted;
             while let Some(id) = current {
-                if id == share.node_id {
-                    belongs = true;
-                    break;
-                }
-                let Some((parent, name)) = info.get(&id) else {
+                let Some((parent, name, dir_encrypted)) = info.get(&id) else {
                     break;
                 };
-                relative.push(name.clone());
+                if *dir_encrypted {
+                    is_node_encrypted = true;
+                }
+                if id == share.node_id {
+                    belongs = true;
+                } else if !belongs {
+                    relative.push(name.clone());
+                }
                 current = *parent;
             }
             if !belongs {
@@ -334,7 +341,7 @@ pub async fn shared_tree(
                 "content_id": node.content_id.as_deref().and_then(bytes_to_hash_hex),
                 "size": node.size,
                 "modified_at": node.modified_at,
-                "encrypted": encrypted.contains(&node.id),
+                "encrypted": is_node_encrypted,
                 "owner": share.owner_username,
                 "shared": true,
                 "etag": etag_for(node),

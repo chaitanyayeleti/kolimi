@@ -147,7 +147,13 @@ pub async fn handler(
     if access.node.is_dir() {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
-    if state.db.is_encrypted(access.node.id).await.unwrap_or(true) {
+    if state.db.is_encrypted(access.node.id).await.unwrap_or(true)
+        || state
+            .vfs
+            .path_is_encrypted(user.user_id, &query.path)
+            .await
+            .unwrap_or(true)
+    {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     let Some(kind) = classify(&access.node.name) else {

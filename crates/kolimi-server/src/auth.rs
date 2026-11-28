@@ -14,7 +14,8 @@ use kolimi_auth::{CurrentUser, cache::credential_cache_key, password, token};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    AppState, CSRF_COOKIE, SESSION_COOKIE, app_scope::AppPasswordAuth, app_scope::authorize_scope,
+    AppState, CSRF_COOKIE, SESSION_COOKIE,
+    app_scope::{AppPasswordAuth, authorize_scope, normalize_path},
     hardening,
 };
 
@@ -36,12 +37,13 @@ pub async fn require_auth(
     next: Next,
 ) -> Result<Response, Response> {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let raw_path = req.uri().path().to_string();
+    let norm_path = normalize_path(&raw_path);
     let headers = req.headers().clone();
 
     // A read-only metrics token is accepted only by /metrics. It never
     // authenticates any other route and does not create a session.
-    if path == "/metrics" && metrics_token_ok(&state, &headers) {
+    if norm_path.as_deref() == Some("/metrics") && metrics_token_ok(&state, &headers) {
         req.extensions_mut().insert(CurrentUser {
             user_id: 0,
             username: "metrics".to_string(),
@@ -61,26 +63,30 @@ pub async fn require_auth(
         state.trust_proxy,
     );
 
-    let (user, via_cookie, app_password) = match authenticate(&state, &headers, &ip, &path).await {
-        Ok(authenticated) => authenticated,
-        Err(mut response) => {
-            // Only WebDAV surfaces may ask the client for HTTP Basic
-            // credentials. Challenging `/api/*` makes browsers cache the
-            // password for the whole origin and silently authenticate with
-            // it: no session cookie is ever created, sign-out has nothing
-            // to revoke, and stale credentials shadow real sessions.
-            if !path.starts_with("/dav") {
-                response.headers_mut().remove(header::WWW_AUTHENTICATE);
+    let (user, via_cookie, app_password) =
+        match authenticate(&state, &headers, &ip, norm_path.as_deref(), &raw_path).await {
+            Ok(authenticated) => authenticated,
+            Err(mut response) => {
+                // Only WebDAV surfaces may ask the client for HTTP Basic
+                // credentials. Challenging `/api/*` makes browsers cache the
+                // password for the whole origin and silently authenticate with
+                // it: no session cookie is ever created, sign-out has nothing
+                // to revoke, and stale credentials shadow real sessions.
+                if !norm_path
+                    .as_deref()
+                    .is_some_and(|p| p == "/dav" || p.starts_with("/dav/"))
+                {
+                    response.headers_mut().remove(header::WWW_AUTHENTICATE);
+                }
+                return Err(response);
             }
-            return Err(response);
-        }
-    };
+        };
 
     // A forced password rotation blocks every surface except the probe and
     // the two calls needed to replace the password. This includes WebDAV,
     // Basic-auth scripts, and the sync client: a temporary password cannot
     // be used to move data.
-    if user.must_change_password && !forced_password_change_allowed(&method, &path) {
+    if user.must_change_password && !forced_password_change_allowed(&method, norm_path.as_deref()) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -91,7 +97,7 @@ pub async fn require_auth(
             .into_response());
     }
 
-    if user.must_setup_mfa && !forced_mfa_setup_allowed(&method, &path) {
+    if user.must_setup_mfa && !forced_mfa_setup_allowed(&method, norm_path.as_deref()) {
         return Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -107,7 +113,7 @@ pub async fn require_auth(
     // scope check never falls back to the session cookie: the credential that
     // authenticated this request is the one that must be authorized.
     if let Some(app) = &app_password
-        && !authorize_scope(&method, &path, &app.scopes)
+        && !authorize_scope(&method, &raw_path, &app.scopes)
     {
         return Err((
             StatusCode::FORBIDDEN,
@@ -132,7 +138,7 @@ pub async fn require_auth(
     // Signing out is exempt: the worst case without CSRF is that someone
     // logs you out (no data access), and requiring the token made a
     // missing/stale cookie turn "log out" into a dead end.
-    let is_logout = method == Method::DELETE && req.uri().path() == "/api/session";
+    let is_logout = method == Method::DELETE && norm_path.as_deref() == Some("/api/session");
     if via_cookie
         && is_mutating
         && !is_logout
@@ -166,7 +172,11 @@ enum Credentials {
     Cookie(String),
 }
 
-fn extract_credentials(headers: &HeaderMap, path: &str) -> Option<Credentials> {
+fn extract_credentials(
+    headers: &HeaderMap,
+    path: Option<&str>,
+    raw_path: &str,
+) -> Option<Credentials> {
     // The session cookie always wins. Browsers attach cached HTTP Basic
     // credentials to every same-origin request once challenged, and if the
     // `Authorization` header were preferred those stale credentials would
@@ -185,7 +195,7 @@ fn extract_credentials(headers: &HeaderMap, path: &str) -> Option<Credentials> {
         if scheme.eq_ignore_ascii_case("bearer") {
             return Some(Credentials::Bearer(rest.trim().to_string()));
         }
-        if scheme.eq_ignore_ascii_case("basic") && basic_allowed(path) {
+        if scheme.eq_ignore_ascii_case("basic") && basic_allowed(path, raw_path) {
             let (username, password) = decode_basic(rest.trim())?;
             return Some(Credentials::Basic { username, password });
         }
@@ -200,13 +210,22 @@ fn extract_credentials(headers: &HeaderMap, path: &str) -> Option<Credentials> {
 /// sync client and the desktop app. The one exception is `/api/me`: it is
 /// the web UI's session probe, and accepting Basic there lets a browser's
 /// cached credentials skip the login form entirely and survive sign-out.
-fn basic_allowed(path: &str) -> bool {
-    path != "/api/me"
+fn basic_allowed(norm_path: Option<&str>, raw_path: &str) -> bool {
+    match norm_path {
+        Some(p) => p != "/api/me",
+        // Malformed WebDAV traversal paths like `/dav/..%2Fescape.txt` still
+        // pass Basic auth so the DAV parser returns `400 Bad Request` rather
+        // than masking them as `401 Unauthorized`.
+        None => raw_path.starts_with("/dav/"),
+    }
 }
 
 /// Endpoints a user with `must_change_password` may still call: enough to
 /// discover the state, re-authenticate, replace the password, and sign out.
-fn forced_password_change_allowed(method: &Method, path: &str) -> bool {
+fn forced_password_change_allowed(method: &Method, path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
     (method == Method::GET && path == "/api/me")
         || (method == Method::POST && matches!(path, "/api/me/password" | "/api/reauth"))
         || (method == Method::DELETE && path == "/api/session")
@@ -214,7 +233,10 @@ fn forced_password_change_allowed(method: &Method, path: &str) -> bool {
 
 /// Endpoints a user with `must_setup_mfa` may still call: enough to enroll
 /// TOTP or a passkey, confirm presence, and sign out.
-fn forced_mfa_setup_allowed(method: &Method, path: &str) -> bool {
+fn forced_mfa_setup_allowed(method: &Method, path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
     (method == Method::GET && matches!(path, "/api/me" | "/api/totp" | "/api/passkeys"))
         || (method == Method::POST
             && matches!(
@@ -257,9 +279,10 @@ async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     ip: &str,
-    path: &str,
+    path: Option<&str>,
+    raw_path: &str,
 ) -> Result<(CurrentUser, bool, Option<AppPasswordAuth>), Response> {
-    match extract_credentials(headers, path) {
+    match extract_credentials(headers, path, raw_path) {
         Some(Credentials::Basic { username, password }) => {
             let (user, app) = authenticate_basic(state, &username, &password, ip).await?;
             Ok((user, false, app))
@@ -585,5 +608,36 @@ mod tests {
         empty.insert(header::COOKIE, HeaderValue::from_static("kolimi_csrf="));
         empty.insert("x-csrf-token", HeaderValue::from_static(""));
         assert!(csrf_double_submit(&empty).is_none());
+    }
+
+    #[test]
+    fn normalized_path_blocks_encoded_basic_auth_on_me() {
+        assert!(!basic_allowed(
+            normalize_path("/api/me").as_deref(),
+            "/api/me"
+        ));
+        assert!(!basic_allowed(
+            normalize_path("/%61pi/me").as_deref(),
+            "/%61pi/me"
+        ));
+        assert!(!basic_allowed(
+            normalize_path("/api/me/").as_deref(),
+            "/api/me/"
+        ));
+        assert!(!basic_allowed(
+            normalize_path("//api//me").as_deref(),
+            "//api//me"
+        ));
+        assert!(!basic_allowed(None, "/api/me%00"));
+        assert!(basic_allowed(None, "/dav/..%2Fescape.txt"));
+        assert!(basic_allowed(
+            normalize_path("/dav/docs/a.txt").as_deref(),
+            "/dav/docs/a.txt"
+        ));
+        assert!(forced_password_change_allowed(
+            &Method::GET,
+            normalize_path("/%61pi/me").as_deref()
+        ));
+        assert!(!forced_password_change_allowed(&Method::GET, None));
     }
 }

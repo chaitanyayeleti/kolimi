@@ -288,6 +288,13 @@ fn clamp_timeout(timeout_secs: u64) -> u64 {
 
 fn new_token(counter: &mut u64, owner: i64, path: &str) -> String {
     *counter = counter.wrapping_add(1);
+    let mut random = [0u8; 32];
+    if getrandom::fill(&mut random).is_ok() {
+        let mut buf = Vec::with_capacity(32 + 16);
+        buf.extend_from_slice(&random);
+        buf.extend_from_slice(&counter.to_le_bytes());
+        return format!("opaquelocktoken:{}", blake3::hash(&buf).to_hex());
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -553,5 +560,21 @@ mod tests {
         assert_eq!(parse_timeout("Infinite"), MAX_TIMEOUT);
         assert_eq!(parse_timeout("garbage"), 0);
         assert_eq!(lock_token_value("<opaquelocktoken:x>"), "opaquelocktoken:x");
+    }
+
+    #[test]
+    fn lock_tokens_are_opaque_and_high_entropy() {
+        let locks = LockManager::new();
+        let a = locks
+            .lock(1, "/a", Scope::Exclusive, None, false, 60)
+            .unwrap();
+        locks.unlock(1, "/a", &a.token).unwrap();
+        let b = locks
+            .lock(1, "/a", Scope::Exclusive, None, false, 60)
+            .unwrap();
+        assert!(a.token.starts_with("opaquelocktoken:"));
+        assert!(b.token.starts_with("opaquelocktoken:"));
+        assert_ne!(a.token, b.token);
+        assert_eq!(a.token.len(), "opaquelocktoken:".len() + 64);
     }
 }

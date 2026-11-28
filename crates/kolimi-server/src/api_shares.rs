@@ -532,11 +532,12 @@ pub async fn delete(
         if let Some(group_id) = share.recipient_group_id {
             let members = state.db.group_members(group_id).await.unwrap_or_default();
             if members.iter().any(|m| m.id == user.user_id) {
-                // Leave: drop membership and this member's wrapped keys only.
+                // Leave: drop membership and this member's wrapped keys only if
+                // no other share covers the node.
                 let _ = state.db.remove_group_member(group_id, user.user_id).await;
                 let _ = state
                     .db
-                    .delete_share_keys(share.node_id, user.user_id)
+                    .delete_share_keys_if_unshared(share.node_id, user.user_id)
                     .await;
                 audit(
                     &state,
@@ -569,7 +570,10 @@ pub async fn delete(
             if share.kind == "user"
                 && let Some(recipient) = share.recipient_user_id
             {
-                let _ = state.db.delete_share_keys(share.node_id, recipient).await;
+                let _ = state
+                    .db
+                    .delete_share_keys_if_unshared(share.node_id, recipient)
+                    .await;
             }
             if share.kind == "group"
                 && let Some(group_id) = share.recipient_group_id
@@ -871,24 +875,16 @@ pub async fn public_upload(
             .into_response();
     }
 
-    // Never overwrite: pick the first free suffix. The owner sees ordinary
-    // files in the chosen folder.
-    let Some(target_name) = next_free_name(&state, share.owner_id, node.id, &name).await else {
-        let _ = state.db.release_upload(share.id, declared as i64).await;
-        return conflict("too many files with that name");
-    };
-    let target = if root_path == "/" {
-        format!("/{target_name}")
-    } else {
-        format!("{root_path}/{target_name}")
-    };
+    // Never overwrite: atomically pick the first free suffix on insert. The
+    // owner sees ordinary files in the chosen folder.
     let stream = Box::pin(body.into_data_stream());
     let result = state
         .vfs
-        .put_stream(share.owner_id, &target, stream, declared)
+        .put_stream_unique(share.owner_id, node.id, &name, stream, declared)
         .await;
     match result {
         Ok(uploaded) => {
+            let target_name = uploaded.name.clone();
             if uploaded.size != declared {
                 let delta = uploaded.size as i64 - declared as i64;
                 let _ = state.db.adjust_upload_bytes(share.id, delta).await;
@@ -932,6 +928,7 @@ pub async fn public_upload(
                     Json(json!({ "error": "the file exceeds the remaining storage" })),
                 )
                     .into_response(),
+                kolimi_vfs::VfsError::Conflict(ref message) => conflict(message),
                 _ => api::internal_error(),
             }
         }
@@ -955,35 +952,6 @@ fn sanitize_upload_name(raw: &str) -> Option<String> {
         return None;
     }
     Some(name.to_string())
-}
-
-fn suffixed_name(name: &str, index: u32) -> String {
-    if index <= 1 {
-        return name.to_string();
-    }
-    match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
-            format!("{stem} ({index}).{extension}")
-        }
-        _ => format!("{name} ({index})"),
-    }
-}
-
-async fn next_free_name(
-    state: &AppState,
-    owner_id: i64,
-    parent_id: i64,
-    name: &str,
-) -> Option<String> {
-    for index in 1..=500 {
-        let candidate = suffixed_name(name, index);
-        match state.db.find_child(owner_id, parent_id, &candidate).await {
-            Ok(None) => return Some(candidate),
-            Ok(Some(_)) => continue,
-            Err(_) => return None,
-        }
-    }
-    None
 }
 
 /// `POST /public/{token}/unlock` — exchange a password for a session cookie.
@@ -1015,6 +983,7 @@ pub async fn public_unlock(
         )
             .into_response();
     }
+    let expected_hash = password_hash.clone();
     let candidate = req.password.clone();
     let verified = tokio::task::spawn_blocking(move || {
         password::verify_password(&password_hash, &candidate).unwrap_or(false)
@@ -1050,13 +1019,14 @@ pub async fn public_unlock(
     };
     let hash = token::hash_token(&session_token);
     let expires_at = kolimi_db::now_millis() + LINK_SESSION_TTL_MILLIS;
-    if state
+    match state
         .db
-        .create_link_session(share.id, &hash, expires_at)
+        .create_link_session_checked(share.id, &hash, expires_at, Some(&expected_hash))
         .await
-        .is_err()
     {
-        return api::internal_error();
+        Ok(true) => {}
+        Ok(false) => return api::unauthorized("link password changed"),
+        Err(_) => return api::internal_error(),
     }
 
     let mut response = StatusCode::NO_CONTENT.into_response();
@@ -1187,7 +1157,10 @@ async fn remove_group_share_keys(state: &AppState, owner_id: i64, node_id: i64, 
     if let Ok(members) = state.db.group_members(group_id).await {
         for member in members {
             if !still_authorized.contains(&member.id) {
-                let _ = state.db.delete_share_keys(node_id, member.id).await;
+                let _ = state
+                    .db
+                    .delete_share_keys_if_unshared(node_id, member.id)
+                    .await;
             }
         }
     }
