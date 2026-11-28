@@ -21,6 +21,8 @@ follow [Semantic Versioning](https://semver.org/).
 - Browse mount encryption flags fail closed on database errors instead of
   reporting an encrypted mount as plaintext.
 - Autostart `.desktop` entries escape `%` field codes in the executable path.
+- Updated `url` to 2.5.9 for RUSTSEC-2026-0592 (stack overflow in nested
+  `blob:` URLs).
 
 ### Fixed
 - Shared-mount and inherited-folder encryption is reflected consistently in
