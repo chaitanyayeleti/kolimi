@@ -48,7 +48,8 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.press("label:Search")?;
     app.wait_for("Search your files")?;
     app.press("label:Shared")?;
-    app.wait_for("Shared with you")?;
+    app.wait_for("Received")?;
+    app.wait_for("Shared by me")?;
     app.press("label:Trash")?;
     app.wait_for("Items here can be restored or permanently deleted.")?;
     app.press("label:Settings")?;
