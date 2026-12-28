@@ -2887,6 +2887,7 @@ dependencies = [
 name = "kolimi-desktop"
 version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "env_logger",
  "futures-util",
  "keyring",

@@ -19,6 +19,7 @@ pub enum ApiError {
     Unauthorized,
     Forbidden,
     NotFound,
+    Unsupported,
     Conflict,
     RateLimited,
     Http { status: u16, message: String },
@@ -74,6 +75,7 @@ impl fmt::Display for ApiError {
             ApiError::Unauthorized => f.write_str("sign in again — credentials were rejected"),
             ApiError::Forbidden => f.write_str("you do not have permission for this action"),
             ApiError::NotFound => f.write_str("not found"),
+            ApiError::Unsupported => f.write_str("no preview is available for this file"),
             ApiError::Conflict => f.write_str("that item already exists"),
             ApiError::RateLimited => f.write_str("too many attempts — wait a minute and try again"),
             ApiError::Http { status, message } => {
@@ -167,6 +169,15 @@ impl TrashEntry {
     pub fn is_dir(&self) -> bool {
         self.kind == "dir"
     }
+}
+
+/// A native preview returned by `GET /api/preview`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewData {
+    /// A server-rendered PNG thumbnail.
+    Image(Vec<u8>),
+    /// A plain-text head of the file.
+    Text(String),
 }
 
 /// An authenticated native API client for one account.
@@ -447,6 +458,56 @@ impl ApiClient {
         Err(ApiError::from_response(status, &text))
     }
 
+    /// Fetches a native preview (thumbnail or text head) for one plaintext
+    /// file through `GET /api/preview`.
+    pub async fn preview(&self, path: &str, size: u32) -> Result<PreviewData, ApiError> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .append_pair("size", &size.to_string())
+            .finish();
+        let response = self
+            .http
+            .get(self.url(&format!("/api/preview?{query}")))
+            .basic_auth(&self.username, Some(&self.token))
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+                | StatusCode::PAYLOAD_TOO_LARGE
+                | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            return Err(ApiError::Unsupported);
+        }
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ApiError::from_response(status, &text));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        if content_type.starts_with("image/") {
+            Ok(PreviewData::Image(bytes.to_vec()))
+        } else if content_type.starts_with("text/") {
+            Ok(PreviewData::Text(
+                String::from_utf8_lossy(&bytes).into_owned(),
+            ))
+        } else {
+            Err(ApiError::Decode(format!(
+                "unexpected preview content type: {content_type}"
+            )))
+        }
+    }
+
     /// Lists recoverable deleted items from `GET /api/trash`.
     pub async fn list_trash(&self) -> Result<TrashResponse, ApiError> {
         self.get_json("/api/trash").await
@@ -483,18 +544,26 @@ mod tests {
     use std::net::TcpListener;
 
     fn stub_server(status: &'static str, body: impl Into<String>) -> String {
-        let body = body.into();
+        stub_server_bytes(status, "application/json", body.into().into_bytes())
+    }
+
+    fn stub_server_bytes(
+        status: &'static str,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buffer = [0u8; 4096];
             let _ = stream.read(&mut buffer);
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let headers = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            stream.write_all(response.as_bytes()).unwrap();
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(&body).unwrap();
         });
         format!("http://{address}")
     }
@@ -563,6 +632,45 @@ mod tests {
         assert_eq!(join_remote_path("/", "Docs"), "/Docs");
         assert_eq!(join_remote_path("/Docs", "Notes.md"), "/Docs/Notes.md");
         assert_eq!(join_remote_path("/Docs/", "Sub"), "/Docs/Sub");
+    }
+
+    #[tokio::test]
+    async fn preview_decodes_text_and_images() {
+        let text_server = stub_server_bytes(
+            "200 OK",
+            "text/plain; charset=utf-8",
+            b"# Notes\nhello".to_vec(),
+        );
+        let client = ApiClient::new(&text_server, "alice", "app-password").unwrap();
+        assert_eq!(
+            client.preview("/Docs/Notes.md", 512).await.unwrap(),
+            PreviewData::Text("# Notes\nhello".to_string())
+        );
+
+        let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let image_server = stub_server_bytes("200 OK", "image/png", png.clone());
+        let client = ApiClient::new(&image_server, "alice", "app-password").unwrap();
+        assert_eq!(
+            client.preview("/Photos/cat.png", 512).await.unwrap(),
+            PreviewData::Image(png)
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_maps_unsupported_and_http_errors() {
+        let unsupported = stub_server_bytes("415 Unsupported Media Type", "text/plain", Vec::new());
+        let client = ApiClient::new(&unsupported, "alice", "app-password").unwrap();
+        assert_eq!(
+            client.preview("/Docs/data.bin", 512).await.unwrap_err(),
+            ApiError::Unsupported
+        );
+
+        let forbidden = stub_server("403 Forbidden", r#"{"error":"no access"}"#);
+        let client = ApiClient::new(&forbidden, "alice", "app-password").unwrap();
+        assert_eq!(
+            client.preview("/Other/secret.txt", 512).await.unwrap_err(),
+            ApiError::Forbidden
+        );
     }
 
     #[tokio::test]
