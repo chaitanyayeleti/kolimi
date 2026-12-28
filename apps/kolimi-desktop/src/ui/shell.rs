@@ -304,6 +304,21 @@ struct ShareDialogState {
     result: Option<ShareEntry>,
 }
 
+#[derive(Clone, Default, PartialEq)]
+struct LinkDialogState {
+    open: bool,
+    server: String,
+    username: String,
+    link_id: i64,
+    name: String,
+    path: String,
+    expiry: String,
+    password: String,
+    remove_password: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
 enum PreviewFailure {
     Unavailable(String),
     Error(String),
@@ -645,6 +660,8 @@ pub fn install_shortcuts() {
             close_prompt();
         } else if share_dialog_is_open() {
             close_share_dialog();
+        } else if link_dialog_is_open() {
+            close_link_dialog();
         }
     });
     let down = on_key_with_handle(
@@ -748,6 +765,7 @@ pub fn screen() -> impl IntoElement {
         .child(when(palette_is_open, palette_overlay))
         .child(when(prompt_is_open, prompt_overlay))
         .child(when(share_dialog_is_open, share_dialog_overlay))
+        .child(when(link_dialog_is_open, link_dialog_overlay))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -3255,6 +3273,13 @@ fn link_share_row(entry: ReadSignal<ShareEntry>) -> AnyElement {
                     move || copy_public_link(share_id),
                 ))
                 .child(button_icon(
+                    Icon::Settings,
+                    "Link settings",
+                    ButtonKind::Secondary,
+                    revoke_disabled,
+                    move || open_link_settings(share_id),
+                ))
+                .child(button_icon(
                     Icon::Trash,
                     "Revoke",
                     ButtonKind::Danger,
@@ -4958,6 +4983,299 @@ fn share_dialog_overlay() -> impl IntoElement {
                         share_dialog_result,
                     )
                     .otherwise(share_dialog_form),
+                ),
+        )
+}
+
+fn link_dialog() -> Signal<LinkDialogState> {
+    global::<LinkDialogState>()
+}
+
+fn link_dialog_is_open() -> bool {
+    link_dialog().get().open
+}
+
+fn close_link_dialog() {
+    link_dialog().set(LinkDialogState::default());
+}
+
+fn open_link_settings(share_id: i64) {
+    let shared = shared_ui().get_untracked();
+    let Some(share) = shared
+        .owned
+        .as_ref()
+        .and_then(|owned| owned.iter().find(|share| share.id == share_id))
+        .cloned()
+    else {
+        return;
+    };
+    link_dialog().set(LinkDialogState {
+        open: true,
+        server: shared.server,
+        username: shared.username,
+        link_id: share.id,
+        name: if share.name.is_empty() {
+            share.path.clone()
+        } else {
+            share.name
+        },
+        path: share.path,
+        expiry: "keep".to_string(),
+        password: String::new(),
+        remove_password: false,
+        busy: false,
+        error: None,
+    });
+}
+
+fn submit_link_settings() {
+    let state = link_dialog().get_untracked();
+    if !state.open || state.busy {
+        return;
+    }
+    if !state.remove_password
+        && !state.password.trim().is_empty()
+        && state.password.chars().count() < 10
+    {
+        link_dialog().update(|dialog| {
+            dialog.error = Some("Password must be at least 10 characters".to_string())
+        });
+        return;
+    }
+    let update = api::UpdateShare {
+        permission: None,
+        password: if state.remove_password {
+            Some(String::new())
+        } else if state.password.trim().is_empty() {
+            None
+        } else {
+            Some(state.password.clone())
+        },
+        expires_in_secs: if state.expiry == "keep" {
+            None
+        } else {
+            Some(share_expiry_seconds(&state.expiry))
+        },
+    };
+    link_dialog().update(|dialog| {
+        dialog.busy = true;
+        dialog.error = None;
+    });
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(state.server, state.username).await?;
+            client
+                .update_share(state.link_id, &update)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                link_dialog().set(LinkDialogState::default());
+                store::okay("Link settings updated");
+                shared_reload();
+            }
+            Err(error) => {
+                link_dialog().update(|dialog| {
+                    dialog.busy = false;
+                    dialog.error = Some(error);
+                });
+            }
+        }
+    });
+}
+
+fn link_expiry_choices() -> impl IntoElement {
+    let choices = ["keep", "1d", "7d", "30d", "never"]
+        .into_iter()
+        .map(|value| {
+            let label = match value {
+                "keep" => "Keep current",
+                "1d" => "1 day",
+                "7d" => "7 days",
+                "30d" => "30 days",
+                _ => "Never",
+            };
+            share_segment(
+                label,
+                move || link_dialog().with(|dialog| dialog.expiry == value),
+                false,
+                move || {
+                    link_dialog().update(|dialog| {
+                        dialog.expiry = value.to_string();
+                        dialog.error = None;
+                    });
+                },
+            )
+            .into_element()
+        })
+        .collect();
+    share_segment_group(choices)
+}
+
+fn link_password_input() -> nsh_base::Input {
+    share_input(
+        base_input()
+            .value(move || link_dialog().with(|dialog| dialog.password.clone()))
+            .on_change(move |text: &str| {
+                link_dialog().update(|dialog| {
+                    dialog.password = text.to_owned();
+                    dialog.error = None;
+                });
+            })
+            .on_submit(move |_: &str| submit_link_settings()),
+    )
+    .placeholder("New password (blank = keep current)")
+}
+
+fn link_remove_password_checkbox() -> impl IntoElement {
+    base_button()
+        .role(AccessibilityRole::Checkbox)
+        .accessibility_label("Remove password protection")
+        .on_press(move || {
+            link_dialog().update(|dialog| {
+                dialog.remove_password = !dialog.remove_password;
+                dialog.error = None;
+            });
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .py(px(2.0))
+        .focus_visible(|s| {
+            s.outline(px(2.0))
+                .outline_color(ACCENT)
+                .outline_offset(px(2.0))
+        })
+        .child(
+            view()
+                .size(px(18.0))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(move || {
+                    if link_dialog().with(|dialog| dialog.remove_password) {
+                        ACCENT
+                    } else {
+                        BORDER_STRONG
+                    }
+                })
+                .bg(move || {
+                    if link_dialog().with(|dialog| dialog.remove_password) {
+                        ACCENT
+                    } else {
+                        SURFACE
+                    }
+                })
+                .child(
+                    text(move || {
+                        if link_dialog().with(|dialog| dialog.remove_password) {
+                            "✓"
+                        } else {
+                            ""
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ACCENT_FG),
+                ),
+        )
+        .child(
+            text("Remove password protection")
+                .text_size(px(type_size::BODY))
+                .text_color(FG),
+        )
+}
+
+fn link_dialog_overlay() -> impl IntoElement {
+    let state = link_dialog();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1160)
+        .bg(BACKDROP)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(450.0))
+                .max_w(relative(0.92))
+                .flex_col()
+                .gap(px(space::MD))
+                .p(px(space::LG))
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(
+                    text("Link settings")
+                        .text_size(px(type_size::HEADING))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FG),
+                )
+                .child(
+                    text(move || state.with(|dialog| format!("{} · {}", dialog.name, dialog.path)))
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED)
+                        .number_of_lines(1),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            text("EXPIRY")
+                                .text_size(px(type_size::MICRO))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(FAINT),
+                        )
+                        .child(link_expiry_choices()),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(
+                            text("PASSWORD")
+                                .text_size(px(type_size::MICRO))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(FAINT),
+                        )
+                        .child(when(
+                            move || !state.with(|dialog| dialog.remove_password),
+                            link_password_input,
+                        ))
+                        .child(link_remove_password_checkbox()),
+                )
+                .child(when(
+                    move || state.with(|dialog| dialog.error.is_some()),
+                    move || {
+                        notice(Tone::Danger, move || {
+                            state.with(|dialog| dialog.error.clone().unwrap_or_default())
+                        })
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(space::SM))
+                        .child(button(
+                            "Cancel",
+                            ButtonKind::Ghost,
+                            false,
+                            close_link_dialog,
+                        ))
+                        .child(button(
+                            "Save",
+                            ButtonKind::Primary,
+                            move || state.with(|dialog| dialog.busy),
+                            submit_link_settings,
+                        )),
                 ),
         )
 }

@@ -188,6 +188,19 @@ pub struct NewShare {
     pub expires_in_secs: Option<i64>,
 }
 
+/// Request body for `PATCH /api/shares/{id}`. Omitted fields stay unchanged;
+/// for links `password: ""` clears a password and `expires_in_secs: 0`
+/// removes expiry.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct UpdateShare {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<i64>,
+}
+
 /// Response from `GET /api/shares/owned`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct OwnedSharesResponse {
@@ -619,15 +632,24 @@ impl ApiClient {
         self.delete(&format!("/api/shares/{id}")).await
     }
 
-    /// Updates a user/group share permission through `PATCH /api/shares/{id}`.
-    pub async fn update_share_permission(&self, id: i64, permission: &str) -> Result<(), ApiError> {
+    /// Updates a share through `PATCH /api/shares/{id}`.
+    pub async fn update_share(&self, id: i64, update: &UpdateShare) -> Result<(), ApiError> {
         let _: serde_json::Value = self
-            .patch_json(
-                &format!("/api/shares/{id}"),
-                &serde_json::json!({ "permission": permission }),
-            )
+            .patch_json(&format!("/api/shares/{id}"), update)
             .await?;
         Ok(())
+    }
+
+    /// Updates a user/group share permission through `PATCH /api/shares/{id}`.
+    pub async fn update_share_permission(&self, id: i64, permission: &str) -> Result<(), ApiError> {
+        self.update_share(
+            id,
+            &UpdateShare {
+                permission: Some(permission.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// Searches the caller's indexed filenames and file contents through
@@ -863,6 +885,64 @@ mod tests {
         assert_eq!(share.id, 12);
         assert_eq!(share.url.as_deref(), Some("/s/tok12"));
         assert_eq!(share.password.as_deref(), Some("gen-pass-123"));
+    }
+
+    #[tokio::test]
+    async fn update_share_sends_only_changed_link_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + length {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body = request[header_end..].to_vec();
+            let response = b"{\"id\":12,\"x\":1}";
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len()
+            );
+            stream.write_all(headers.as_bytes()).unwrap();
+            stream.write_all(response).unwrap();
+            body
+        });
+        let client = ApiClient::new(&format!("http://{address}"), "alice", "app-password").unwrap();
+        client
+            .update_share(
+                12,
+                &UpdateShare {
+                    permission: None,
+                    password: Some(String::new()),
+                    expires_in_secs: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&handle.join().unwrap()).unwrap();
+        assert!(body.get("permission").is_none());
+        assert_eq!(body["password"], "");
+        assert_eq!(body["expires_in_secs"], 0);
     }
 
     #[tokio::test]
