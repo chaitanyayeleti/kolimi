@@ -45,6 +45,8 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.wait_for("Search or run a command…")?;
 
     // Sidebar navigation swaps native screens without any WebView.
+    app.press("label:Search")?;
+    app.wait_for("Search your files")?;
     app.press("label:Shared")?;
     app.wait_for("Shared with you")?;
     app.press("label:Trash")?;
@@ -76,6 +78,6 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.wait_for("Search files, actions and settings…")?;
     app.press_key("down")?;
     app.press_key("enter")?;
-    app.wait_for("Shared with you")?;
+    app.wait_for("Search your files")?;
     Ok(())
 }

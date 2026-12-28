@@ -15,7 +15,7 @@ use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{self, BrowseEntry, BrowseResponse, PreviewData, TrashEntry};
+use crate::api::{self, BrowseEntry, BrowseResponse, PreviewData, SearchHit, TrashEntry};
 use crate::config::{self, relative_time};
 use crate::store;
 use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
@@ -29,6 +29,7 @@ use crate::ui::{accounts, gallery};
 pub enum Section {
     #[default]
     Files,
+    Search,
     Shared,
     Recent,
     Trash,
@@ -41,6 +42,7 @@ impl Section {
     pub const fn title(self) -> &'static str {
         match self {
             Section::Files => "Files",
+            Section::Search => "Search",
             Section::Shared => "Shared",
             Section::Recent => "Recent",
             Section::Trash => "Trash",
@@ -53,6 +55,7 @@ impl Section {
     pub const fn subtitle(self) -> &'static str {
         match self {
             Section::Files => "Browse your server files and synced folders",
+            Section::Search => "Search filenames and file contents across your server",
             Section::Shared => "Received shares, owned shares and public links",
             Section::Recent => "Recent activity across your accounts",
             Section::Trash => "Restore or permanently delete files",
@@ -65,6 +68,7 @@ impl Section {
     pub const fn icon(self) -> Icon {
         match self {
             Section::Files => Icon::Files,
+            Section::Search => Icon::Search,
             Section::Shared => Icon::Shared,
             Section::Recent => Icon::Recent,
             Section::Trash => Icon::Trash,
@@ -245,6 +249,23 @@ struct PreviewUiState {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PreviewJob(u64);
+
+#[derive(Clone, Default, PartialEq)]
+struct SearchUiState {
+    server: String,
+    username: String,
+    query: String,
+    submitted: Option<String>,
+    loading: bool,
+    error: Option<String>,
+    results: Option<Vec<SearchHit>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SearchJob(u64);
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct PendingSelection(Option<String>);
 
 enum PreviewFailure {
     Unavailable(String),
@@ -798,6 +819,7 @@ fn sidebar() -> impl IntoElement {
                     .pb(px(10.0))
                     .child(sidebar_heading("Workspace"))
                     .child(nav_item(Section::Files))
+                    .child(nav_item(Section::Search))
                     .child(nav_item(Section::Shared))
                     .child(nav_item(Section::Recent))
                     .child(nav_item(Section::Trash))
@@ -978,6 +1000,7 @@ fn header() -> impl IntoElement {
 fn section_screen(current: Section) -> AnyElement {
     match current {
         Section::Files => files_screen(),
+        Section::Search => search_screen(),
         Section::Shared => placeholder_screen(
             Icon::Shared,
             "Shared with you",
@@ -1231,6 +1254,13 @@ fn fetch_files() {
         match result {
             Ok(response) => {
                 next.path = response.path.clone();
+                let pending = global::<PendingSelection>().with(|pending| pending.0.clone());
+                if let Some(pending) = pending
+                    && response.entries.iter().any(|entry| entry.path == pending)
+                {
+                    next.selected = Some(pending);
+                }
+                global::<PendingSelection>().set(PendingSelection(None));
                 next.response = Some(response);
                 next.error = None;
             }
@@ -2605,6 +2635,540 @@ fn trash_screen() -> AnyElement {
         .into_element()
 }
 
+fn search_ui() -> Signal<SearchUiState> {
+    global::<SearchUiState>()
+}
+
+fn next_search_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn clear_search() {
+    global::<SearchJob>().set(SearchJob(next_search_job()));
+    search_ui().update(|state| {
+        state.query.clear();
+        state.submitted = None;
+        state.loading = false;
+        state.error = None;
+        state.results = None;
+    });
+}
+
+fn submit_search() {
+    let state = search_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let query = current.query.trim().to_string();
+    if query.is_empty() {
+        clear_search();
+        return;
+    }
+    let job = next_search_job();
+    global::<SearchJob>().set(SearchJob(job));
+    state.update(|state| {
+        state.submitted = Some(query.clone());
+        state.loading = true;
+        state.error = None;
+    });
+    let server = current.server.clone();
+    let username = current.username.clone();
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(server, username).await?;
+            client
+                .search(&query, 50)
+                .await
+                .map(|response| response.results)
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        if global::<SearchJob>().get_untracked().0 != job {
+            return;
+        }
+        search_ui().update(|state| {
+            state.loading = false;
+            match result {
+                Ok(hits) => {
+                    state.results = Some(hits);
+                    state.error = None;
+                }
+                Err(error) => {
+                    state.results = None;
+                    state.error = Some(error);
+                }
+            }
+        });
+    });
+}
+
+fn open_search_hit(hit: &SearchHit) {
+    let search = search_ui().get_untracked();
+    if search.server.is_empty() || search.username.is_empty() {
+        return;
+    }
+    let same_account =
+        files_ui().with(|files| files.server == search.server && files.username == search.username);
+    navigate(Section::Files);
+    if !same_account {
+        open_files_account(search.server.clone(), search.username.clone());
+    }
+    if hit.is_dir {
+        global::<PendingSelection>().set(PendingSelection(None));
+        load_files_path(hit.path.clone(), true);
+    } else {
+        global::<PendingSelection>().set(PendingSelection(Some(hit.path.clone())));
+        load_files_path(parent_path(&hit.path), true);
+    }
+}
+
+fn highlight_ranges(content: &str, query: &str) -> Vec<(usize, usize)> {
+    let terms: Vec<Vec<char>> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase().chars().collect::<Vec<char>>())
+        .filter(|term| !term.is_empty())
+        .collect();
+    if terms.is_empty() || content.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<(usize, char)> = content
+        .char_indices()
+        .map(|(index, ch)| (index, ch.to_lowercase().next().unwrap_or(ch)))
+        .collect();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for term in &terms {
+        if term.len() > chars.len() {
+            continue;
+        }
+        for start in 0..=(chars.len() - term.len()) {
+            let matched = term
+                .iter()
+                .enumerate()
+                .all(|(offset, ch)| chars[start + offset].1 == *ch);
+            if matched {
+                let byte_start = chars[start].0;
+                let byte_end = chars
+                    .get(start + term.len())
+                    .map_or(content.len(), |(index, _)| *index);
+                ranges.push((byte_start, byte_end));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn highlight_span(
+    part: &str,
+    size: f32,
+    color: AdaptiveColor,
+    weight: FontWeight,
+    highlighted: bool,
+) -> AnyElement {
+    let span = text(part.to_string()).text_size(px(size)).text_color(color);
+    if highlighted {
+        span.font_weight(FontWeight::BOLD)
+            .text_color(ACCENT)
+            .into_element()
+    } else {
+        span.font_weight(weight).into_element()
+    }
+}
+
+fn highlighted_spans(
+    content: &str,
+    query: &str,
+    size: f32,
+    color: AdaptiveColor,
+    weight: FontWeight,
+) -> Vec<AnyElement> {
+    let ranges = highlight_ranges(content, query);
+    if ranges.is_empty() {
+        return vec![highlight_span(content, size, color, weight, false)];
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        if start > cursor {
+            spans.push(highlight_span(
+                &content[cursor..start],
+                size,
+                color,
+                weight,
+                false,
+            ));
+        }
+        if end > start {
+            spans.push(highlight_span(
+                &content[start..end],
+                size,
+                color,
+                weight,
+                true,
+            ));
+        }
+        cursor = end;
+    }
+    if cursor < content.len() {
+        spans.push(highlight_span(
+            &content[cursor..],
+            size,
+            color,
+            weight,
+            false,
+        ));
+    }
+    spans
+}
+
+fn search_hit_row(entry: ReadSignal<SearchHit>) -> AnyElement {
+    let initial = entry.get_untracked();
+    let is_dir = initial.is_dir;
+    let glyph = if is_dir { Icon::Folder } else { Icon::File };
+    let meta = if is_dir {
+        "Folder".to_string()
+    } else {
+        format!(
+            "{} · {}",
+            format_size(initial.size),
+            relative_time(Some(initial.modified_at))
+        )
+    };
+    let open_hit = initial;
+    base_button()
+        .on_press(move || open_search_hit(&open_hit))
+        .w_full()
+        .px(px(space::MD))
+        .py(px(space::MD))
+        .flex_row()
+        .items_center()
+        .gap(px(space::MD))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .hover(|s| s.bg(SURFACE_2))
+        .focus_visible(|s| {
+            s.outline(px(2.0))
+                .outline_color(ACCENT)
+                .outline_offset(px(-2.0))
+        })
+        .child(
+            view()
+                .size(px(30.0))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::SMALL))
+                .bg(SURFACE_2)
+                .child(icon(glyph, 16.0).text_color(if is_dir { ACCENT } else { MUTED })),
+        )
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(3.0))
+                .child(dynamic(move || {
+                    let hit = entry.get();
+                    let query =
+                        search_ui().with(|state| state.submitted.clone().unwrap_or_default());
+                    text("")
+                        .number_of_lines(2)
+                        .children(highlighted_spans(
+                            &hit.name,
+                            &query,
+                            type_size::BODY,
+                            FG,
+                            FontWeight::MEDIUM,
+                        ))
+                        .into_element()
+                }))
+                .child(
+                    text(move || entry.get().path)
+                        .text_size(px(type_size::MICRO))
+                        .text_color(MUTED)
+                        .number_of_lines(1),
+                )
+                .child(when(
+                    move || !entry.get().snippet.trim().is_empty(),
+                    move || {
+                        dynamic(move || {
+                            let hit = entry.get();
+                            let query = search_ui()
+                                .with(|state| state.submitted.clone().unwrap_or_default());
+                            text("")
+                                .number_of_lines(2)
+                                .children(highlighted_spans(
+                                    &hit.snippet,
+                                    &query,
+                                    type_size::SMALL,
+                                    MUTED,
+                                    FontWeight::NORMAL,
+                                ))
+                                .into_element()
+                        })
+                    },
+                )),
+        )
+        .child(
+            text(meta)
+                .flex_none()
+                .text_size(px(type_size::MICRO))
+                .text_color(MUTED),
+        )
+        .child(icon(Icon::ChevronRight, 14.0).text_color(FAINT))
+        .into_element()
+}
+
+fn search_content() -> AnyElement {
+    let state = search_ui();
+    let snapshot = state.get();
+    if snapshot.loading {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(
+                view()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(skeleton(220.0, 14.0))
+                    .child(skeleton(300.0, 12.0))
+                    .child(
+                        text("Searching…")
+                            .text_size(px(type_size::SMALL))
+                            .text_color(MUTED),
+                    ),
+            )
+            .into_element();
+    }
+    if let Some(error) = snapshot.error.clone() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Alert,
+                "Search failed",
+                error,
+                Some(button_icon(
+                    Icon::Refresh,
+                    "Try again",
+                    ButtonKind::Primary,
+                    false,
+                    submit_search,
+                )),
+            )))
+            .into_element();
+    }
+    let Some(results) = snapshot.results else {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Search,
+                "Search your files",
+                "Find files by name or content. Type a query and press Enter.",
+                None::<AnyElement>,
+            )))
+            .into_element();
+    };
+    if results.is_empty() {
+        let submitted = snapshot.submitted.unwrap_or_default();
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Search,
+                "No matches",
+                format!("No files matched “{submitted}”. Try different words or a shorter query."),
+                None::<AnyElement>,
+            )))
+            .into_element();
+    }
+    let submitted = snapshot.submitted.unwrap_or_default();
+    let count = results.len();
+    scroll()
+        .flex_1()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(860.0))
+                .self_center()
+                .px(px(space::XXL))
+                .py(px(space::XL))
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    text(format!(
+                        "{count} result{} for “{submitted}”",
+                        if count == 1 { "" } else { "s" }
+                    ))
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED),
+                )
+                .child(each(
+                    move || search_ui().with(|state| state.results.clone().unwrap_or_default()),
+                    |hit| hit.path.clone(),
+                    |hit, _| search_hit_row(hit),
+                )),
+        )
+        .into_element()
+}
+
+fn search_workspace() -> impl IntoElement {
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(
+            view()
+                .h(px(46.0))
+                .px(px(space::LG))
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .border_b_1()
+                .border_b_color(BORDER)
+                .bg(BACKGROUND)
+                .child(
+                    view()
+                        .flex_1()
+                        .max_w(px(640.0))
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(BORDER_STRONG)
+                        .bg(SURFACE)
+                        .child(icon(Icon::Search, 15.0).text_color(FAINT))
+                        .child(
+                            base_input()
+                                .value(move || search_ui().with(|state| state.query.clone()))
+                                .on_change(move |text: &str| {
+                                    search_ui().update(|state| state.query = text.to_owned());
+                                })
+                                .on_submit(move |_: &str| submit_search())
+                                .placeholder("Search filenames and file contents…")
+                                .placeholder_color(move || color(FAINT))
+                                .caret_color(move || color(ACCENT))
+                                .selection_color(move || color(ACCENT).opacity(0.28))
+                                .auto_focus(true)
+                                .flex_1()
+                                .text_size(px(type_size::BODY))
+                                .text_color(FG)
+                                .bg(transparent_black())
+                                .border_none(),
+                        ),
+                )
+                .child(button_icon(
+                    Icon::Search,
+                    "Search",
+                    ButtonKind::Primary,
+                    move || {
+                        search_ui().with(|state| state.loading || state.query.trim().is_empty())
+                    },
+                    submit_search,
+                ))
+                .child(icon_button(
+                    Icon::Close,
+                    "Clear search",
+                    ButtonKind::Ghost,
+                    move || {
+                        search_ui().with(|state| {
+                            state.query.is_empty()
+                                && state.results.is_none()
+                                && state.error.is_none()
+                        })
+                    },
+                    clear_search,
+                )),
+        )
+        .child(dynamic(search_content))
+}
+
+fn search_screen() -> AnyElement {
+    let state = search_ui();
+    effect(move || match current_files_account() {
+        Some((server, username)) => {
+            let snapshot = state.get();
+            if snapshot.server != server || snapshot.username != username {
+                state.set(SearchUiState {
+                    server,
+                    username,
+                    ..Default::default()
+                });
+            }
+        }
+        None => {
+            if state.get_untracked() != SearchUiState::default() {
+                state.set(SearchUiState::default());
+            }
+        }
+    });
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(when(
+            move || store::settings().with(|settings| settings.accounts.is_empty()),
+            || {
+                view()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(space::XXL))
+                    .child(view().w_full().max_w(px(560.0)).child(empty_state(
+                        Icon::Search,
+                        "Connect your Kolimi server",
+                        "Add an account in Accounts & Sync to search files natively.",
+                        Some(button_icon(
+                            Icon::Key,
+                            "Open Accounts & Sync",
+                            ButtonKind::Primary,
+                            false,
+                            || navigate(Section::Settings),
+                        )),
+                    )))
+            },
+        ))
+        .child(when(
+            move || !store::settings().with(|settings| settings.accounts.is_empty()),
+            search_workspace,
+        ))
+        .into_element()
+}
+
 fn settings_screen() -> AnyElement {
     view()
         .flex_col()
@@ -2828,6 +3392,9 @@ fn palette_actions() -> Vec<CommandAction> {
         CommandAction::new("nav.files", "Go to Files", "Navigation", "", || {
             navigate(Section::Files)
         }),
+        CommandAction::new("nav.search", "Search files…", "Navigation", "", || {
+            navigate(Section::Search)
+        }),
         CommandAction::new("nav.shared", "Go to Shared", "Navigation", "", || {
             navigate(Section::Shared)
         }),
@@ -2972,5 +3539,17 @@ mod tests {
     #[test]
     fn preview_images_encode_as_data_uris() {
         assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn search_highlights_match_case_insensitively() {
+        assert_eq!(
+            highlight_ranges("Hello world hello", "hello"),
+            vec![(0, 5), (12, 17)]
+        );
+        assert_eq!(highlight_ranges("abc", "zzz"), Vec::new());
+        assert_eq!(highlight_ranges("aaaa", "aa"), vec![(0, 4)]);
+        assert_eq!(highlight_ranges("one two", "two one"), vec![(0, 3), (4, 7)]);
+        assert_eq!(highlight_ranges("café Café", "café"), vec![(0, 5), (6, 11)]);
     }
 }
