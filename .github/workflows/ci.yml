@@ -304,21 +304,16 @@ jobs:
           nsh check
           cargo test --locked
 
-  desktop:
-    name: desktop (${{ matrix.name }})
+  # Every desktop PR runs the fast Linux gate: format/lint, NSH manifest
+  # check and the headless test suite. Windows/macOS test runs are opt-in on
+  # PRs with the desktop-platforms label (or desktop-package); they always
+  # run on main and workflow_dispatch. Iterative PR pushes then only cost the
+  # quick Linux job instead of re-running the ~8 minute Windows job each time.
+  desktop-linux:
+    name: desktop (Linux)
     needs: changes
     if: needs.changes.outputs.desktop_app == 'true' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux
-            os: ubuntu-24.04
-          - name: Windows
-            os: windows-latest
-          - name: macOS
-            os: macos-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -327,36 +322,68 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/kolimi-desktop
-          key: desktop-${{ matrix.name }}
+          key: desktop-Linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.1"
       - name: Install Linux NSH dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev clang
       - name: Check the desktop lockfile is current
-        shell: bash
         run: cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml --format-version 1 > /dev/null
       - name: Ensure the desktop app has no WebView capability or bridge
-        if: runner.os == 'Linux'
         working-directory: apps/kolimi-desktop
         run: |
           ! grep -q '"webview"' nsh.json
           ! grep -q '"webview"' Cargo.toml
           ! grep -Rq 'web_view(' src
       - name: Format and lint
-        if: runner.os == 'Linux'
         working-directory: apps/kolimi-desktop
         run: |
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
       - name: NSH manifest check
-        if: runner.os == 'Linux'
         working-directory: apps/kolimi-desktop
         run: nsh check
+      - name: Cargo tests (headless UI)
+        working-directory: apps/kolimi-desktop
+        run: cargo test --locked
+
+  desktop-platforms:
+    name: desktop (${{ matrix.name }})
+    needs: [changes, desktop-linux]
+    if: |
+      (needs.changes.outputs.desktop_app == 'true' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && (
+         contains(github.event.pull_request.labels.*.name, 'desktop-platforms') ||
+         contains(github.event.pull_request.labels.*.name, 'desktop-package'))))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/kolimi-desktop
+          key: desktop-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.1"
+      - name: Check the desktop lockfile is current
+        shell: bash
+        run: cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml --format-version 1 > /dev/null
       - name: Cargo tests (headless UI)
         working-directory: apps/kolimi-desktop
         run: cargo test --locked
