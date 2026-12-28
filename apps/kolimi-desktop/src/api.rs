@@ -8,9 +8,11 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 /// A stable error surface for native API calls.
@@ -514,14 +516,88 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Downloads the raw bytes of a plaintext file through WebDAV GET.
-    pub async fn download(&self, path: &str) -> Result<Vec<u8>, ApiError> {
-        let response = self.dav_request(Method::GET, path).await?;
-        response
-            .bytes()
+    /// Downloads a plaintext file through WebDAV GET, streaming chunks to
+    /// `destination` with progress callbacks. Cancelling `cancel` aborts the
+    /// transfer and removes the partial file; failed transfers remove it too.
+    pub async fn download_file_stream<F>(
+        &self,
+        path: &str,
+        destination: &Path,
+        cancel: CancellationToken,
+        on_progress: F,
+    ) -> Result<(), ApiError>
+    where
+        F: Fn(u64, Option<u64>) + Send + Sync + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(ApiError::Cancelled);
+        }
+        let request = self
+            .http
+            .get(self.dav_url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .timeout(Duration::from_secs(60 * 60));
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            result = request.send() => result.map_err(|error| {
+                if cancel.is_cancelled() {
+                    ApiError::Cancelled
+                } else {
+                    ApiError::Network(error.to_string())
+                }
+            })?,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ApiError::from_response(status, &text));
+        }
+        let total = response.content_length();
+        let mut file = tokio::fs::File::create(destination)
             .await
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| ApiError::Network(error.to_string()))
+            .map_err(|error| {
+                ApiError::Io(format!(
+                    "could not create local file {}: {error}",
+                    destination.display()
+                ))
+            })?;
+        on_progress(0, total);
+        let result: Result<(), ApiError> = async {
+            let mut stream = response.bytes_stream();
+            let mut written = 0_u64;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+                    next = stream.next() => next,
+                };
+                match next {
+                    Some(Ok(chunk)) => {
+                        file.write_all(&chunk).await.map_err(|error| {
+                            ApiError::Io(format!("could not write local file: {error}"))
+                        })?;
+                        written += chunk.len() as u64;
+                        on_progress(written, total);
+                    }
+                    Some(Err(error)) => return Err(ApiError::Network(error.to_string())),
+                    None => break,
+                }
+            }
+            file.flush()
+                .await
+                .map_err(|error| ApiError::Io(format!("could not save local file: {error}")))?;
+            if cancel.is_cancelled() {
+                return Err(ApiError::Cancelled);
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+        }
+        result
     }
 
     /// Uploads a local file to `path` through WebDAV PUT, streaming chunks
@@ -1098,6 +1174,106 @@ mod tests {
             body
         });
         (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn streaming_download_writes_file_and_reports_progress() {
+        let body: Vec<u8> = (0..200_000_u32).map(|index| (index % 251) as u8).collect();
+        let server = stub_server_bytes("200 OK", "application/octet-stream", body.clone());
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("download.bin");
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, Option<u64>)>::new()));
+        let sink = reports.clone();
+        client
+            .download_file_stream(
+                "/Docs/report.bin",
+                &destination,
+                CancellationToken::new(),
+                move |sent, total| {
+                    sink.lock().unwrap().push((sent, total));
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), body);
+        let reports = reports.lock().unwrap().clone();
+        assert_eq!(reports.first(), Some(&(0, Some(body.len() as u64))));
+        assert_eq!(
+            reports.last(),
+            Some(&(body.len() as u64, Some(body.len() as u64)))
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_download_cancels_and_removes_partial_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream.write_all(&vec![7_u8; 4096]).unwrap();
+            let _ = stream.flush();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let client = ApiClient::new(&format!("http://{address}"), "alice", "app-password").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("partial.bin");
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+        let destination_path = destination.clone();
+        let task = tokio::spawn(async move {
+            client
+                .download_file_stream("/Docs/big.bin", &destination_path, token, move |sent, _| {
+                    let _ = progress_tx.send(sent);
+                })
+                .await
+        });
+        loop {
+            let sent = tokio::time::timeout(Duration::from_secs(5), progress_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if sent > 0 {
+                break;
+            }
+        }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, Err(ApiError::Cancelled));
+        assert!(!destination.exists());
+        let _ = release_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn streaming_download_maps_http_errors_without_creating_file() {
+        let server = stub_server("404 Not Found", r#"{"error":"missing"}"#);
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("missing.bin");
+        let error = client
+            .download_file_stream(
+                "/Docs/missing.bin",
+                &destination,
+                CancellationToken::new(),
+                |_, _| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, ApiError::NotFound);
+        assert!(!destination.exists());
     }
 
     #[tokio::test]
