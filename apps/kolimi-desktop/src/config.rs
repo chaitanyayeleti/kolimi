@@ -123,12 +123,13 @@ pub fn config_base() -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var("APPDATA")
-            .or_else(|_| {
-                std::env::var("USERPROFILE")
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
                     .map(|home| PathBuf::from(home).join("AppData").join("Roaming"))
             })
-            .unwrap_or_else(|_| PathBuf::from("."))
+            .unwrap_or_else(|| PathBuf::from("."))
     }
     #[cfg(target_os = "macos")]
     {
