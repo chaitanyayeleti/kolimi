@@ -116,10 +116,11 @@ Outputs under `.nsh/out/`:
   `Kolimi-setup.exe` (per-user installer).
 - macOS: `Kolimi.app`.
 
-The `desktop` CI matrix runs fmt/clippy on Linux, `nsh check` and `nsh test`
-on Linux/Windows/macOS, validates Linux package metadata, smoke-tests the
-Linux binary/AppImage and a single-instance second launch under Xvfb + D-Bus,
-and builds the Windows zip/installer and macOS app.
+The `desktop` CI matrix runs fmt/clippy/`nsh check` on Linux and
+`cargo test --locked` on Linux/Windows/macOS. Packaging jobs (Linux
+`.deb`/AppImage metadata and smokes, single-instance launch, Windows
+zip/installer and macOS app) run on `main`, on `workflow_dispatch`, or on a
+PR labelled `desktop-package`.
 
 ## Layout
 
