@@ -151,8 +151,9 @@ pub fn file_tile(
         )
 }
 
-/// One row in the upload/activity tray.
-pub fn upload_item(
+/// One row in the upload/download transfer tray.
+pub fn transfer_item(
+    glyph: Icon,
     name: impl IntoReactive<SharedString>,
     detail: impl IntoReactive<SharedString>,
     progress: impl IntoReactive<f32>,
@@ -175,7 +176,7 @@ pub fn upload_item(
                 .flex_row()
                 .items_center()
                 .gap(px(space::SM))
-                .child(icon(Icon::Upload, 15.0).text_color(ACCENT))
+                .child(icon(glyph, 15.0).text_color(ACCENT))
                 .child(
                     view()
                         .flex_col()

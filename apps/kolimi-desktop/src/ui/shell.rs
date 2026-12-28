@@ -21,7 +21,7 @@ use crate::api::{
 };
 use crate::config::{self, relative_time};
 use crate::store;
-use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
+use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, transfer_item};
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
@@ -107,10 +107,10 @@ impl Default for InspectorOpen {
 struct DragOver(bool);
 
 #[derive(Clone, Default, PartialEq)]
-struct UploadState(Vec<UploadEntry>);
+struct TransferState(Vec<TransferEntry>);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum UploadStatus {
+enum TransferStatus {
     #[default]
     Queued,
     Uploading,
@@ -118,82 +118,100 @@ enum UploadStatus {
     Cancelled,
 }
 
-impl UploadStatus {
+impl TransferStatus {
     const fn is_active(self) -> bool {
-        matches!(self, UploadStatus::Queued | UploadStatus::Uploading)
+        matches!(self, TransferStatus::Queued | TransferStatus::Uploading)
     }
 
     const fn can_retry(self) -> bool {
-        matches!(self, UploadStatus::Failed | UploadStatus::Cancelled)
+        matches!(self, TransferStatus::Failed | TransferStatus::Cancelled)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TransferDirection {
+    #[default]
+    Upload,
+    Download,
+}
+
+impl TransferDirection {
+    const fn icon(self) -> Icon {
+        match self {
+            TransferDirection::Upload => Icon::Upload,
+            TransferDirection::Download => Icon::Download,
+        }
     }
 }
 
 #[derive(Clone, PartialEq)]
-struct UploadTarget {
+struct TransferTarget {
     server: String,
     username: String,
     path: String,
 }
 
 #[derive(Clone, PartialEq)]
-struct UploadEntry {
+struct TransferEntry {
     id: u64,
     name: String,
     detail: String,
     progress: f32,
     path: Option<PathBuf>,
-    status: UploadStatus,
-    target: Option<UploadTarget>,
+    direction: TransferDirection,
+    size_hint: u64,
+    status: TransferStatus,
+    target: Option<TransferTarget>,
 }
 
-static UPLOAD_CANCELS: OnceLock<Mutex<HashMap<u64, CancellationToken>>> = OnceLock::new();
+static TRANSFER_CANCELS: OnceLock<Mutex<HashMap<u64, CancellationToken>>> = OnceLock::new();
 
-fn upload_cancels() -> &'static Mutex<HashMap<u64, CancellationToken>> {
-    UPLOAD_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+fn transfer_cancels() -> &'static Mutex<HashMap<u64, CancellationToken>> {
+    TRANSFER_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn register_upload_cancel(id: u64, token: CancellationToken) {
-    if let Ok(mut map) = upload_cancels().lock() {
+fn register_transfer_cancel(id: u64, token: CancellationToken) {
+    if let Ok(mut map) = transfer_cancels().lock() {
         map.insert(id, token);
     }
 }
 
-fn finish_upload_cancel(id: u64) {
-    if let Ok(mut map) = upload_cancels().lock() {
+fn finish_transfer_cancel(id: u64) {
+    if let Ok(mut map) = transfer_cancels().lock() {
         map.remove(&id);
     }
 }
 
-fn cancel_upload(id: u64) {
-    let token = upload_cancels()
+fn cancel_transfer(id: u64) {
+    let token = transfer_cancels()
         .lock()
         .ok()
         .and_then(|map| map.get(&id).cloned());
     if let Some(token) = token {
         token.cancel();
-        update_upload(id, |entry| {
-            if entry.status == UploadStatus::Uploading {
+        update_transfer(id, |entry| {
+            if entry.status == TransferStatus::Uploading {
                 entry.detail = "Cancelling…".to_string();
             }
         });
     }
 }
 
-fn upload_percent(sent: u64, total: u64) -> u32 {
+fn transfer_percent(sent: u64, total: u64) -> u32 {
     if total == 0 {
         return 100;
     }
     ((u128::from(sent.min(total)) * 100 / u128::from(total)) as u32).min(100)
 }
 
-fn upload_badge_text(entries: &[UploadEntry]) -> String {
+fn transfer_badge_text(entries: &[TransferEntry]) -> String {
     let active = entries
         .iter()
         .filter(|entry| entry.status.is_active())
         .count();
     let failed = entries
         .iter()
-        .filter(|entry| entry.status == UploadStatus::Failed)
+        .filter(|entry| entry.status == TransferStatus::Failed)
         .count();
     if active > 0 {
         format!("{active} active")
@@ -428,101 +446,124 @@ fn palette_activate() {
     (run)();
 }
 
-fn uploads() -> Signal<UploadState> {
-    global::<UploadState>()
+fn transfers() -> Signal<TransferState> {
+    global::<TransferState>()
 }
 
-fn next_upload_id() -> u64 {
+fn next_transfer_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn add_upload_path(path: PathBuf) -> u64 {
+fn add_upload_transfer(path: PathBuf) -> u64 {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let id = next_upload_id();
-    let entry = UploadEntry {
+    let id = next_transfer_id();
+    let entry = TransferEntry {
         id,
         name,
         detail: "Queued".to_string(),
         progress: 0.0,
         path: Some(path),
-        status: UploadStatus::Queued,
+        direction: TransferDirection::Upload,
+        size_hint: 0,
+        status: TransferStatus::Queued,
         target: None,
     };
-    uploads().update(|state| state.0.push(entry));
+    transfers().update(|state| state.0.push(entry));
     id
 }
 
-fn remove_upload(id: u64) {
-    finish_upload_cancel(id);
-    uploads().update(|state| state.0.retain(|entry| entry.id != id));
+fn add_download_transfer(entry: &BrowseEntry, target: TransferTarget) -> u64 {
+    let id = next_transfer_id();
+    let item = TransferEntry {
+        id,
+        name: entry.name.clone(),
+        detail: "Queued".to_string(),
+        progress: 0.0,
+        path: None,
+        direction: TransferDirection::Download,
+        size_hint: entry.size,
+        status: TransferStatus::Queued,
+        target: Some(target),
+    };
+    transfers().update(|state| state.0.push(item));
+    id
 }
 
-fn update_upload(id: u64, f: impl FnOnce(&mut UploadEntry)) {
-    uploads().update(|state| {
+fn remove_transfer(id: u64) {
+    finish_transfer_cancel(id);
+    transfers().update(|state| state.0.retain(|entry| entry.id != id));
+}
+
+fn update_transfer(id: u64, f: impl FnOnce(&mut TransferEntry)) {
+    transfers().update(|state| {
         if let Some(entry) = state.0.iter_mut().find(|entry| entry.id == id) {
             f(entry);
         }
     });
 }
 
-fn close_upload(id: u64) {
-    let uploading = uploads().with(|state| {
+fn close_transfer(id: u64) {
+    let uploading = transfers().with(|state| {
         state
             .0
             .iter()
             .find(|entry| entry.id == id)
-            .is_some_and(|entry| entry.status == UploadStatus::Uploading)
+            .is_some_and(|entry| entry.status == TransferStatus::Uploading)
     });
     if uploading {
-        cancel_upload(id);
+        cancel_transfer(id);
     } else {
-        remove_upload(id);
+        remove_transfer(id);
     }
 }
 
-fn retry_upload(id: u64) {
-    let retryable = uploads().with(|state| {
+fn retry_transfer(id: u64) {
+    let direction = transfers().with(|state| {
         state
             .0
             .iter()
             .find(|entry| entry.id == id)
-            .is_some_and(|entry| entry.status.can_retry())
+            .and_then(|entry| entry.status.can_retry().then_some(entry.direction))
     });
-    if !retryable {
+    let Some(direction) = direction else {
         return;
-    }
-    update_upload(id, |entry| {
-        entry.status = UploadStatus::Queued;
+    };
+    update_transfer(id, |entry| {
+        entry.status = TransferStatus::Queued;
         entry.progress = 0.0;
         entry.detail = "Retrying…".to_string();
     });
-    start_upload(id);
-}
-
-fn clear_uploads() {
-    let ids: Vec<u64> = uploads().with(|state| state.0.iter().map(|entry| entry.id).collect());
-    for id in ids {
-        cancel_upload(id);
-        finish_upload_cancel(id);
+    match direction {
+        TransferDirection::Upload => start_upload_transfer(id),
+        TransferDirection::Download => start_download_transfer(id),
     }
-    uploads().set(UploadState::default());
 }
 
-fn start_upload(id: u64) {
-    let Some(entry) = uploads().with(|state| state.0.iter().find(|entry| entry.id == id).cloned())
+fn clear_transfers() {
+    let ids: Vec<u64> = transfers().with(|state| state.0.iter().map(|entry| entry.id).collect());
+    for id in ids {
+        cancel_transfer(id);
+        finish_transfer_cancel(id);
+    }
+    transfers().set(TransferState::default());
+}
+
+fn start_upload_transfer(id: u64) {
+    let Some(entry) =
+        transfers().with(|state| state.0.iter().find(|entry| entry.id == id).cloned())
     else {
         return;
     };
-    if entry.status == UploadStatus::Uploading {
+    if entry.status == TransferStatus::Uploading {
         return;
     }
     let Some(path) = entry.path.clone() else {
-        update_upload(id, |entry| {
-            entry.status = UploadStatus::Failed;
+        update_transfer(id, |entry| {
+            entry.status = TransferStatus::Failed;
             entry.detail = "Failed · no local file".to_string();
         });
         store::error("Could not upload: the dropped item had no local path");
@@ -533,8 +574,8 @@ fn start_upload(id: u64) {
     } else {
         let files = files_ui().get_untracked();
         if files.server.is_empty() || files.username.is_empty() {
-            update_upload(id, |entry| {
-                entry.status = UploadStatus::Failed;
+            update_transfer(id, |entry| {
+                entry.status = TransferStatus::Failed;
                 entry.detail = "Failed · no account selected".to_string();
             });
             store::error("Sign in to an account before uploading");
@@ -545,8 +586,8 @@ fn start_upload(id: u64) {
             .as_ref()
             .is_some_and(|response| response.encrypted)
         {
-            update_upload(id, |entry| {
-                entry.status = UploadStatus::Failed;
+            update_transfer(id, |entry| {
+                entry.status = TransferStatus::Failed;
                 entry.progress = 0.0;
                 entry.detail = "Failed · encrypted folder needs E2EE unlock".to_string();
             });
@@ -558,19 +599,19 @@ fn start_upload(id: u64) {
         } else {
             files.path.clone()
         };
-        let target = UploadTarget {
+        let target = TransferTarget {
             server: files.server.clone(),
             username: files.username.clone(),
             path: api::join_remote_path(&folder, &entry.name),
         };
-        update_upload(id, |entry| entry.target = Some(target.clone()));
+        update_transfer(id, |entry| entry.target = Some(target.clone()));
         target
     };
     let name = entry.name.clone();
     let cancel = CancellationToken::new();
-    register_upload_cancel(id, cancel.clone());
-    update_upload(id, |entry| {
-        entry.status = UploadStatus::Uploading;
+    register_transfer_cancel(id, cancel.clone());
+    update_transfer(id, |entry| {
+        entry.status = TransferStatus::Uploading;
         entry.progress = 0.0;
         entry.detail = "Preparing…".to_string();
     });
@@ -582,7 +623,7 @@ fn start_upload(id: u64) {
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
         let last_percent = Arc::new(AtomicU64::new(u64::MAX));
         let on_progress = move |sent: u64, total: u64| {
-            let percent = upload_percent(sent, total);
+            let percent = transfer_percent(sent, total);
             if last_percent.swap(u64::from(percent), Ordering::Relaxed) != u64::from(percent) {
                 let _ = progress_tx.send((sent, total));
             }
@@ -604,8 +645,8 @@ fn start_upload(id: u64) {
                 biased;
                 result = upload.as_mut() => break result,
                 Some((sent, total)) = progress_rx.recv() => {
-                    let percent = upload_percent(sent, total);
-                    update_upload(id, |entry| {
+                    let percent = transfer_percent(sent, total);
+                    update_transfer(id, |entry| {
                         entry.progress = percent as f32;
                         entry.detail = format!(
                             "{} of {} · {percent}%",
@@ -616,23 +657,23 @@ fn start_upload(id: u64) {
                 }
             }
         };
-        finish_upload_cancel(id);
+        finish_transfer_cancel(id);
         match result {
             Ok(()) => {
-                remove_upload(id);
+                remove_transfer(id);
                 store::okay(format!("Uploaded {name}"));
                 files_reload();
             }
             Err(UploadFailure::Cancelled) => {
-                update_upload(id, |entry| {
-                    entry.status = UploadStatus::Cancelled;
+                update_transfer(id, |entry| {
+                    entry.status = TransferStatus::Cancelled;
                     entry.progress = 0.0;
                     entry.detail = "Cancelled".to_string();
                 });
             }
             Err(UploadFailure::Message(error)) => {
-                update_upload(id, |entry| {
-                    entry.status = UploadStatus::Failed;
+                update_transfer(id, |entry| {
+                    entry.status = TransferStatus::Failed;
                     entry.progress = 0.0;
                     entry.detail = format!("Failed · {error}");
                 });
@@ -1400,42 +1441,162 @@ fn move_entry_to_trash(entry: BrowseEntry) {
 }
 
 fn download_entry(entry: BrowseEntry) {
-    if entry.encrypted {
+    if entry.encrypted
+        || files_ui().with(|state| {
+            state
+                .response
+                .as_ref()
+                .is_some_and(|response| response.encrypted)
+        })
+    {
         store::error("Encrypted files download after the E2EE unlock flow is added");
         return;
     }
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        store::error("Sign in to an account before downloading");
+        return;
+    }
+    let target = TransferTarget {
+        server: files.server,
+        username: files.username,
+        path: entry.path.clone(),
+    };
+    let id = add_download_transfer(&entry, target);
+    start_download_transfer(id);
+    store::okay(format!("Downloading {}", entry.name));
+}
+
+fn start_download_transfer(id: u64) {
+    let Some(entry) =
+        transfers().with(|state| state.0.iter().find(|entry| entry.id == id).cloned())
+    else {
+        return;
+    };
+    if entry.status == TransferStatus::Uploading {
+        return;
+    }
+    let Some(target) = entry.target.clone() else {
+        update_transfer(id, |entry| {
+            entry.status = TransferStatus::Failed;
+            entry.progress = 0.0;
+            entry.detail = "Failed · no download target".to_string();
+        });
+        return;
+    };
     let name = entry.name.clone();
-    let path = entry.path.clone();
+    let size_hint = entry.size_hint;
+    let dir = PathBuf::from(config::home_dir()).join("Downloads");
+    let temp = dir.join(format!(".kolimi-download-{id}.part"));
+    let cancel = CancellationToken::new();
+    register_transfer_cancel(id, cancel.clone());
+    update_transfer(id, |entry| {
+        entry.status = TransferStatus::Uploading;
+        entry.progress = 0.0;
+        entry.detail = "Preparing…".to_string();
+    });
     spawn(async move {
-        let files = files_ui().get_untracked();
-        let result = async {
-            let client =
-                store::api_client_for(files.server.clone(), files.username.clone()).await?;
-            let bytes = client
-                .download(&path)
-                .await
-                .map_err(|error| error.to_string())?;
-            let dir = PathBuf::from(config::home_dir()).join("Downloads");
-            background(async move {
-                std::fs::create_dir_all(&dir)
-                    .map_err(|error| format!("could not create Downloads: {error}"))?;
-                let destination = unique_download_path(&dir, &name);
-                std::fs::write(&destination, bytes)
-                    .map_err(|error| format!("could not save file: {error}"))?;
-                Ok::<String, String>(
-                    destination
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or(name),
-                )
+        enum DownloadFailure {
+            Cancelled,
+            Message(String),
+        }
+        let result: Result<String, DownloadFailure> = async {
+            background({
+                let dir = dir.clone();
+                let temp = temp.clone();
+                async move {
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|error| format!("could not create Downloads: {error}"))?;
+                    let _ = std::fs::remove_file(&temp);
+                    Ok::<(), String>(())
+                }
             })
             .await
-            .map_err(|error| format!("download task failed: {error}"))?
+            .map_err(|error| DownloadFailure::Message(format!("download task failed: {error}")))?
+            .map_err(DownloadFailure::Message)?;
+            let client = store::api_client_for(target.server.clone(), target.username.clone())
+                .await
+                .map_err(DownloadFailure::Message)?;
+            let last_percent = Arc::new(AtomicU64::new(u64::MAX));
+            let progress_id = id;
+            let on_progress = move |sent: u64, total: Option<u64>| {
+                let total = total.filter(|total| *total > 0).unwrap_or(size_hint);
+                let percent = if total > 0 {
+                    transfer_percent(sent, total)
+                } else {
+                    0
+                };
+                let unit = if total > 0 {
+                    u64::from(percent)
+                } else {
+                    sent / (64 * 1024)
+                };
+                if last_percent.swap(unit, Ordering::Relaxed) == unit {
+                    return;
+                }
+                update_transfer(progress_id, |entry| {
+                    if total > 0 {
+                        entry.progress = percent as f32;
+                        entry.detail = format!(
+                            "{} of {} · {percent}%",
+                            format_size(sent.min(total)),
+                            format_size(total)
+                        );
+                    } else {
+                        entry.detail = format!("{} downloaded", format_size(sent));
+                    }
+                });
+            };
+            client
+                .download_file_stream(&target.path, &temp, cancel, on_progress)
+                .await
+                .map_err(|error| match error {
+                    api::ApiError::Cancelled => DownloadFailure::Cancelled,
+                    other => DownloadFailure::Message(other.to_string()),
+                })?;
+            let saved_name = background({
+                let dir = dir.clone();
+                let temp = temp.clone();
+                let name = name.clone();
+                async move {
+                    let destination = unique_download_path(&dir, &name);
+                    if let Err(error) = std::fs::rename(&temp, &destination) {
+                        let _ = std::fs::remove_file(&temp);
+                        return Err(format!("could not save file: {error}"));
+                    }
+                    Ok(destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or(name))
+                }
+            })
+            .await
+            .map_err(|error| DownloadFailure::Message(format!("download task failed: {error}")))?
+            .map_err(DownloadFailure::Message)?;
+            Ok(saved_name)
         }
         .await;
+        finish_transfer_cancel(id);
         match result {
-            Ok(file_name) => store::okay(format!("Downloaded {file_name}")),
-            Err(error) => store::error(error),
+            Ok(file_name) => {
+                remove_transfer(id);
+                store::okay(format!("Downloaded {file_name}"));
+            }
+            Err(DownloadFailure::Cancelled) => {
+                update_transfer(id, |entry| {
+                    entry.status = TransferStatus::Cancelled;
+                    entry.progress = 0.0;
+                    entry.detail = "Cancelled".to_string();
+                });
+            }
+            Err(DownloadFailure::Message(error)) => {
+                update_transfer(id, |entry| {
+                    entry.status = TransferStatus::Failed;
+                    entry.progress = 0.0;
+                    entry.detail = format!("Failed · {error}");
+                });
+                store::error(format!("Download failed: {error}"));
+            }
         }
     });
 }
@@ -4126,7 +4287,7 @@ fn settings_screen() -> AnyElement {
 
 fn upload_tray() -> AnyElement {
     when(
-        move || !uploads().get().0.is_empty(),
+        move || !transfers().get().0.is_empty(),
         || {
             view()
                 .flex_col()
@@ -4153,24 +4314,27 @@ fn upload_tray() -> AnyElement {
                                         .text_color(FG),
                                 )
                                 .child(badge(
-                                    move || upload_badge_text(&uploads().get().0),
+                                    move || transfer_badge_text(&transfers().get().0),
                                     Tone::Accent,
                                 )),
                         )
-                        .child(text_button("Clear", clear_uploads)),
+                        .child(text_button("Clear", clear_transfers)),
                 )
                 .child(view().flex_col().gap(px(space::SM)).child(each(
-                    move || uploads().get().0,
+                    move || transfers().get().0,
                     |entry| entry.id,
                     |entry, _| {
-                        let id = entry.get_untracked().id;
-                        upload_item(
+                        let item = entry.get_untracked();
+                        let id = item.id;
+                        let glyph = item.direction.icon();
+                        transfer_item(
+                            glyph,
                             move || entry.get().name,
                             move || entry.get().detail,
                             move || entry.get().progress,
                             move || entry.get().status.can_retry(),
-                            move || retry_upload(id),
-                            move || close_upload(id),
+                            move || retry_transfer(id),
+                            move || close_transfer(id),
                         )
                     },
                 )))
@@ -5442,8 +5606,8 @@ fn choose_files() {
             Ok(paths) if !paths.is_empty() => {
                 let count = paths.len();
                 for path in paths {
-                    let id = add_upload_path(path);
-                    start_upload(id);
+                    let id = add_upload_transfer(path);
+                    start_upload_transfer(id);
                 }
                 store::okay(format!(
                     "Uploading {count} file{}",
@@ -5466,8 +5630,8 @@ fn handle_file_drop(event: &FileDropEvent) {
         else {
             continue;
         };
-        let id = add_upload_path(path);
-        start_upload(id);
+        let id = add_upload_transfer(path);
+        start_upload_transfer(id);
         count += 1;
     }
     if count > 0 {
@@ -5502,12 +5666,12 @@ mod tests {
     }
 
     #[test]
-    fn upload_progress_percentages_are_clamped() {
-        assert_eq!(upload_percent(0, 0), 100);
-        assert_eq!(upload_percent(0, 200), 0);
-        assert_eq!(upload_percent(50, 200), 25);
-        assert_eq!(upload_percent(200, 200), 100);
-        assert_eq!(upload_percent(300, 200), 100);
+    fn transfer_progress_percentages_are_clamped() {
+        assert_eq!(transfer_percent(0, 0), 100);
+        assert_eq!(transfer_percent(0, 200), 0);
+        assert_eq!(transfer_percent(50, 200), 25);
+        assert_eq!(transfer_percent(200, 200), 100);
+        assert_eq!(transfer_percent(300, 200), 100);
     }
 
     #[test]
