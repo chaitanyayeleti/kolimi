@@ -1,6 +1,6 @@
 //! Secrets (OS keychain, session keyring and `0600` fallback), keyed by
-//! `user@server`. The keychain service and key format match the Tauri client,
-//! so existing accounts work without re-entering anything.
+//! `user@server`. The keychain service and key format match earlier desktop
+//! releases, so existing accounts work without re-entering anything.
 
 use serde::{Deserialize, Serialize};
 

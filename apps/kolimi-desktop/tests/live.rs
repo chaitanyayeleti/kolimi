@@ -4,7 +4,7 @@
 //!
 //! ```sh
 //! KOLIMI_LIVE_SERVER=http://localhost:18092 \
-//! KOLIMI_LIVE_USER=pilot KOLIMI_LIVE_PASSWORD=pilot-password-123 \
+//! KOLIMI_LIVE_USER=test KOLIMI_LIVE_PASSWORD=test-password-123 \
 //! cargo test --test live -- --ignored --nocapture
 //! ```
 //!
@@ -15,7 +15,7 @@ use std::time::Duration;
 use nsh_engine::{EngineConfig, Points, Root, Size};
 use nsh_testing::{DialogAnswer, Headless};
 
-use kolimi_desktop_nsh::App;
+use kolimi_desktop::App;
 
 const LONG: Duration = Duration::from_secs(30);
 
@@ -36,7 +36,7 @@ fn live_sign_in_sync_e2ee_enroll_and_remove() -> Result<(), String> {
     let config_path = dir.path().join("desktop.json");
     let local = dir.path().join("Kolimi");
     std::fs::create_dir_all(&local).map_err(|error| error.to_string())?;
-    std::fs::write(local.join("hello.txt"), b"hello from the NSH pilot\n")
+    std::fs::write(local.join("hello.txt"), b"hello from the Kolimi desktop\n")
         .map_err(|error| error.to_string())?;
     let local_text = local.to_string_lossy().into_owned();
 

@@ -239,10 +239,11 @@ Configure `/etc/kolimi/kolimi.env`, then enable `kolimi.service`.
 
 ## Desktop client
 
-The native desktop client lives in `apps/kolimi-desktop` (Tauri). It loads
-the server's `/app/` UI, adds a tray and background sync, and keeps
-credentials in the OS keychain. Desktop releases attach Linux `.deb` and
-AppImage, Windows `.msi` and NSIS installers, and macOS `.app`/`.dmg`.
+The native desktop client lives in `apps/kolimi-desktop` and is built with
+Native Shell (NSH) and Rust. It loads the server's `/app/` UI, adds native
+Accounts & Sync, a tray and background sync, and keeps credentials in the
+OS keychain. Desktop releases attach Linux `.deb`, AppImage and tarball;
+Windows `.zip` and Inno Setup installer; and macOS `.app` zip.
 
 **Linux:**
 
@@ -250,26 +251,29 @@ AppImage, Windows `.msi` and NSIS installers, and macOS `.app`/`.dmg`.
 yay -S kolimi-desktop       # or paru -S kolimi-desktop
 
 # or from a Desktop Release (desktop-v* tag)
-sudo dpkg -i kolimi-desktop_*.deb
-chmod +x kolimi-desktop_*.AppImage && ./kolimi-desktop_*.AppImage
+sudo dpkg -i kolimi_*.deb
+chmod +x Kolimi-*.AppImage && ./Kolimi-*.AppImage
 ```
 
-**Windows:** download the `.msi` or `-setup.exe` from the Desktop Release
-and run it. The build is currently unsigned, so SmartScreen may warn.
+Linux needs GTK 4.14+ and WebKitGTK 6.0 (`libgtk-4-1`,
+`libwebkitgtk-6.0-4` on Ubuntu 24.04).
 
-**macOS:** open the `.dmg`, drag Kolimi to Applications, and allow it in
-**System Settings → Privacy & Security** if Gatekeeper blocks the unsigned
-app.
+**Windows:** download `Kolimi.zip` or `Kolimi-setup.exe` from the Desktop
+Release and run it. The build is currently unsigned, so SmartScreen may warn.
 
-Build from source (the target bundle command is platform-specific):
+**macOS:** unzip the macOS `.app` archive, drag Kolimi to Applications, and
+allow it in **System Settings → Privacy & Security** if Gatekeeper blocks
+the unsigned app.
+
+Build from source (install `nsh` 0.11.1 first):
 
 ```sh
-cargo install tauri-cli --version "^2" --locked
 cd apps/kolimi-desktop
 
-cargo tauri build --bundles deb,appimage   # Linux
-cargo tauri build --bundles nsis,msi       # Windows
-cargo tauri build --bundles app,dmg        # macOS
+nsh package --target linux --format deb
+nsh package --target linux --format appimage   # needs appimagetool
+nsh package --target windows                   # Windows; Inno Setup for installer
+nsh package --target macos                     # macOS; unsigned unless --sign
 ```
 
 On first run the setup window writes `desktop.json` under the platform

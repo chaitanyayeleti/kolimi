@@ -14,7 +14,7 @@
 //!
 //! State lives in `<local>/.kolimi/state.json`; the chunk cache in
 //! `<local>/.kolimi/chunks/` doubles as the delta base in both
-//! directions. This is the core the Tauri/mobile shells will wrap; it is
+//! directions. This is the core the desktop/mobile shells wrap; it is
 //! intentionally one-shot (call it from a timer or file watcher).
 
 pub mod mls;

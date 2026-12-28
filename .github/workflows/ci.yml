@@ -23,7 +23,6 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       desktop_app: ${{ steps.filter.outputs.desktop_app }}
       desktop_deps: ${{ steps.filter.outputs.desktop_deps }}
-      desktop_nsh: ${{ steps.filter.outputs.desktop_nsh }}
       browser: ${{ steps.filter.outputs.browser }}
       ui: ${{ steps.filter.outputs.ui }}
       packaging: ${{ steps.filter.outputs.packaging }}
@@ -51,14 +50,9 @@ jobs:
               - '.github/workflows/**'
             desktop_app:
               - 'apps/kolimi-desktop/**'
+              - 'packaging/aur/kolimi-desktop/**'
               - '.github/workflows/desktop-release.yml'
             desktop_deps:
-              - 'crates/kolimi-sync/**'
-              - 'crates/kolimi-crypto/**'
-              - 'crates/kolimi-mls/**'
-              - 'crates/kolimi-chunk/**'
-            desktop_nsh:
-              - 'apps/kolimi-desktop-nsh/**'
               - 'crates/kolimi-sync/**'
               - 'crates/kolimi-crypto/**'
               - 'crates/kolimi-mls/**'
@@ -284,12 +278,12 @@ jobs:
       - run: npm --prefix browser-e2e test
 
   # A sync/crypto change must still compile the desktop app, but it does not
-  # need three OS bundle builds. Linux gives that signal in a few minutes.
+  # need three OS builds. Linux gives that signal in a few minutes.
   desktop-check:
     name: desktop (Linux check)
     needs: changes
     if: needs.changes.outputs.desktop_deps == 'true' && needs.changes.outputs.desktop_app != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -298,17 +292,20 @@ jobs:
           workspaces: apps/kolimi-desktop
           key: desktop-linux-check
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install Linux Tauri dependencies
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.1"
+      - name: Install Linux NSH dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
-      - run: cargo test --locked --manifest-path apps/kolimi-desktop/Cargo.toml
-      - name: Packaging check (deb)
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev clang xvfb xauth desktop-file-utils appstream dbus x11-utils
+      - name: Check the desktop lockfile is current
+        run: cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml --format-version 1 > /dev/null
+      - name: Check and test (cargo + NSH headless)
         working-directory: apps/kolimi-desktop
-        run: cargo tauri build --bundles deb
+        run: |
+          nsh check
+          nsh test
 
   desktop:
     name: desktop (${{ matrix.name }})
@@ -319,43 +316,12 @@ jobs:
       matrix:
         include:
           - name: Linux
-            os: ubuntu-latest
-            bundles: deb,appimage
+            os: ubuntu-24.04
           - name: Windows
             os: windows-latest
-            bundles: nsis,msi
           - name: macOS
             os: macos-latest
-            bundles: app,dmg
     runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/kolimi-desktop
-          key: desktop-${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install Linux Tauri dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      # Prebuilt CLI instead of `cargo install tauri-cli` (which compiled for
-      # ~10 minutes), and no separate debug build before the release bundle.
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: tauri-cli
-      - run: cargo test --locked --manifest-path apps/kolimi-desktop/Cargo.toml
-      - name: Packaging check (${{ matrix.bundles }})
-        working-directory: apps/kolimi-desktop
-        run: cargo tauri build --bundles ${{ matrix.bundles }}
-
-  desktop-nsh:
-    name: desktop (NSH)
-    needs: changes
-    if: needs.changes.outputs.desktop_nsh == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -363,29 +329,36 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/kolimi-desktop-nsh
-          key: desktop-nsh
+          workspaces: apps/kolimi-desktop
+          key: desktop-${{ matrix.name }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.1"
       - name: Install Linux NSH dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev clang xvfb xauth desktop-file-utils appstream dbus x11-utils
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup --no-progress -y
       - name: Check the desktop lockfile is current
-        run: cargo metadata --locked --manifest-path apps/kolimi-desktop-nsh/Cargo.toml > /dev/null
+        shell: bash
+        run: cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml --format-version 1 > /dev/null
       - name: Format and lint
-        working-directory: apps/kolimi-desktop-nsh
+        if: runner.os == 'Linux'
+        working-directory: apps/kolimi-desktop
         run: |
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
       - name: Check and test (cargo + NSH headless)
-        working-directory: apps/kolimi-desktop-nsh
+        working-directory: apps/kolimi-desktop
         run: |
           nsh check
           nsh test
       - name: Install appimagetool
+        if: runner.os == 'Linux'
         run: |
           mkdir -p "$RUNNER_TEMP/appimagetool"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/appimagetool/appimagetool" \
@@ -395,7 +368,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/appimagetool/appimagetool"
           echo "NSH_APPIMAGETOOL=$RUNNER_TEMP/appimagetool/appimagetool" >> "$GITHUB_ENV"
       - name: Package Linux (.deb and AppImage)
-        working-directory: apps/kolimi-desktop-nsh
+        if: runner.os == 'Linux'
+        working-directory: apps/kolimi-desktop
         run: |
           set -euo pipefail
           nsh package --target linux --format deb
@@ -412,10 +386,11 @@ jobs:
           depends="$(dpkg-deb --field "${debs[0]}" Depends)"
           echo "$depends" | grep -q 'libgtk-4-1'
           echo "$depends" | grep -q 'libwebkitgtk-6.0-4'
-          desktop-file-validate .nsh/out/Kolimi/dev.kolimi.desktop.nsh.desktop
-          appstreamcli validate --no-net .nsh/out/Kolimi/dev.kolimi.desktop.nsh.metainfo.xml
-      - name: Smoke-test packaged binary and AppImage
-        working-directory: apps/kolimi-desktop-nsh
+          desktop-file-validate .nsh/out/Kolimi/dev.kolimi.desktop.desktop
+          appstreamcli validate --no-net .nsh/out/Kolimi/dev.kolimi.desktop.metainfo.xml
+      - name: Smoke-test Linux binary and AppImage
+        if: runner.os == 'Linux'
+        working-directory: apps/kolimi-desktop
         run: |
           set -euo pipefail
           smoke="$RUNNER_TEMP/kolimi-nsh-smoke"
@@ -440,7 +415,8 @@ jobs:
           run_one app .nsh/out/Kolimi/Kolimi
           run_one appimage .nsh/out/Kolimi-x86_64.AppImage
       - name: Smoke-test single-instance second launch
-        working-directory: apps/kolimi-desktop-nsh
+        if: runner.os == 'Linux'
+        working-directory: apps/kolimi-desktop
         run: |
           set -euo pipefail
           smoke="$RUNNER_TEMP/kolimi-nsh-single"
@@ -476,6 +452,23 @@ jobs:
             kill -KILL "$pid" 2>/dev/null || true
             test "$ok" -eq 1
           ' _ "$smoke"
+      - name: Package Windows (zip and installer)
+        if: runner.os == 'Windows'
+        working-directory: apps/kolimi-desktop
+        run: |
+          nsh package --target windows
+          if (!(Test-Path ".nsh/out/Kolimi/Kolimi.exe")) { throw "missing Kolimi.exe" }
+          if (!(Test-Path ".nsh/out/Kolimi.zip")) { throw "missing Kolimi.zip" }
+          if (!(Test-Path ".nsh/out/Kolimi-setup.exe")) { throw "missing Kolimi-setup.exe (Inno Setup)" }
+          Get-ChildItem .nsh/out | Select-Object Name, Length
+      - name: Package macOS (.app)
+        if: runner.os == 'macOS'
+        working-directory: apps/kolimi-desktop
+        run: |
+          nsh package --target macos
+          test -x ".nsh/out/Kolimi.app/Contents/MacOS/Kolimi"
+          test -f ".nsh/out/Kolimi.app/Contents/Info.plist"
+          ls -lh .nsh/out
 
   packaging:
     name: packaging (deb, helm, install smoke)

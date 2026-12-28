@@ -1,8 +1,8 @@
 //! Settings, paths, normalization and the small shared desktop helpers.
 //!
-//! The on-disk format is the same `desktop.json` the Tauri client uses, so
-//! the pilot can share accounts and synced folders with it. Secrets live in
-//! the OS keychain (or the session keyring / `0600` fallback) through
+//! The on-disk format is the shared `desktop.json` used by earlier desktop
+//! releases, so accounts and synced folders carry over. Secrets live in the
+//! OS keychain (or the session keyring / `0600` fallback) through
 //! [`crate::secrets`].
 
 use std::path::{Path, PathBuf};
@@ -351,7 +351,7 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-/// Autostart is currently wired on Linux only, matching the Tauri app.
+/// Autostart is wired on Linux only.
 #[cfg(not(target_os = "linux"))]
 pub fn set_autostart(enabled: bool) -> Result<(), String> {
     if enabled {
@@ -489,7 +489,7 @@ impl SyncStatus {
         }
     }
 
-    /// Tray tooltip, matching the Tauri client's per-state tooltips.
+    /// Tray tooltip for the current sync state.
     pub fn tray_tooltip(&self) -> &'static str {
         match self.state.as_str() {
             "syncing" => "Kolimi — syncing…",

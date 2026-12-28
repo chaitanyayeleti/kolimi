@@ -1,5 +1,5 @@
 //! HTTP authentication helpers: session login (with TOTP), Basic validation,
-//! app-password creation and revocation. Ported from the Tauri client.
+//! app-password creation and revocation.
 
 use reqwest::header::{HeaderMap, SET_COOKIE};
 

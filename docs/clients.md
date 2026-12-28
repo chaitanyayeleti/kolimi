@@ -164,9 +164,10 @@ end-to-end encrypted.
 
 ## Desktop app
 
-The Tauri desktop app loads the server's `/app/` UI in a native window and
-adds a tray menu, background folder sync, and OS keychain storage. You can
-sign in to one or more accounts; each account has its own synced folders.
+The NSH (Native Shell) desktop app loads the server's `/app/` UI in a native
+web view and adds native Accounts & Sync, a tray menu, background folder sync,
+and OS keychain storage. You can sign in to one or more accounts; each account
+has its own synced folders.
 Install it from [install.md](install.md#desktop-client); Linux, Windows, and
 macOS bundles are published with `desktop-v*` releases.
 
@@ -241,8 +242,9 @@ server-side. Removing a pair stops syncing it but leaves both copies in
 place.
 
 Limitations: autostart uses XDG autostart on Linux only (use the OS login
-items on Windows/macOS); Windows and macOS bundles are unsigned; the macOS
-bundle is arm64-only. There is no mobile app yet.
+items on Windows/macOS); Windows and macOS packages are unsigned; the macOS
+package is arm64-only unless built with another `--arch`. There is no mobile
+app yet.
 
 ## `kolimi-sync` CLI
 

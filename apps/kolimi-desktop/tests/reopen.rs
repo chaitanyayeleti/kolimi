@@ -6,7 +6,7 @@ use nsh_core::platform::{Idiom, Os};
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 
-use kolimi_desktop_nsh::App;
+use kolimi_desktop::App;
 
 const WAIT: Duration = Duration::from_secs(5);
 

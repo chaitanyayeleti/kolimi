@@ -1,5 +1,5 @@
 //! The main Kolimi window: the server's `/app/` UI in an NSH WebView, with
-//! the same injected Sync status/offline banner hook the Tauri client had.
+//! the injected Sync status/offline banner hook.
 
 use std::path::{Path, PathBuf};
 

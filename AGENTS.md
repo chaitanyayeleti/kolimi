@@ -2,8 +2,9 @@
 
 Kolimi is a single-binary, Rust-first self-hosted server for files,
 calendars, and contacts. One Cargo workspace (15 crates) holds the server,
-domain crates, sync client, FFI and WASM UI; `apps/kolimi-desktop` (Tauri)
-and `fuzz` are separate workspaces with their own lockfiles. Rust 2024,
+domain crates, sync client, FFI and WASM UI; `apps/kolimi-desktop`
+(Native Shell / NSH) and `fuzz` are separate workspaces with their own
+lockfiles. Rust 2024,
 MSRV 1.96, stable toolchain (nightly only for fuzz). Runtime is one process,
 SQLite and a data directory — no Postgres, Redis or external services.
 
@@ -87,16 +88,20 @@ cargo vet --locked
 
 ## Separate workspaces
 
-- Desktop: `cargo test --locked --manifest-path apps/kolimi-desktop/Cargo.toml`;
-  package from that directory with `cargo tauri build --bundles deb` (needs
-  `tauri-cli`, `libwebkit2gtk-4.1-dev`, appindicator, librsvg and patchelf).
+- Desktop: pure-Rust Native Shell (NSH) app in `apps/kolimi-desktop`.
   It has its own `Cargo.lock`; check it with
   `cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml`.
-  The native window loads the server's `/app/` UI; the bundled `ui/` is the
-  Accounts & Sync window, not the file browser. It is plain HTML/CSS/JS with
-  no Node build step; Tauri embeds it from `frontendDist`. Windows and macOS
-  bundles are unsigned until signing certificates are configured; the macOS
-  bundle is aarch64-only today.
+  Build/test/lint from that directory with `nsh check`, `nsh test`,
+  `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` using
+  `nsh` 0.11.1. The main WebView loads the server's `/app/` UI; Accounts &
+  Sync is native Rust in `src/ui/accounts.rs`, not HTML/JS. Package with
+  `nsh package --target linux --format deb` / `appimage`,
+  `nsh package --target windows`, or `nsh package --target macos`.
+  Linux needs `libgtk-4-dev`, `libwebkitgtk-6.0-dev`, `clang` and `pkgconf`
+  (GTK 4.14+, WebKitGTK 6.0); Windows needs VS Build Tools + LLVM/WebView2;
+  macOS needs macOS 14+ and Xcode CLT. Windows/macOS artifacts are unsigned
+  until signing certificates are configured; macOS defaults to arm64.
+  Windows/macOS native autostart is not wired (Linux uses XDG autostart).
 - Fuzz: nightly, from `fuzz/` (`cd fuzz && cargo fuzz run <target>`). Targets
   are `chunk_roundtrip`, `preview_image`, `e2ee_decrypt` and `mls_keyring`;
   CI only runs the first three, so run `mls_keyring` yourself for keyring work.
@@ -220,7 +225,7 @@ cargo vet --locked
   `desktop-vX.Y.Z` triggers the desktop bundles. Paired releases push both
   tags at the same commit. A **server-only patch** (for example 0.7.1) pushes
   only `vX.Y.Z`: leave the desktop app version in
-  `apps/kolimi-desktop/Cargo.toml` and `tauri.conf.json` at its last release,
+  `apps/kolimi-desktop/Cargo.toml` and `nsh.json` at its last release,
   bump only its `kolimi-sync` pin and desktop lockfile. Server containers are
   built from the release binaries (no second Rust compile in Docker); the gnu
   build is pinned to Ubuntu 24.04 and the runtime image to

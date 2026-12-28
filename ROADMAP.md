@@ -29,7 +29,7 @@ backlog and the honest list of limitations. Shipped history lives in
 | MLS group E2EE | Node-scoped groups, membership add/remove, epoch keyring, folder + single-file write shares, serialized commits, key-package/message janitor, web/desktop/CLI |
 | Auth / accounts | Passwords, passkeys, passwordless accounts, TOTP, sessions, CSRF, lockout, rate limiting; scoped and expiring app passwords; forced password rotation and session labels; admin users/invites/groups/audit; mandatory first-login MFA for Admin-created and invited accounts |
 | Operations | Backup/verify with retention and offsite mirroring, hash-chained audit log with sealed checkpoints, Prometheus metrics, OTel traces, quotas, scheduled janitor |
-| Packaging | Release tarballs (gnu/musl/aarch64), `.deb`, multi-arch GHCR, Helm, AUR, AppImage; desktop `.deb`/AppImage, Windows `.msi`/NSIS and macOS `.dmg` |
+| Packaging | Release tarballs (gnu/musl/aarch64), `.deb`, multi-arch GHCR, Helm, AUR, AppImage; desktop `.deb`/AppImage/tarball, Windows `.zip`/Inno Setup installer and macOS `.app` zip |
 
 E2EE is **alpha** and MLS is **not externally audited**. That is the main
 ship-blocker for calling group E2EE production-grade.
@@ -141,6 +141,11 @@ describe MLS as audited before this completes.
 
 ### 3. Clients
 
+- **Full-native modern NSH desktop rework** is planned: see
+  [docs/plans/native-desktop.md](docs/plans/native-desktop.md). The current
+  NSH cutover replaces Tauri and makes Accounts & Sync native; the file
+  browser's WebView is transitional and will be replaced by native modern
+  screens, then removed from packaging.
 - **Android / F-Droid is planned but not started**: the refreshed plan is
   [docs/plans/android.md](docs/plans/android.md). The FFI core already
   exposes token auth, enrollment, E2EE options and `Locked`; the

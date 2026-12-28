@@ -4,6 +4,24 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- Desktop client cut over from Tauri to a pure-Rust Native Shell (NSH) app
+  (`apps/kolimi-desktop`), keeping the `dev.kolimi.desktop` id, `desktop.json`
+  and `kolimi-desktop` keychain service so existing accounts and synced
+  folders carry over. Accounts & Sync is now native Rust; the main window
+  still embeds the server's `/app/` UI. The XDG autostart entry is refreshed
+  to `--hidden` on startup.
+- Desktop releases now attach Linux `.deb`/AppImage/tarball, Windows
+  `.zip`/Inno Setup installer, and macOS `.app` zip. CI builds and tests the
+  app on Linux, Windows and macOS, and the AUR recipe builds the NSH package
+  with the pinned NSH CLI.
+- Updated locked Rust dependencies for current RustSec/yanked-crate checks
+  (`serde_json`, `zbus`, `curve25519-dalek` 5.x, `serde`,
+  `pin-project-lite`) and documented the AVX-512-only
+  `RUSTSEC-2026-0620` advisory for the remaining `curve25519-dalek 4.1.3`.
+
 ## [0.7.3] - 2026-11-29
 
 ### Security

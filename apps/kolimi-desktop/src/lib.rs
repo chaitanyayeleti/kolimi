@@ -1,8 +1,8 @@
-//! Kolimi desktop client — NSH pilot.
+//! Kolimi desktop client (Native Shell / NSH).
 //!
-//! Pure Rust (no TSX, no QuickJS): the native desktop surface of the Tauri
-//! client (tray, background sync, keychain, Accounts & Sync window) plus the
-//! main window's remote web UI in an NSH WebView.
+//! Pure Rust (no TSX, no QuickJS): native tray, background sync, keychain,
+//! Accounts & Sync window, and the main window's remote web UI in an NSH
+//! WebView.
 
 pub mod assets;
 pub mod auth;

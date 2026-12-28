@@ -63,8 +63,10 @@ the source of truth for what has and has not been reviewed.
   behavior.
 - [decisions/0001-e2ee-dav-scope.md](decisions/0001-e2ee-dav-scope.md) —
   E2EE / WebDAV boundary decision.
-- [decisions/0002-client-stack.md](decisions/0002-client-stack.md) — desktop
-  and mobile client stack.
+- [decisions/0002-client-stack.md](decisions/0002-client-stack.md) — original
+  Tauri desktop and mobile client stack (superseded by 0003).
+- [decisions/0003-desktop-nsh.md](decisions/0003-desktop-nsh.md) — Native
+  Shell (NSH) desktop client cutover across Linux, Windows and macOS.
 
 ## Plans and history
 
@@ -72,6 +74,7 @@ the source of truth for what has and has not been reviewed.
 | --- | --- |
 | [../ROADMAP.md](../ROADMAP.md) | Current state, next work, deferred items, non-goals |
 | [plans/clients.md](plans/clients.md) | Desktop → mobile client roadmap |
+| [plans/native-desktop.md](plans/native-desktop.md) | Full-native NSH desktop rework plan: modern Rust UI with no WebView |
 | [plans/android.md](plans/android.md) | Android/F-Droid client plan |
 | [plans/user-management.md](plans/user-management.md) | Completed admin/self-service account plan and security decisions |
 | [plans/ui.md](plans/ui.md) | Web UI improvement plan: asset performance, sharing surfaces, favorites/recents, notifications, PWA |

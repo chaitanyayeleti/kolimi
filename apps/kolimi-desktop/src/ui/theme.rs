@@ -1,5 +1,4 @@
-//! Kolimi's shared palette (the same tokens as the web UI and the Tauri
-//! Accounts & Sync window) as adaptive colors.
+//! Kolimi's shared palette (the same tokens as the web UI) as adaptive colors.
 
 use nsh_core::element::{AdaptiveColor, Rgba, rgb, rgba};
 

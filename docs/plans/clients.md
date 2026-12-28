@@ -15,11 +15,13 @@ emits Kotlin/Swift/Python bindings.
 - **Core (Rust, shared):** `kolimi-sync` (delta sync, conflicts) and
   `kolimi-crypto` (E2EE, keyring, sharing) behind the existing UniFFI
   boundary in `kolimi-ffi`. No OS dependencies, so every client reuses it.
-- **Desktop:** a full app built on **Tauri** (Rust backend + system
-  webview) that **reuses the existing Leptos UI** (`kolimi-ui`) and adds
-  native background sync via `kolimi-sync`. `apps/kolimi-desktop` is the
-  promoted tray shell (own workspace). (A Rust-native GUI — Dioxus/Slint/egui
-  — is an alternative if a webview is undesirable; it means a separate UI.)
+- **Desktop:** a pure-Rust app built with **Native Shell (NSH)** that embeds
+  the existing Leptos UI (`kolimi-ui`) in its main WebView and adds native
+  Accounts & Sync, tray, background sync via `kolimi-sync`, and OS keychain
+  storage. `apps/kolimi-desktop` is a separate workspace. The earlier Tauri
+  shell was replaced by [decision 0003](../decisions/0003-desktop-nsh.md);
+  the current WebView main window is transitional — the full-native modern
+  NSH rework is planned in [native-desktop.md](native-desktop.md).
 - **Mobile:** Kotlin + Jetpack Compose (Android) / SwiftUI (iOS) shells
   over the same UniFFI core; `WorkManager` / `BGTaskScheduler` for
   background sync. No Google Play Services, no Firebase.
@@ -38,20 +40,14 @@ emits Kotlin/Swift/Python bindings.
 Windows/macOS follow once Linux is solid (mainly packaging, signing, and
 platform glue for the secret store and tray).
 
-**Status (as of 2026-11-16): phase 1 complete and released through the
-`desktop-v*` workflow; phase 2 is planned but not started.** Week 1 =
-shell (window, first-run setup, tray). Week 2 = parity via the loaded web UI
-plus the two native gaps it can't cover: OS file-drop uploads (Tauri's
-file-drop handler disabled so the web UI's own drop logic runs) and downloads
-routed to `~/Downloads` with tray status. Week 3 = native sync polish: tray
-icon states (idle/syncing/error/paused), notifications on failure/conflicts,
-XDG autostart toggle, and pause/resume. Week 4 = OS keychain for the password
-and E2EE passphrase (Secret Service / Credential Manager / Keychain) with a
-session-keyring and warned file fallback. Week 5 = E2EE surfacing and
-end-to-end verification. Week 6 = packaging: `.deb` + AppImage + AUR
-`kolimi-desktop`, released via the Desktop Release workflow on `desktop-v*`
-tags. Phase 2 (mobile) is planned but not started; see
-[android.md](android.md).
+**Status (as of 2026-12-28): phase 1 complete and ported to NSH across
+Linux, Windows and macOS; phase 2 is planned but not started.** The original
+phase-1 shell shipped on Tauri through the `desktop-v*` workflow; the NSH
+cutover keeps the remote `/app/` WebView, native Accounts & Sync, tray,
+background sync, keychain fallback and XDG autostart, with native Rust UI and
+NSH packaging (`.deb`/AppImage/tarball, Windows zip/installer, macOS app).
+Windows/macOS artifacts remain unsigned. Phase 2 (mobile) is planned but not
+started; see [android.md](android.md).
 
 ## Phase 2 — Mobile (planned, not started)
 
@@ -88,7 +84,8 @@ UniFFI core; `WorkManager` background sync.
 
 ## Decisions
 
-- Desktop stack: **Tauri reusing the Leptos UI**. Decided and shipped.
+- Desktop stack: **NSH (pure Rust) embedding the Leptos UI** in its main
+  WebView, replacing the earlier Tauri shell (decision 0003).
 - Desktop OS order: **Linux first**, then Windows/macOS. All three are
   packaged; Windows/macOS bundles remain unsigned.
 - Mobile: app id, SDK levels, ABIs, storage, and the no-passkeys-v1 decision

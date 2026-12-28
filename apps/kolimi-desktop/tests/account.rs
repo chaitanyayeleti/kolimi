@@ -3,7 +3,7 @@
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 
-use kolimi_desktop_nsh::App;
+use kolimi_desktop::App;
 
 #[test]
 fn signed_out_account_card_renders_folders_and_encryption() -> Result<(), String> {

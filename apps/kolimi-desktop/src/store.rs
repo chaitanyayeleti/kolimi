@@ -2,8 +2,7 @@
 //!
 //! Native async work runs on the NSH runtime's blocking/tokio threads
 //! (`background`); signals are written back on the engine thread when the
-//! awaited work returns. This mirrors the Tauri client's commands without
-//! IPC or JS.
+//! awaited work returns. State and commands are plain Rust with no IPC or JS.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -166,6 +165,13 @@ pub fn init() {
         Err(_) => Settings::default(),
     };
     loaded.version = 2;
+    if loaded.autostart {
+        // Rewrite the XDG entry to point at this binary after upgrades or
+        // binary moves (the setting and path stay the same).
+        if let Err(error) = config::set_autostart(true) {
+            log::warn!("could not refresh autostart entry: {error}");
+        }
+    }
 
     // Start optimistic so the first frame doesn't flash the signed-out form,
     // and never query the keychain synchronously here: a slow or missing
@@ -954,8 +960,7 @@ pub fn open_account_window(server: &str) -> Result<(), String> {
 }
 
 /// A second launch, macOS Dock reopen, or the OS asking the app to show
-/// itself: bring the matching window forward and kick a sync, as the Tauri
-/// single-instance plugin did.
+/// itself: bring the matching window forward and kick a sync.
 pub fn reopen_app() {
     let main = main_open().get_untracked();
     let settings_visible = settings_open().get_untracked();

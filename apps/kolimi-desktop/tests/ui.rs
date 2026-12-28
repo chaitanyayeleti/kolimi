@@ -3,7 +3,7 @@
 use nsh_engine::{EngineConfig, Root};
 use nsh_testing::Headless;
 
-use kolimi_desktop_nsh::App;
+use kolimi_desktop::App;
 
 #[test]
 fn empty_state_and_add_account_form_render() -> Result<(), String> {
@@ -32,12 +32,15 @@ fn empty_state_and_add_account_form_render() -> Result<(), String> {
     app.wait_for("server and username are required")?;
 
     // The autostart switch writes the same XDG entry the tray menu uses and
-    // persists the setting shared with the tray's checkbox.
+    // persists the setting shared with the tray's checkbox (Linux only).
     let autostart = dir.path().join("autostart").join("kolimi-desktop.desktop");
     app.press("label:Start Kolimi on login")?;
-    let entry = std::fs::read_to_string(&autostart).map_err(|error| error.to_string())?;
-    if !entry.contains("--hidden") {
-        return Err(format!("autostart entry did not start hidden: {entry}"));
+    #[cfg(target_os = "linux")]
+    {
+        let entry = std::fs::read_to_string(&autostart).map_err(|error| error.to_string())?;
+        if !entry.contains("--hidden") {
+            return Err(format!("autostart entry did not start hidden: {entry}"));
+        }
     }
     let saved = std::fs::read_to_string(&config_path).map_err(|error| error.to_string())?;
     let saved: serde_json::Value =
@@ -46,6 +49,7 @@ fn empty_state_and_add_account_form_render() -> Result<(), String> {
         return Err(format!("autostart setting was not persisted: {saved}"));
     }
     app.press("label:Start Kolimi on login")?;
+    #[cfg(target_os = "linux")]
     if autostart.exists() {
         return Err("disabling autostart left the desktop entry behind".to_string());
     }

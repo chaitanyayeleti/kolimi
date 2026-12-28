@@ -8,7 +8,7 @@ RFC 0002 (sync protocol)
 `crates/kolimi-sync` is the first native client: a library plus a
 `kolimi-sync` CLI that mirrors a local directory against a Kolimi server
 using the delta protocol from RFC 0002. It is deliberately headless —
-the Tauri tray app and the mobile client (uniffi bindings) are thin
+the NSH desktop app and the mobile client (uniffi bindings) are thin
 wrappers that call `sync_once` from a timer or file watcher.
 
 ## Goals
@@ -115,7 +115,7 @@ and run against a real server (`build_app`) on an ephemeral
 ## Future work
 
 - uniffi bindings and mobile background upload (M5/M6 clients).
-- Tauri desktop client (status, pause/resume, selective sync).
+- NSH desktop client (status, pause/resume, selective sync).
 - Watcher mode with debounce; upload batching.
 - Client-side chunk cache GC (LRU by last use).
 - E2EE: encrypt chunks and manifests client-side before `split()`;

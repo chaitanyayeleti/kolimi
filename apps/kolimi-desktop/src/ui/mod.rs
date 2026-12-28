@@ -1,4 +1,4 @@
-//! The pilot's UI modules.
+//! The desktop UI modules.
 
 pub mod accounts;
 pub mod controls;
