@@ -353,8 +353,10 @@ fn files_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl 
         )
         .child(view().flex_col().gap(px(space::SM)).child(upload_item(
             "Mountain.jpg",
-            "2.4 of 4.8 MB · uploading",
+            "2.4 of 4.8 MB · 52%",
             52.0,
+            false,
+            || {},
             || {},
         )))
         .child(
