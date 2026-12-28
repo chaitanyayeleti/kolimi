@@ -329,6 +329,48 @@ struct VersionsDialogState {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct VersionsJob(u64);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MoveCopyOp {
+    #[default]
+    Move,
+    Copy,
+}
+
+impl MoveCopyOp {
+    const fn verb(self) -> &'static str {
+        match self {
+            MoveCopyOp::Move => "Move",
+            MoveCopyOp::Copy => "Copy",
+        }
+    }
+
+    const fn past_verb(self) -> &'static str {
+        match self {
+            MoveCopyOp::Move => "Moved",
+            MoveCopyOp::Copy => "Copied",
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct DestinationPickerState {
+    open: bool,
+    server: String,
+    username: String,
+    operation: MoveCopyOp,
+    source_path: String,
+    source_name: String,
+    source_is_dir: bool,
+    current_path: String,
+    loading: bool,
+    busy: bool,
+    error: Option<String>,
+    entries: Option<Vec<BrowseEntry>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct DestinationJob(u64);
+
 #[derive(Clone, Default, PartialEq)]
 struct ShareDialogState {
     open: bool,
@@ -733,6 +775,8 @@ pub fn install_shortcuts() {
             close_link_dialog();
         } else if versions_dialog_is_open() {
             close_versions_dialog();
+        } else if destination_picker_is_open() {
+            close_destination_picker();
         }
     });
     let down = on_key_with_handle(
@@ -838,6 +882,7 @@ pub fn screen() -> impl IntoElement {
         .child(when(share_dialog_is_open, share_dialog_overlay))
         .child(when(link_dialog_is_open, link_dialog_overlay))
         .child(when(versions_dialog_is_open, versions_dialog_overlay))
+        .child(when(destination_picker_is_open, destination_picker_overlay))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -2633,6 +2678,8 @@ fn inspector_pane() -> impl IntoElement {
                     let download_entry_value = entry.clone();
                     let share_entry = entry.clone();
                     let versions_entry = entry.clone();
+                    let move_entry = entry.clone();
+                    let copy_entry = entry.clone();
                     view()
                         .flex_col()
                         .gap(px(2.0))
@@ -2647,6 +2694,12 @@ fn inspector_pane() -> impl IntoElement {
                         })
                         .child(inspector_action(Icon::Share, "Share", move || {
                             open_share_dialog(&share_entry)
+                        }))
+                        .child(inspector_action(Icon::Move, "Move…", move || {
+                            open_destination_picker(&move_entry, MoveCopyOp::Move)
+                        }))
+                        .child(inspector_action(Icon::Copy, "Copy…", move || {
+                            open_destination_picker(&copy_entry, MoveCopyOp::Copy)
                         }))
                         .child(inspector_action(Icon::Plus, "Rename", move || {
                             open_rename_prompt(&rename_entry)
@@ -5913,6 +5966,413 @@ fn versions_dialog_overlay() -> impl IntoElement {
         )
 }
 
+fn destination_picker() -> Signal<DestinationPickerState> {
+    global::<DestinationPickerState>()
+}
+
+fn destination_picker_is_open() -> bool {
+    destination_picker().get().open
+}
+
+fn next_destination_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn close_destination_picker() {
+    global::<DestinationJob>().set(DestinationJob(next_destination_job()));
+    destination_picker().set(DestinationPickerState::default());
+}
+
+fn destination_target(state: &DestinationPickerState) -> String {
+    api::join_remote_path(&state.current_path, &state.source_name)
+}
+
+fn destination_valid(state: &DestinationPickerState) -> bool {
+    if !state.open || state.loading || state.busy || state.entries.is_none() {
+        return false;
+    }
+    let target = destination_target(state);
+    if target == state.source_path {
+        return false;
+    }
+    if state.source_is_dir
+        && (state.current_path == state.source_path
+            || state
+                .current_path
+                .starts_with(&format!("{}/", state.source_path)))
+    {
+        return false;
+    }
+    true
+}
+
+fn open_destination_picker(entry: &BrowseEntry, operation: MoveCopyOp) {
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        store::error("Sign in to an account first");
+        return;
+    }
+    if operation == MoveCopyOp::Copy
+        && (entry.encrypted
+            || files
+                .response
+                .as_ref()
+                .is_some_and(|response| response.encrypted))
+    {
+        store::error("Encrypted items cannot be copied yet; download and upload instead");
+        return;
+    }
+    let start = if files.path.is_empty() {
+        "/".to_string()
+    } else {
+        files.path.clone()
+    };
+    destination_picker().set(DestinationPickerState {
+        open: true,
+        server: files.server,
+        username: files.username,
+        operation,
+        source_path: entry.path.clone(),
+        source_name: entry.name.clone(),
+        source_is_dir: entry.is_dir(),
+        current_path: start,
+        loading: true,
+        busy: false,
+        error: None,
+        entries: None,
+    });
+    fetch_destination_entries();
+}
+
+fn fetch_destination_entries() {
+    let state = destination_picker();
+    let current = state.get_untracked();
+    if !current.open || current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_destination_job();
+    global::<DestinationJob>().set(DestinationJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    let path = current.current_path.clone();
+    let excluded = current.source_is_dir.then(|| current.source_path.clone());
+    spawn(async move {
+        let result: Result<Vec<BrowseEntry>, String> = async {
+            let client = store::api_client_for(server, username).await?;
+            let response = client
+                .browse(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(response
+                .entries
+                .into_iter()
+                .filter(|entry| entry.is_dir())
+                .filter(|entry| excluded.as_deref() != Some(entry.path.as_str()))
+                .collect())
+        }
+        .await;
+        if global::<DestinationJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        if !next.open {
+            return;
+        }
+        next.loading = false;
+        match result {
+            Ok(entries) => {
+                next.entries = Some(entries);
+                next.error = None;
+            }
+            Err(error) => {
+                next.entries = None;
+                next.error = Some(error);
+            }
+        }
+        state.set(next);
+    });
+}
+
+fn load_destination_path(path: String) {
+    let current = destination_picker().get_untracked();
+    if !current.open || current.busy || current.current_path == path {
+        return;
+    }
+    destination_picker().update(|picker| {
+        picker.current_path = path;
+        picker.loading = true;
+        picker.entries = None;
+        picker.error = None;
+    });
+    fetch_destination_entries();
+}
+
+fn destination_up() {
+    let current = destination_picker().get_untracked();
+    if !current.open || current.busy {
+        return;
+    }
+    let path = parent_path(&current.current_path);
+    load_destination_path(path);
+}
+
+fn destination_retry() {
+    destination_picker().update(|picker| {
+        picker.loading = true;
+        picker.error = None;
+    });
+    fetch_destination_entries();
+}
+
+fn submit_destination_picker() {
+    let snapshot = destination_picker().get_untracked();
+    if !destination_valid(&snapshot) {
+        return;
+    }
+    let target = destination_target(&snapshot);
+    let operation = snapshot.operation;
+    let source_path = snapshot.source_path.clone();
+    let source_name = snapshot.source_name.clone();
+    let folder = snapshot.current_path.clone();
+    destination_picker().update(|picker| {
+        picker.busy = true;
+        picker.error = None;
+    });
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(snapshot.server, snapshot.username).await?;
+            let result = match operation {
+                MoveCopyOp::Move => client.move_node(&source_path, &target).await,
+                MoveCopyOp::Copy => client.copy_node(&source_path, &target).await,
+            };
+            result.map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                destination_picker().set(DestinationPickerState::default());
+                files_ui().update(|state| state.selected = None);
+                store::okay(format!(
+                    "{} {source_name} to {folder}",
+                    operation.past_verb()
+                ));
+                if operation == MoveCopyOp::Copy {
+                    refresh_usage();
+                }
+                files_reload();
+            }
+            Err(error) => {
+                destination_picker().update(|picker| {
+                    picker.busy = false;
+                    picker.error = Some(error);
+                });
+            }
+        }
+    });
+}
+
+fn destination_folder_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
+    let path = entry.get_untracked().path;
+    base_button()
+        .on_press(move || load_destination_path(path.clone()))
+        .w_full()
+        .h(px(38.0))
+        .px(px(10.0))
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .rounded(px(radius::CONTROL))
+        .bg(SURFACE)
+        .hover(|s| s.bg(SURFACE_2))
+        .focus_visible(|s| {
+            s.outline(px(2.0))
+                .outline_color(ACCENT)
+                .outline_offset(px(-2.0))
+        })
+        .child(icon(Icon::Folder, 15.0).text_color(ACCENT))
+        .child(
+            text(move || entry.get().name)
+                .flex_1()
+                .text_size(px(type_size::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(FG)
+                .number_of_lines(1),
+        )
+        .child(icon(Icon::ChevronRight, 14.0).text_color(FAINT))
+        .into_element()
+}
+
+fn destination_picker_body(snapshot: DestinationPickerState) -> AnyElement {
+    if snapshot.loading {
+        return view()
+            .h(px(160.0))
+            .items_center()
+            .justify_center()
+            .child(
+                text("Loading folders…")
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED),
+            )
+            .into_element();
+    }
+    if let Some(error) = snapshot.error {
+        return view()
+            .flex_col()
+            .gap(px(space::SM))
+            .child(notice(Tone::Danger, error))
+            .child(button(
+                "Try again",
+                ButtonKind::Secondary,
+                false,
+                destination_retry,
+            ))
+            .into_element();
+    }
+    let Some(entries) = snapshot.entries else {
+        return view().into_element();
+    };
+    if entries.is_empty() {
+        return view()
+            .h(px(140.0))
+            .items_center()
+            .justify_center()
+            .child(
+                text("No subfolders here. Choose this folder or go up.")
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED),
+            )
+            .into_element();
+    }
+    scroll()
+        .max_h(px(230.0))
+        .child(view().flex_col().gap(px(2.0)).pr(px(4.0)).child(each(
+            move || destination_picker().with(|picker| picker.entries.clone().unwrap_or_default()),
+            |entry| entry.path.clone(),
+            |entry, _| destination_folder_row(entry),
+        )))
+        .into_element()
+}
+
+fn destination_picker_overlay() -> impl IntoElement {
+    let state = destination_picker();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1160)
+        .bg(BACKDROP)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(480.0))
+                .max_w(relative(0.92))
+                .flex_col()
+                .gap(px(space::MD))
+                .p(px(space::LG))
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(
+                    text(move || {
+                        state.with(|picker| {
+                            format!("{} “{}”", picker.operation.verb(), picker.source_name)
+                        })
+                    })
+                    .text_size(px(type_size::HEADING))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG)
+                    .number_of_lines(2),
+                )
+                .child(
+                    text("Choose a destination folder.")
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .child(icon_button(
+                            Icon::ArrowLeft,
+                            "Up one folder",
+                            ButtonKind::Ghost,
+                            move || {
+                                state.with(|picker| {
+                                    picker.loading
+                                        || picker.busy
+                                        || picker.current_path == "/"
+                                        || picker.current_path.is_empty()
+                                })
+                            },
+                            destination_up,
+                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .p(px(space::SM))
+                                .rounded(px(radius::CONTROL))
+                                .border_1()
+                                .border_color(BORDER)
+                                .bg(BG_SOFT)
+                                .child(icon(Icon::Folder, 15.0).text_color(ACCENT))
+                                .child(
+                                    text(move || state.with(|picker| picker.current_path.clone()))
+                                        .text_size(px(type_size::SMALL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(FG)
+                                        .number_of_lines(1),
+                                ),
+                        ),
+                )
+                .child(dynamic(move || destination_picker_body(state.get())))
+                .child(
+                    text(move || {
+                        let picker = state.get();
+                        if picker.entries.is_some() {
+                            format!("Destination: {}", destination_target(&picker))
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .text_size(px(type_size::MICRO))
+                    .text_color(FAINT)
+                    .number_of_lines(1),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(space::SM))
+                        .child(button(
+                            "Cancel",
+                            ButtonKind::Ghost,
+                            false,
+                            close_destination_picker,
+                        ))
+                        .child(button(
+                            move || {
+                                if state.with(|picker| picker.operation == MoveCopyOp::Copy) {
+                                    "Copy here"
+                                } else {
+                                    "Move here"
+                                }
+                            },
+                            ButtonKind::Primary,
+                            move || !state.with(destination_valid),
+                            submit_destination_picker,
+                        )),
+                ),
+        )
+}
+
 fn prompt_overlay() -> impl IntoElement {
     let state = prompt();
     view()
@@ -6159,6 +6619,42 @@ mod tests {
     #[test]
     fn preview_images_encode_as_data_uris() {
         assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn destination_picker_validates_source_and_folder() {
+        let mut folder = DestinationPickerState {
+            open: true,
+            source_path: "/Projects".to_string(),
+            source_name: "Projects".to_string(),
+            source_is_dir: true,
+            current_path: "/".to_string(),
+            loading: false,
+            busy: false,
+            entries: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(!destination_valid(&folder));
+        folder.current_path = "/Documents".to_string();
+        assert!(destination_valid(&folder));
+        assert_eq!(destination_target(&folder), "/Documents/Projects");
+        folder.current_path = "/Projects/Sub".to_string();
+        assert!(!destination_valid(&folder));
+
+        let mut file = DestinationPickerState {
+            open: true,
+            source_path: "/Design Notes.md".to_string(),
+            source_name: "Design Notes.md".to_string(),
+            source_is_dir: false,
+            current_path: "/".to_string(),
+            loading: false,
+            busy: false,
+            entries: Some(Vec::new()),
+            ..Default::default()
+        };
+        assert!(!destination_valid(&file));
+        file.current_path = "/Documents".to_string();
+        assert!(destination_valid(&file));
     }
 
     #[test]

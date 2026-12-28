@@ -542,6 +542,33 @@ impl ApiClient {
         Ok(())
     }
 
+    /// Copies one plaintext node through WebDAV COPY without overwriting.
+    pub async fn copy_node(&self, from: &str, to: &str) -> Result<(), ApiError> {
+        let method =
+            Method::from_bytes(b"COPY").map_err(|error| ApiError::Decode(error.to_string()))?;
+        let response = self
+            .http
+            .request(method, self.dav_url(from))
+            .basic_auth(&self.username, Some(&self.token))
+            .header(
+                reqwest::header::HeaderName::from_static("destination"),
+                self.dav_url(to),
+            )
+            .header(reqwest::header::HeaderName::from_static("overwrite"), "F")
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        if status == StatusCode::PRECONDITION_FAILED || status == StatusCode::CONFLICT {
+            return Err(ApiError::Conflict);
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(ApiError::from_response(status, &text))
+    }
+
     /// Downloads a plaintext file through WebDAV GET, streaming chunks to
     /// `destination` with progress callbacks. Cancelling `cancel` aborts the
     /// transfer and removes the partial file; failed transfers remove it too.
@@ -1011,6 +1038,52 @@ mod tests {
         assert_eq!(share.id, 12);
         assert_eq!(share.url.as_deref(), Some("/s/tok12"));
         assert_eq!(share.password.as_deref(), Some("gen-pass-123"));
+    }
+
+    #[tokio::test]
+    async fn copy_node_sends_webdav_copy_without_overwrite() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).unwrap();
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            String::from_utf8_lossy(&request).to_ascii_lowercase()
+        });
+        let server = format!("http://{address}");
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        client
+            .copy_node("/Docs/a.txt", "/Docs/Sub/a.txt")
+            .await
+            .unwrap();
+        let request = handle.join().unwrap();
+        assert!(request.starts_with("copy /dav/docs/a.txt http/1.1\r\n"));
+        assert!(request.contains("overwrite: f\r\n"));
+        assert!(request.contains(&format!(
+            "destination: http://{address}/dav/docs/sub/a.txt\r\n"
+        )));
+
+        let exists = stub_server("412 Precondition Failed", "");
+        let client = ApiClient::new(&exists, "alice", "app-password").unwrap();
+        assert_eq!(
+            client
+                .copy_node("/Docs/a.txt", "/Docs/Sub/a.txt")
+                .await
+                .unwrap_err(),
+            ApiError::Conflict
+        );
     }
 
     #[tokio::test]
