@@ -284,6 +284,26 @@ struct SharedUiState {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct SharedJob(u64);
 
+#[derive(Clone, Default, PartialEq)]
+struct ShareDialogState {
+    open: bool,
+    server: String,
+    username: String,
+    path: String,
+    name: String,
+    is_dir: bool,
+    encrypted: bool,
+    kind: String,
+    recipient: String,
+    permission: String,
+    expiry: String,
+    password_protect: bool,
+    password: String,
+    busy: bool,
+    error: Option<String>,
+    result: Option<ShareEntry>,
+}
+
 enum PreviewFailure {
     Unavailable(String),
     Error(String),
@@ -623,6 +643,8 @@ pub fn install_shortcuts() {
             close_palette();
         } else if prompt_is_open() {
             close_prompt();
+        } else if share_dialog_is_open() {
+            close_share_dialog();
         }
     });
     let down = on_key_with_handle(
@@ -725,6 +747,7 @@ pub fn screen() -> impl IntoElement {
         )
         .child(when(palette_is_open, palette_overlay))
         .child(when(prompt_is_open, prompt_overlay))
+        .child(when(share_dialog_is_open, share_dialog_overlay))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -2251,6 +2274,7 @@ fn inspector_pane() -> impl IntoElement {
                     let rename_entry = entry.clone();
                     let trash_entry = entry.clone();
                     let download_entry_value = entry.clone();
+                    let share_entry = entry.clone();
                     view()
                         .flex_col()
                         .gap(px(2.0))
@@ -2259,6 +2283,9 @@ fn inspector_pane() -> impl IntoElement {
                                 download_entry(download_entry_value.clone())
                             }))
                         })
+                        .child(inspector_action(Icon::Share, "Share", move || {
+                            open_share_dialog(&share_entry)
+                        }))
                         .child(inspector_action(Icon::Plus, "Rename", move || {
                             open_rename_prompt(&rename_entry)
                         }))
@@ -2721,6 +2748,15 @@ fn open_shared_account(server: String, username: String) {
     fetch_shared();
 }
 
+fn shared_invalidate() {
+    shared_ui().update(|state| {
+        state.owned = None;
+        state.received = None;
+        state.error = None;
+        state.loading = false;
+    });
+}
+
 fn share_permission_label(permission: &str, upload_only: bool) -> &'static str {
     match (permission, upload_only) {
         ("write", true) => "Upload only",
@@ -2899,6 +2935,31 @@ fn update_share_permission(share_id: i64, permission: String, name: String) {
     });
 }
 
+fn share_full_url(server: &str, share: &ShareEntry) -> Option<String> {
+    let url = share
+        .url
+        .clone()
+        .or_else(|| share.token.clone().map(|token| format!("/s/{token}")))?;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url)
+    } else {
+        Some(format!(
+            "{}/{}",
+            server.trim_end_matches('/'),
+            url.trim_start_matches('/')
+        ))
+    }
+}
+
+fn copy_text_to_clipboard(text: String, message: &'static str) {
+    spawn(async move {
+        match set_clipboard_text(text).await {
+            ClipboardWrite::Failed => store::error("The system clipboard refused the text"),
+            _ => store::okay(message),
+        }
+    });
+}
+
 fn copy_public_link(share_id: i64) {
     let shared = shared_ui().get_untracked();
     let Some(share) = shared
@@ -2913,29 +2974,11 @@ fn copy_public_link(share_id: i64) {
         store::error("Encrypted links need the E2EE unlock flow before copying a working URL");
         return;
     }
-    let url = share
-        .url
-        .clone()
-        .or_else(|| share.token.clone().map(|token| format!("/s/{token}")));
-    let Some(url) = url else {
+    let Some(full) = share_full_url(&shared.server, &share) else {
         store::error("This link has no URL");
         return;
     };
-    let full = if url.starts_with("http://") || url.starts_with("https://") {
-        url
-    } else {
-        format!(
-            "{}/{}",
-            shared.server.trim_end_matches('/'),
-            url.trim_start_matches('/')
-        )
-    };
-    spawn(async move {
-        match set_clipboard_text(full).await {
-            ClipboardWrite::Failed => store::error("The system clipboard refused the link"),
-            _ => store::okay("Link copied to clipboard"),
-        }
-    });
+    copy_text_to_clipboard(full, "Link copied to clipboard");
 }
 
 fn received_mount_row(entry: ReadSignal<ReceivedMount>) -> AnyElement {
@@ -4170,6 +4213,755 @@ fn status_tone(status: &crate::config::SyncStatus) -> Tone {
     }
 }
 
+fn share_dialog() -> Signal<ShareDialogState> {
+    global::<ShareDialogState>()
+}
+
+fn share_dialog_is_open() -> bool {
+    share_dialog().get().open
+}
+
+fn close_share_dialog() {
+    share_dialog().set(ShareDialogState::default());
+}
+
+fn open_share_dialog(entry: &BrowseEntry) {
+    if entry.encrypted
+        || files_ui().with(|files| {
+            files
+                .response
+                .as_ref()
+                .is_some_and(|response| response.encrypted)
+        })
+    {
+        store::error("Encrypted sharing needs the E2EE unlock flow first");
+        return;
+    }
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        store::error("Sign in to an account before sharing");
+        return;
+    }
+    share_dialog().set(ShareDialogState {
+        open: true,
+        server: files.server,
+        username: files.username,
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        is_dir: entry.is_dir(),
+        encrypted: false,
+        kind: "link".to_string(),
+        recipient: String::new(),
+        permission: "read".to_string(),
+        expiry: "30d".to_string(),
+        password_protect: true,
+        password: String::new(),
+        busy: false,
+        error: None,
+        result: None,
+    });
+}
+
+fn share_expiry_seconds(expiry: &str) -> i64 {
+    match expiry {
+        "1d" => 86_400,
+        "7d" => 604_800,
+        "30d" => 2_592_000,
+        _ => 0,
+    }
+}
+
+fn submit_share_dialog() {
+    let state = share_dialog().get_untracked();
+    if !state.open || state.busy || state.result.is_some() {
+        return;
+    }
+    if state.encrypted {
+        share_dialog().update(|dialog| {
+            dialog.error = Some("Encrypted sharing needs the E2EE unlock flow first".to_string())
+        });
+        return;
+    }
+    let kind = state.kind.clone();
+    let recipient = state.recipient.trim().to_string();
+    if kind != "link" && recipient.is_empty() {
+        share_dialog().update(|dialog| {
+            dialog.error = Some(match kind.as_str() {
+                "group" => "Enter a group name".to_string(),
+                _ => "Enter a username".to_string(),
+            })
+        });
+        return;
+    }
+    if kind == "link" && state.permission == "write" && !state.is_dir {
+        share_dialog().update(|dialog| {
+            dialog.error = Some("Upload-only links can only target a folder".to_string())
+        });
+        return;
+    }
+    if kind == "link" && state.password_protect {
+        let password = state.password.trim();
+        if !password.is_empty() && password.chars().count() < 10 {
+            share_dialog().update(|dialog| {
+                dialog.error = Some("Link password must be at least 10 characters".to_string())
+            });
+            return;
+        }
+    }
+    let password = if kind == "link" {
+        if state.password_protect {
+            if state.password.trim().is_empty() {
+                None
+            } else {
+                Some(state.password.clone())
+            }
+        } else {
+            Some(String::new())
+        }
+    } else {
+        None
+    };
+    let request = api::NewShare {
+        path: state.path.clone(),
+        kind: kind.clone(),
+        recipient: if kind == "link" {
+            None
+        } else {
+            Some(recipient)
+        },
+        permission: Some(state.permission.clone()),
+        password,
+        expires_in_secs: (kind == "link").then(|| share_expiry_seconds(&state.expiry)),
+    };
+    share_dialog().update(|dialog| {
+        dialog.busy = true;
+        dialog.error = None;
+    });
+    let server = state.server.clone();
+    let username = state.username.clone();
+    let is_link = kind == "link";
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(server, username).await?;
+            client
+                .create_share(&request)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(share) => {
+                share_dialog().update(|dialog| {
+                    dialog.busy = false;
+                    dialog.result = Some(share);
+                });
+                shared_invalidate();
+                if is_link {
+                    store::okay("Public link created");
+                } else {
+                    store::okay("Share created");
+                }
+            }
+            Err(error) => {
+                share_dialog().update(|dialog| {
+                    dialog.busy = false;
+                    dialog.error = Some(error);
+                });
+            }
+        }
+    });
+}
+
+fn share_segment(
+    label: &'static str,
+    active: impl Fn() -> bool + 'static,
+    disabled: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let active = std::rc::Rc::new(active);
+    let active_bg = active.clone();
+    let active_text = active;
+    base_button()
+        .role(AccessibilityRole::Tab)
+        .accessibility_label(label)
+        .disabled(move || disabled)
+        .on_press(on_press)
+        .h(px(28.0))
+        .px(px(10.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(radius::SMALL))
+        .bg(move || if active_bg() { SURFACE } else { BG_SOFT })
+        .disabled_style(|s| s.opacity(0.45))
+        .focus_visible(|s| {
+            s.outline(px(2.0))
+                .outline_color(ACCENT)
+                .outline_offset(px(1.0))
+        })
+        .child(
+            text(label)
+                .text_size(px(type_size::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || if active_text() { FG } else { MUTED }),
+        )
+}
+
+fn share_segment_group(children: Vec<AnyElement>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(2.0))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(BORDER)
+        .bg(BG_SOFT)
+        .children(children)
+}
+
+fn share_kind_choices() -> impl IntoElement {
+    let choices = ["link", "user", "group"]
+        .into_iter()
+        .map(|value| {
+            let label = match value {
+                "link" => "Public link",
+                "user" => "Person",
+                _ => "Group",
+            };
+            share_segment(
+                label,
+                move || share_dialog().with(|dialog| dialog.kind == value),
+                false,
+                move || {
+                    share_dialog().update(|dialog| {
+                        dialog.kind = value.to_string();
+                        dialog.permission = "read".to_string();
+                        dialog.error = None;
+                    });
+                },
+            )
+            .into_element()
+        })
+        .collect();
+    share_segment_group(choices)
+}
+
+fn share_permission_choices() -> impl IntoElement {
+    let choices = ["read", "write"]
+        .into_iter()
+        .map(|value| {
+            let label = if value == "write" {
+                "Can edit"
+            } else {
+                "Can view"
+            };
+            share_segment(
+                label,
+                move || share_dialog().with(|dialog| dialog.permission == value),
+                false,
+                move || {
+                    share_dialog().update(|dialog| {
+                        dialog.permission = value.to_string();
+                        dialog.error = None;
+                    });
+                },
+            )
+            .into_element()
+        })
+        .collect();
+    share_segment_group(choices)
+}
+
+fn link_permission_choices() -> impl IntoElement {
+    let is_dir = share_dialog().with(|dialog| dialog.is_dir);
+    let choices = ["read", "write"]
+        .into_iter()
+        .map(|value| {
+            let label = if value == "write" {
+                "Upload only"
+            } else {
+                "Can view"
+            };
+            share_segment(
+                label,
+                move || share_dialog().with(|dialog| dialog.permission == value),
+                value == "write" && !is_dir,
+                move || {
+                    share_dialog().update(|dialog| {
+                        dialog.permission = value.to_string();
+                        dialog.error = None;
+                    });
+                },
+            )
+            .into_element()
+        })
+        .collect();
+    share_segment_group(choices)
+}
+
+fn share_expiry_choices() -> impl IntoElement {
+    let choices = ["1d", "7d", "30d", "never"]
+        .into_iter()
+        .map(|value| {
+            let label = match value {
+                "1d" => "1 day",
+                "7d" => "7 days",
+                "30d" => "30 days",
+                _ => "Never",
+            };
+            share_segment(
+                label,
+                move || share_dialog().with(|dialog| dialog.expiry == value),
+                false,
+                move || {
+                    share_dialog().update(|dialog| {
+                        dialog.expiry = value.to_string();
+                        dialog.error = None;
+                    });
+                },
+            )
+            .into_element()
+        })
+        .collect();
+    share_segment_group(choices)
+}
+
+fn share_input(input: nsh_base::Input) -> nsh_base::Input {
+    input
+        .placeholder_color(move || color(FAINT))
+        .caret_color(move || color(ACCENT))
+        .selection_color(move || color(ACCENT).opacity(0.28))
+        .h(px(36.0))
+        .px(px(11.0))
+        .text_size(px(type_size::BODY))
+        .text_color(FG)
+        .bg(SURFACE)
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(BORDER_STRONG)
+        .focus(|s| {
+            s.border_color(ACCENT)
+                .outline(px(2.0))
+                .outline_color(ACCENT.opacity(0.35))
+                .outline_offset(px(1.0))
+        })
+}
+
+fn share_recipient_input() -> nsh_base::Input {
+    share_input(
+        base_input()
+            .value(move || share_dialog().with(|dialog| dialog.recipient.clone()))
+            .on_change(move |text: &str| {
+                share_dialog().update(|dialog| {
+                    dialog.recipient = text.to_owned();
+                    dialog.error = None;
+                });
+            })
+            .on_submit(move |_: &str| submit_share_dialog()),
+    )
+    .placeholder("Username or group name")
+}
+
+fn share_link_password_input() -> nsh_base::Input {
+    share_input(
+        base_input()
+            .value(move || share_dialog().with(|dialog| dialog.password.clone()))
+            .on_change(move |text: &str| {
+                share_dialog().update(|dialog| {
+                    dialog.password = text.to_owned();
+                    dialog.error = None;
+                });
+            })
+            .on_submit(move |_: &str| submit_share_dialog()),
+    )
+    .placeholder("Leave blank to generate a password")
+}
+
+fn share_password_checkbox() -> impl IntoElement {
+    base_button()
+        .role(AccessibilityRole::Checkbox)
+        .accessibility_label("Require a password")
+        .on_press(move || {
+            share_dialog().update(|dialog| {
+                dialog.password_protect = !dialog.password_protect;
+            });
+        })
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .py(px(2.0))
+        .focus_visible(|s| {
+            s.outline(px(2.0))
+                .outline_color(ACCENT)
+                .outline_offset(px(2.0))
+        })
+        .child(
+            view()
+                .size(px(18.0))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(move || {
+                    if share_dialog().with(|dialog| dialog.password_protect) {
+                        ACCENT
+                    } else {
+                        BORDER_STRONG
+                    }
+                })
+                .bg(move || {
+                    if share_dialog().with(|dialog| dialog.password_protect) {
+                        ACCENT
+                    } else {
+                        SURFACE
+                    }
+                })
+                .child(
+                    text(move || {
+                        if share_dialog().with(|dialog| dialog.password_protect) {
+                            "✓"
+                        } else {
+                            ""
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ACCENT_FG),
+                ),
+        )
+        .child(
+            text("Require a password")
+                .text_size(px(type_size::BODY))
+                .text_color(FG),
+        )
+}
+
+fn share_dialog_form() -> AnyElement {
+    let is_dir = share_dialog().with(|dialog| dialog.is_dir);
+    view()
+        .flex_col()
+        .gap(px(space::MD))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    text("SHARE WITH")
+                        .text_size(px(type_size::MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FAINT),
+                )
+                .child(share_kind_choices()),
+        )
+        .child(when(
+            move || share_dialog().with(|dialog| dialog.kind != "link"),
+            move || {
+                view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        text(move || {
+                            if share_dialog().with(|dialog| dialog.kind == "group") {
+                                "GROUP NAME"
+                            } else {
+                                "USERNAME"
+                            }
+                        })
+                        .text_size(px(type_size::MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FAINT),
+                    )
+                    .child(share_recipient_input())
+            },
+        ))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    text("ACCESS")
+                        .text_size(px(type_size::MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FAINT),
+                )
+                .child(
+                    when(
+                        move || share_dialog().with(|dialog| dialog.kind == "link"),
+                        link_permission_choices,
+                    )
+                    .otherwise(share_permission_choices),
+                ),
+        )
+        .child(when(
+            move || share_dialog().with(|dialog| dialog.kind == "link"),
+            move || {
+                view()
+                    .flex_col()
+                    .gap(px(space::MD))
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                text("EXPIRES")
+                                    .text_size(px(type_size::MICRO))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(FAINT),
+                            )
+                            .child(share_expiry_choices()),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(space::SM))
+                            .child(share_password_checkbox())
+                            .child(when(
+                                move || share_dialog().with(|dialog| dialog.password_protect),
+                                share_link_password_input,
+                            )),
+                    )
+                    .when(!is_dir, |section| {
+                        section.child(
+                            text("Upload-only links can only target folders.")
+                                .text_size(px(type_size::MICRO))
+                                .text_color(FAINT),
+                        )
+                    })
+            },
+        ))
+        .child(when(
+            move || share_dialog().with(|dialog| dialog.error.is_some()),
+            move || {
+                notice(Tone::Danger, move || {
+                    share_dialog().with(|dialog| dialog.error.clone().unwrap_or_default())
+                })
+            },
+        ))
+        .child(
+            view()
+                .flex_row()
+                .justify_end()
+                .gap(px(space::SM))
+                .child(button(
+                    "Cancel",
+                    ButtonKind::Ghost,
+                    false,
+                    close_share_dialog,
+                ))
+                .child(button(
+                    move || {
+                        if share_dialog().with(|dialog| dialog.kind == "link") {
+                            "Create link"
+                        } else {
+                            "Share"
+                        }
+                    },
+                    ButtonKind::Primary,
+                    move || share_dialog().with(|dialog| dialog.busy),
+                    submit_share_dialog,
+                )),
+        )
+        .into_element()
+}
+
+fn share_dialog_result() -> AnyElement {
+    let state = share_dialog().get();
+    let Some(share) = state.result.clone() else {
+        return view().into_element();
+    };
+    let mut body = view().flex_col().gap(px(space::MD));
+    if share.is_link() {
+        let full_url = share_full_url(&state.server, &share);
+        let password = share.password.clone();
+        body = body
+            .child(
+                text(format!(
+                    "Anyone with this link can access “{}”.",
+                    state.name
+                ))
+                .text_size(px(type_size::SMALL))
+                .text_color(MUTED),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        text("LINK")
+                            .text_size(px(type_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FAINT),
+                    )
+                    .child(
+                        view()
+                            .p(px(space::SM))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(BORDER)
+                            .bg(BG_SOFT)
+                            .selectable(true)
+                            .child(
+                                text(
+                                    full_url
+                                        .clone()
+                                        .unwrap_or_else(|| "Unavailable".to_string()),
+                                )
+                                .text_size(px(type_size::SMALL))
+                                .text_color(FG),
+                            ),
+                    ),
+            );
+        if let Some(password) = password {
+            body = body.child(
+                view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        text("PASSWORD")
+                            .text_size(px(type_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FAINT),
+                    )
+                    .child(
+                        view()
+                            .p(px(space::SM))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(BORDER)
+                            .bg(BG_SOFT)
+                            .selectable(true)
+                            .child(
+                                text(password.clone())
+                                    .text_size(px(type_size::SMALL))
+                                    .text_color(FG),
+                            ),
+                    ),
+            );
+        }
+        let mut actions = view().flex_row().items_center().gap(px(space::SM));
+        if let Some(url) = full_url {
+            actions = actions.child(button_icon(
+                Icon::Share,
+                "Copy link",
+                ButtonKind::Primary,
+                false,
+                move || copy_text_to_clipboard(url.clone(), "Link copied to clipboard"),
+            ));
+        }
+        if let Some(password) = share.password.clone() {
+            actions = actions.child(button_icon(
+                Icon::Key,
+                "Copy password",
+                ButtonKind::Secondary,
+                false,
+                move || copy_text_to_clipboard(password.clone(), "Password copied to clipboard"),
+            ));
+        }
+        actions = actions
+            .child(view().flex_1())
+            .child(button("View shared", ButtonKind::Secondary, false, || {
+                close_share_dialog();
+                navigate(Section::Shared);
+            }))
+            .child(button("Done", ButtonKind::Ghost, false, close_share_dialog));
+        body = body.child(actions);
+    } else {
+        let recipient = share
+            .recipient
+            .clone()
+            .unwrap_or_else(|| "recipient".to_string());
+        body = body
+            .child(
+                text(format!(
+                    "“{}” is now shared with {} ({}).",
+                    state.name,
+                    recipient,
+                    share_permission_label(&share.permission, false)
+                ))
+                .text_size(px(type_size::SMALL))
+                .text_color(MUTED),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(space::SM))
+                    .child(button("View shared", ButtonKind::Secondary, false, || {
+                        close_share_dialog();
+                        navigate(Section::Shared);
+                    }))
+                    .child(button(
+                        "Done",
+                        ButtonKind::Primary,
+                        false,
+                        close_share_dialog,
+                    )),
+            );
+    }
+    body.into_element()
+}
+
+fn share_dialog_overlay() -> impl IntoElement {
+    let state = share_dialog();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1150)
+        .bg(BACKDROP)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(470.0))
+                .max_w(relative(0.92))
+                .flex_col()
+                .gap(px(space::MD))
+                .p(px(space::LG))
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(
+                    text(move || {
+                        state.with(|dialog| {
+                            if dialog.result.is_some() {
+                                "Share created".to_string()
+                            } else {
+                                format!("Share “{}”", dialog.name)
+                            }
+                        })
+                    })
+                    .text_size(px(type_size::HEADING))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG)
+                    .number_of_lines(2),
+                )
+                .child(
+                    text(move || {
+                        state.with(|dialog| {
+                            format!(
+                                "{} · {}",
+                                if dialog.is_dir { "Folder" } else { "File" },
+                                dialog.path
+                            )
+                        })
+                    })
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED)
+                    .number_of_lines(1),
+                )
+                .child(
+                    when(
+                        move || state.with(|dialog| dialog.result.is_some()),
+                        share_dialog_result,
+                    )
+                    .otherwise(share_dialog_form),
+                ),
+        )
+}
+
 fn prompt_overlay() -> impl IntoElement {
     let state = prompt();
     view()
@@ -4416,6 +5208,30 @@ mod tests {
     #[test]
     fn preview_images_encode_as_data_uris() {
         assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn share_expiry_seconds_and_urls_are_normalized() {
+        assert_eq!(share_expiry_seconds("1d"), 86_400);
+        assert_eq!(share_expiry_seconds("7d"), 604_800);
+        assert_eq!(share_expiry_seconds("30d"), 2_592_000);
+        assert_eq!(share_expiry_seconds("never"), 0);
+        let relative = ShareEntry {
+            token: Some("tok".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            share_full_url("https://cloud.example.com/", &relative).as_deref(),
+            Some("https://cloud.example.com/s/tok")
+        );
+        let absolute = ShareEntry {
+            url: Some("https://other.example/s/x".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            share_full_url("https://cloud.example.com", &absolute).as_deref(),
+            Some("https://other.example/s/x")
+        );
     }
 
     #[test]

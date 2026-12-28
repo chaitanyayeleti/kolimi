@@ -171,6 +171,23 @@ impl TrashEntry {
     }
 }
 
+/// Request body for `POST /api/shares`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NewShare {
+    pub path: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    /// `None` lets the server generate a link password; `Some("")` disables it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Seconds; `Some(0)` means never expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<i64>,
+}
+
 /// Response from `GET /api/shares/owned`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct OwnedSharesResponse {
@@ -210,6 +227,8 @@ pub struct ShareEntry {
     pub token: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
     #[serde(default)]
     pub expires_at: Option<i64>,
     #[serde(default)]
@@ -578,6 +597,11 @@ impl ApiClient {
         Err(ApiError::from_response(status, &text))
     }
 
+    /// Creates a user, group, or public link share through `POST /api/shares`.
+    pub async fn create_share(&self, request: &NewShare) -> Result<ShareEntry, ApiError> {
+        self.post_json("/api/shares", request).await
+    }
+
     /// Lists shares the caller created through `GET /api/shares/owned`.
     pub async fn owned_shares(&self) -> Result<Vec<ShareEntry>, ApiError> {
         let response: OwnedSharesResponse = self.get_json("/api/shares/owned").await?;
@@ -818,6 +842,27 @@ mod tests {
         assert_eq!(mounts[0].owner, "carol");
         assert_eq!(mounts[0].mount, "/Shared/Photos");
         assert!(mounts[0].is_dir());
+    }
+
+    #[tokio::test]
+    async fn create_share_decodes_generated_link_password() {
+        let server = stub_server(
+            "201 Created",
+            r#"{"id":12,"kind":"link","permission":"read","path":"/Docs/plan.pdf","name":"plan.pdf","is_dir":false,"encrypted":false,"upload_only":false,"token":"tok12","url":"/s/tok12","password":"gen-pass-123","expires_at":1700000003600,"created_at":1700000000000,"missing":false}"#,
+        );
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let request = NewShare {
+            path: "/Docs/plan.pdf".to_string(),
+            kind: "link".to_string(),
+            recipient: None,
+            permission: Some("read".to_string()),
+            password: None,
+            expires_in_secs: Some(3600),
+        };
+        let share = client.create_share(&request).await.unwrap();
+        assert_eq!(share.id, 12);
+        assert_eq!(share.url.as_deref(), Some("/s/tok12"));
+        assert_eq!(share.password.as_deref(), Some("gen-pass-123"));
     }
 
     #[tokio::test]
