@@ -48,7 +48,7 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.press("label:Shared")?;
     app.wait_for("Shared with you")?;
     app.press("label:Trash")?;
-    app.wait_for("Restore deleted files or remove them permanently from your server.")?;
+    app.wait_for("Items here can be restored or permanently deleted.")?;
     app.press("label:Settings")?;
     app.wait_for("Sign in to servers and choose which local folders stay in sync.")?;
     app.wait_for("Start Kolimi on login")?;
@@ -64,7 +64,7 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.type_text("text:Search files, actions and settings…", "Trash")?;
     app.wait_for("Go to Trash")?;
     app.press_key("enter")?;
-    app.wait_for("Restore deleted files or remove them permanently from your server.")?;
+    app.wait_for("Items here can be restored or permanently deleted.")?;
     app.press_key("mod+k")?;
     app.wait_for("Search files, actions and settings…")?;
     app.press_key("escape")?;
