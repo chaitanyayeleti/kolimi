@@ -190,6 +190,32 @@ pub struct NewShare {
     pub expires_in_secs: Option<i64>,
 }
 
+/// One historical version of a file.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct VersionEntry {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub content_id: String,
+}
+
+/// Storage usage from `GET /api/me/usage`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct UsageInfo {
+    #[serde(default)]
+    pub used_bytes: u64,
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub effective_quota_bytes: u64,
+    #[serde(default)]
+    pub used_percent: u64,
+}
+
 /// Request body for `PATCH /api/shares/{id}`. Omitted fields stay unchanged;
 /// for links `password: ""` clears a password and `expires_in_secs: 0`
 /// removes expiry.
@@ -691,6 +717,30 @@ impl ApiClient {
         self.post_json("/api/shares", request).await
     }
 
+    /// Lists historical versions of a file through `GET /api/versions?path=`.
+    pub async fn list_versions(&self, path: &str) -> Result<Vec<VersionEntry>, ApiError> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        self.get_json(&format!("/api/versions?{query}")).await
+    }
+
+    /// Restores a file version through `POST /api/versions/{id}/restore`.
+    pub async fn restore_version(&self, version_id: i64, path: &str) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .post_json(
+                &format!("/api/versions/{version_id}/restore"),
+                &serde_json::json!({ "path": path }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Reads the caller's storage usage through `GET /api/me/usage`.
+    pub async fn usage(&self) -> Result<UsageInfo, ApiError> {
+        self.get_json("/api/me/usage").await
+    }
+
     /// Lists shares the caller created through `GET /api/shares/owned`.
     pub async fn owned_shares(&self) -> Result<Vec<ShareEntry>, ApiError> {
         let response: OwnedSharesResponse = self.get_json("/api/shares/owned").await?;
@@ -961,6 +1011,34 @@ mod tests {
         assert_eq!(share.id, 12);
         assert_eq!(share.url.as_deref(), Some("/s/tok12"));
         assert_eq!(share.password.as_deref(), Some("gen-pass-123"));
+    }
+
+    #[tokio::test]
+    async fn versions_usage_and_restore_decode_responses() {
+        let versions = stub_server(
+            "200 OK",
+            r#"[{"id":5,"size":120,"created_at":1700000000000,"content_id":"abc"},{"id":6,"size":240,"created_at":1700000001000,"content_id":"def"}]"#,
+        );
+        let client = ApiClient::new(&versions, "alice", "app-password").unwrap();
+        let list = client.list_versions("/Docs/Notes.md").await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, 5);
+        assert_eq!(list[1].size, 240);
+        assert_eq!(list[1].content_id, "def");
+
+        let restore = stub_server("200 OK", r#"{"content_id":"abc","size":120}"#);
+        let client = ApiClient::new(&restore, "alice", "app-password").unwrap();
+        client.restore_version(5, "/Docs/Notes.md").await.unwrap();
+
+        let usage = stub_server(
+            "200 OK",
+            r#"{"used_bytes":1048576,"quota_bytes":null,"effective_quota_bytes":10737418240,"used_percent":1}"#,
+        );
+        let client = ApiClient::new(&usage, "alice", "app-password").unwrap();
+        let info = client.usage().await.unwrap();
+        assert_eq!(info.used_bytes, 1_048_576);
+        assert_eq!(info.effective_quota_bytes, 10_737_418_240);
+        assert_eq!(info.used_percent, 1);
     }
 
     #[tokio::test]
