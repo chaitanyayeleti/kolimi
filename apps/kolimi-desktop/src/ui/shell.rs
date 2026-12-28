@@ -2012,48 +2012,134 @@ fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
     .into_element()
 }
 
-fn files_list() -> AnyElement {
-    scroll()
-        .flex_1()
-        .child(view().flex_col().gap(px(2.0)).p(px(space::SM)).child(each(
-            move || {
-                files_ui().with(|state| {
-                    state
-                        .response
-                        .as_ref()
-                        .map(|response| response.entries.clone())
-                        .unwrap_or_default()
-                })
-            },
-            |entry| entry.path.clone(),
-            |entry, _| files_entry_row(entry),
-        )))
+fn file_filter_matches(entry: &BrowseEntry, needle: &str) -> bool {
+    needle.is_empty() || entry.name.to_lowercase().contains(needle)
+}
+
+fn filtered_sorted_entries(
+    entries: &[BrowseEntry],
+    filter: &str,
+    sort: &str,
+    descending: bool,
+) -> Vec<BrowseEntry> {
+    let needle = filter.trim().to_lowercase();
+    let mut visible: Vec<BrowseEntry> = entries
+        .iter()
+        .filter(|entry| file_filter_matches(entry, &needle))
+        .cloned()
+        .collect();
+    visible.sort_by(|a, b| {
+        if a.is_dir() != b.is_dir() {
+            return if a.is_dir() {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        let ordering = match sort {
+            "modified" => a.modified_at.cmp(&b.modified_at),
+            "size" => a.size.cmp(&b.size),
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        };
+        let ordering = if descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        ordering.then_with(|| a.path.cmp(&b.path))
+    });
+    visible
+}
+
+fn visible_entries(
+    filter: Signal<String>,
+    sort: Signal<&'static str>,
+    descending: Signal<bool>,
+) -> Vec<BrowseEntry> {
+    let filter_value = filter.get();
+    let sort_value = sort.get();
+    let desc = descending.get();
+    files_ui().with(|state| {
+        let entries = state
+            .response
+            .as_ref()
+            .map(|response| response.entries.as_slice())
+            .unwrap_or(&[]);
+        filtered_sorted_entries(entries, &filter_value, sort_value, desc)
+    })
+}
+
+fn folder_filter_label(filter: &str, shown: usize, total: usize) -> String {
+    if filter.trim().is_empty() {
+        format!("{total} item{}", if total == 1 { "" } else { "s" })
+    } else {
+        format!("{shown} of {total}")
+    }
+}
+
+fn files_no_filter_matches(filter: &str) -> AnyElement {
+    view()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .p(px(space::XXL))
+        .child(empty_state(
+            Icon::Search,
+            "No matching files",
+            format!("Nothing in this folder matches “{}”.", filter.trim()),
+            None::<AnyElement>,
+        ))
         .into_element()
 }
 
-fn files_grid() -> AnyElement {
+fn files_list(
+    filter: Signal<String>,
+    sort: Signal<&'static str>,
+    descending: Signal<bool>,
+) -> AnyElement {
     scroll()
         .flex_1()
-        .child(
+        .child(dynamic(move || {
+            if visible_entries(filter, sort, descending).is_empty() {
+                return files_no_filter_matches(&filter.get());
+            }
+            view()
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(space::SM))
+                .child(each(
+                    move || visible_entries(filter, sort, descending),
+                    |entry| entry.path.clone(),
+                    |entry, _| files_entry_row(entry),
+                ))
+                .into_element()
+        }))
+        .into_element()
+}
+
+fn files_grid(
+    filter: Signal<String>,
+    sort: Signal<&'static str>,
+    descending: Signal<bool>,
+) -> AnyElement {
+    scroll()
+        .flex_1()
+        .child(dynamic(move || {
+            if visible_entries(filter, sort, descending).is_empty() {
+                return files_no_filter_matches(&filter.get());
+            }
             view()
                 .flex_row()
                 .flex_wrap()
                 .gap(px(space::SM))
                 .p(px(space::MD))
                 .child(each(
-                    move || {
-                        files_ui().with(|state| {
-                            state
-                                .response
-                                .as_ref()
-                                .map(|response| response.entries.clone())
-                                .unwrap_or_default()
-                        })
-                    },
+                    move || visible_entries(filter, sort, descending),
                     |entry| entry.path.clone(),
                     |entry, _| files_entry_tile(entry),
-                )),
-        )
+                ))
+                .into_element()
+        }))
         .into_element()
 }
 
@@ -2081,7 +2167,12 @@ fn files_loading() -> AnyElement {
         .into_element()
 }
 
-fn files_content(mode: Signal<&'static str>) -> AnyElement {
+fn files_content(
+    mode: Signal<&'static str>,
+    filter: Signal<String>,
+    sort: Signal<&'static str>,
+    descending: Signal<bool>,
+) -> AnyElement {
     let state = files_ui();
     let snapshot = state.get();
     if snapshot.loading && snapshot.response.is_none() {
@@ -2128,9 +2219,9 @@ fn files_content(mode: Signal<&'static str>) -> AnyElement {
     }
     dynamic(move || {
         if mode.get() == "list" {
-            files_list()
+            files_list(filter, sort, descending)
         } else {
-            files_grid()
+            files_grid(filter, sort, descending)
         }
     })
 }
@@ -2173,6 +2264,9 @@ fn files_screen() -> AnyElement {
 
 fn files_workspace() -> impl IntoElement {
     let mode = signal("list");
+    let filter = signal(String::new());
+    let sort = signal("name");
+    let descending = signal(false);
     let state = files_ui();
     effect(move || match current_files_account() {
         Some((server, username)) => {
@@ -2266,10 +2360,68 @@ fn files_workspace() -> impl IntoElement {
                 )
                 .child(
                     view()
+                        .h(px(40.0))
+                        .px(px(space::LG))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .border_b_1()
+                        .border_b_color(BORDER)
+                        .bg(BG_SOFT)
+                        .child(
+                            view()
+                                .w(px(200.0))
+                                .child(search_input(filter, "Filter this folder…")),
+                        )
+                        .child(view().flex_1())
+                        .child(
+                            text(move || {
+                                let filter_value = filter.get();
+                                files_ui().with(|state| {
+                                    let entries = state
+                                        .response
+                                        .as_ref()
+                                        .map(|response| response.entries.as_slice())
+                                        .unwrap_or(&[]);
+                                    let shown = entries
+                                        .iter()
+                                        .filter(|entry| {
+                                            file_filter_matches(
+                                                entry,
+                                                &filter_value.trim().to_lowercase(),
+                                            )
+                                        })
+                                        .count();
+                                    folder_filter_label(&filter_value, shown, entries.len())
+                                })
+                            })
+                            .text_size(px(type_size::MICRO))
+                            .text_color(MUTED)
+                            .number_of_lines(1),
+                        )
+                        .child(segmented(
+                            &[("name", "Name"), ("modified", "Modified"), ("size", "Size")],
+                            sort,
+                        ))
+                        .child(text_button(
+                            move || {
+                                if descending.get() {
+                                    "Descending"
+                                } else {
+                                    "Ascending"
+                                }
+                            },
+                            move || descending.update(|value| *value = !*value),
+                        )),
+                )
+                .child(
+                    view()
                         .flex_col()
                         .flex_1()
                         .min_h(px(0.0))
-                        .child(dynamic(move || files_content(mode))),
+                        .child(dynamic(move || {
+                            files_content(mode, filter, sort, descending)
+                        })),
                 ),
         )
         .child(when(
@@ -6619,6 +6771,44 @@ mod tests {
     #[test]
     fn preview_images_encode_as_data_uris() {
         assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn files_filter_and_sort_keep_folders_first() {
+        let entry = |name: &str, path: &str, kind: &str, size: u64, modified_at: i64| BrowseEntry {
+            name: name.to_string(),
+            path: path.to_string(),
+            kind: kind.to_string(),
+            size,
+            modified_at,
+            ..Default::default()
+        };
+        let entries = vec![
+            entry("zeta.txt", "/zeta.txt", "file", 300, 10),
+            entry("Alpha", "/Alpha", "dir", 0, 5),
+            entry("beta.txt", "/beta.txt", "file", 100, 30),
+            entry("Gamma", "/Gamma", "dir", 0, 20),
+        ];
+        let names =
+            |list: Vec<BrowseEntry>| list.into_iter().map(|entry| entry.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(filtered_sorted_entries(&entries, "", "name", false)),
+            vec!["Alpha", "Gamma", "beta.txt", "zeta.txt"]
+        );
+        assert_eq!(
+            names(filtered_sorted_entries(&entries, "", "name", true)),
+            vec!["Gamma", "Alpha", "zeta.txt", "beta.txt"]
+        );
+        assert_eq!(
+            names(filtered_sorted_entries(&entries, "", "size", true)),
+            vec!["Alpha", "Gamma", "zeta.txt", "beta.txt"]
+        );
+        assert_eq!(
+            names(filtered_sorted_entries(&entries, "BETA", "name", false)),
+            vec!["beta.txt"]
+        );
+        assert_eq!(folder_filter_label("", 4, 4), "4 items");
+        assert_eq!(folder_filter_label("b", 1, 4), "1 of 4");
     }
 
     #[test]
