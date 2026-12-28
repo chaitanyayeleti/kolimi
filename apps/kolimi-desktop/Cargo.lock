@@ -2889,8 +2889,10 @@ version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "env_logger",
+ "fastcdc",
  "futures-util",
  "keyring",
+ "kolimi-chunk",
  "kolimi-sync",
  "libc",
  "log",

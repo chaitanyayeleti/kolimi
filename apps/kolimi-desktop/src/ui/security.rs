@@ -515,10 +515,85 @@ fn security_cards() -> impl IntoElement {
     view()
         .flex_col()
         .gap(px(space::LG))
+        .child(profile_card())
         .child(sessions_card())
         .child(app_passwords_card())
         .child(totp_card())
         .child(password_card())
+}
+
+fn profile_card() -> impl IntoElement {
+    let display_name = signal(
+        security_state()
+            .with(|s| s.me.as_ref().and_then(|me| me.display_name.clone()))
+            .unwrap_or_default(),
+    );
+    let email = signal(
+        security_state()
+            .with(|s| s.me.as_ref().and_then(|me| me.email.clone()))
+            .unwrap_or_default(),
+    );
+    let error = signal(Option::<String>::None);
+    let busy = signal(false);
+    let save = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let Ok(client) = session_client() else {
+            return;
+        };
+        let name_value = display_name.get_untracked();
+        let email_value = email.get_untracked();
+        if !email_value.trim().is_empty()
+            && (!email_value.trim().contains('@')
+                || email_value.trim().contains(char::is_whitespace))
+        {
+            error.set(Some("Enter a valid email address".to_string()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        spawn_bg(async move {
+            let result = client
+                .update_me(Some(&name_value), Some(&email_value))
+                .await;
+            busy.set(false);
+            match result {
+                Ok(profile) => {
+                    security_state().update(|s| {
+                        if let Some(me) = s.me.as_mut() {
+                            me.display_name = profile.display_name;
+                            me.email = profile.email;
+                        }
+                    });
+                    store::okay("Profile updated");
+                }
+                Err(error_value) => error.set(Some(error_value.to_string())),
+            }
+        });
+    };
+    card()
+        .gap(px(12.0))
+        .child(section_header(
+            "Profile",
+            "Optional display name and contact email shown to collaborators. Email is informational only.",
+        ))
+        .child(error_notice(error))
+        .child(
+            view()
+                .flex_row()
+                .items_end()
+                .gap(px(8.0))
+                .child(field(
+                    "Display name",
+                    text_input(display_name, "Your name"),
+                ))
+                .child(field(
+                    "Email",
+                    text_input(email, "name@example.com"),
+                ))
+                .child(button("Save profile", ButtonKind::Secondary, busy, save)),
+        )
 }
 
 fn session_title(session: &SessionInfo) -> String {

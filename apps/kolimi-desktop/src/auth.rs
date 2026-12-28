@@ -158,6 +158,79 @@ pub async fn create_app_password(
     Ok(token.to_string())
 }
 
+/// Result of accepting a one-time invite link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedInvite {
+    pub username: String,
+    pub display_name: Option<String>,
+}
+
+/// Extracts a 64-hex invite token from a plain token or an invite URL
+/// (`/invite#token=…` or a full browser URL).
+pub fn invite_token(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = if let Some((_, fragment)) = trimmed.split_once("#token=") {
+        fragment.split('&').next().unwrap_or("")
+    } else if let Some(rest) = trimmed.strip_prefix("token=") {
+        rest.split('&').next().unwrap_or("")
+    } else {
+        trimmed
+    };
+    let token = token.trim();
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| token.to_string())
+}
+
+/// Accepts an invite link/token and sets the new account's password.
+pub async fn accept_invite(
+    server: &str,
+    invite: &str,
+    password: &str,
+) -> Result<AcceptedInvite, String> {
+    let token = invite_token(invite)
+        .ok_or_else(|| "Paste a valid invite link or 64-character invite token".to_string())?;
+    if password.chars().count() < 10 {
+        return Err("Password must be at least 10 characters".to_string());
+    }
+    let url = format!("{}/api/invites/accept", server.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({ "token": token, "password": password }))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach server: {error}"))?;
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    if (200..300).contains(&status) {
+        let username = body["username"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "server returned no username for the invite".to_string())?;
+        return Ok(AcceptedInvite {
+            username: username.to_string(),
+            display_name: body["display_name"].as_str().map(str::to_string),
+        });
+    }
+    let message = body["error"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("could not accept invite");
+    Err(match status {
+        400 => message.to_string(),
+        404 => "That invite link is invalid, expired, or already used".to_string(),
+        409 => "That username is already taken".to_string(),
+        429 => "Too many attempts — wait a minute, then try again.".to_string(),
+        _ => format!("server returned HTTP {status}: {message}"),
+    })
+}
+
 /// Revoke the app password this device authenticated with.
 pub async fn revoke_app_password(server: &str, username: &str, password: &str) {
     let url = format!(
@@ -272,5 +345,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token, "one-time-token");
+    }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+
+    #[test]
+    fn invite_token_accepts_plain_and_url_forms() {
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(invite_token(hex).as_deref(), Some(hex));
+        assert_eq!(
+            invite_token(&format!("https://cloud.example/invite#token={hex}")).as_deref(),
+            Some(hex)
+        );
+        assert_eq!(
+            invite_token(&format!("token={hex}&extra=1")).as_deref(),
+            Some(hex)
+        );
+        assert!(invite_token("too-short").is_none());
+        assert!(invite_token("").is_none());
     }
 }

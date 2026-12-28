@@ -4,7 +4,8 @@ use nsh_base::alert_dialog;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 
-use crate::config::{Account, SyncPair, SyncStatus, account_key, relative_time};
+use crate::auth;
+use crate::config::{self, Account, SyncPair, SyncStatus, account_key, relative_time};
 use crate::store::{self, EnrollmentView, RecipientView};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
@@ -41,6 +42,7 @@ pub fn body() -> impl IntoElement {
                 empty_state,
             ))
             .child(add_account_card())
+            .child(invite_card())
             .child(settings_card())
             .child(appearance_card())
             .child(about_card())
@@ -1781,6 +1783,111 @@ fn pending_row(
                 })),
         )
         .into_element()
+}
+
+fn invite_card() -> impl IntoElement {
+    let server = signal(store::settings().with_untracked(|s| {
+        s.accounts
+            .first()
+            .map(|a| a.server.clone())
+            .unwrap_or_default()
+    }));
+    let invite = signal(String::new());
+    let password = signal(String::new());
+    let busy = signal(false);
+    let error = signal(Option::<String>::None);
+    let accepted = signal(Option::<String>::None);
+    let submit = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let server_value = server.get_untracked();
+        let invite_value = invite.get_untracked();
+        let password_value = password.get_untracked();
+        if server_value.trim().is_empty() {
+            error.set(Some("Server URL is required".to_string()));
+            return;
+        }
+        if let Err(message) = config::validate_server_url(&server_value) {
+            error.set(Some(message));
+            return;
+        }
+        if invite_value.trim().is_empty() {
+            error.set(Some("Paste the invite link or token".to_string()));
+            return;
+        }
+        if password_value.chars().count() < 10 {
+            error.set(Some("Password must be at least 10 characters".to_string()));
+            return;
+        }
+        busy.set(true);
+        error.set(None);
+        accepted.set(None);
+        spawn(async move {
+            match auth::accept_invite(&server_value, &invite_value, &password_value).await {
+                Ok(result) => {
+                    busy.set(false);
+                    password.set(String::new());
+                    invite.set(String::new());
+                    accepted.set(Some(format!(
+                        "Account “{}” is ready. Sign in above with your new password; two-factor setup is required at first sign-in.",
+                        result.username
+                    )));
+                    store::okay(format!("Invite accepted for {}", result.username));
+                }
+                Err(message) => {
+                    busy.set(false);
+                    error.set(Some(message));
+                }
+            }
+        });
+    };
+    card()
+        .child(section_header(
+            "Accept an invite",
+            "Have an invite link from a server administrator? Set your password here, then sign in above.",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_end()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(field(
+                    "Server URL",
+                    text_input(server, "https://cloud.example.com"),
+                ))
+                .child(field(
+                    "Invite link or token",
+                    text_input(invite, "https://server/invite#token=…"),
+                ))
+                .child(field(
+                    "Choose a password",
+                    text_input(password, "At least 10 characters").masked(true),
+                ))
+                .child(button(
+                    "Accept invite",
+                    ButtonKind::Primary,
+                    busy,
+                    submit,
+                )),
+        )
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                view().child(notice(Tone::Danger, move || {
+                    SharedString::from(error.get().unwrap_or_default())
+                }))
+            },
+        ))
+        .child(when(
+            move || accepted.get().is_some(),
+            move || {
+                view().child(notice(Tone::Ok, move || {
+                    SharedString::from(accepted.get().unwrap_or_default())
+                }))
+            },
+        ))
 }
 
 fn add_account_card() -> impl IntoElement {

@@ -730,7 +730,7 @@ fn start_upload_transfer(id: u64) {
                 .await
                 .map_err(UploadFailure::Message)?;
             client
-                .upload_file_stream(&target.path, &path, cancel, on_progress)
+                .upload_file_chunked(&target.path, &path, cancel, on_progress)
                 .await
                 .map_err(|error| match error {
                     api::ApiError::Cancelled => UploadFailure::Cancelled,
