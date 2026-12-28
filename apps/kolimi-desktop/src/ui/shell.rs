@@ -1,13 +1,16 @@
 //! The main native Kolimi shell: sidebar navigation, header, screen
 //! placeholders, inspector, command palette, transfer tray and status bar.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nsh_base::{alert_dialog, button as base_button, input as base_input};
 use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
+use tokio_util::sync::CancellationToken;
 
 use crate::api::{self, BrowseEntry, BrowseResponse, TrashEntry};
 use crate::config::{self, relative_time};
@@ -96,6 +99,32 @@ struct DragOver(bool);
 #[derive(Clone, Default, PartialEq)]
 struct UploadState(Vec<UploadEntry>);
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum UploadStatus {
+    #[default]
+    Queued,
+    Uploading,
+    Failed,
+    Cancelled,
+}
+
+impl UploadStatus {
+    const fn is_active(self) -> bool {
+        matches!(self, UploadStatus::Queued | UploadStatus::Uploading)
+    }
+
+    const fn can_retry(self) -> bool {
+        matches!(self, UploadStatus::Failed | UploadStatus::Cancelled)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct UploadTarget {
+    server: String,
+    username: String,
+    path: String,
+}
+
 #[derive(Clone, PartialEq)]
 struct UploadEntry {
     id: u64,
@@ -103,7 +132,70 @@ struct UploadEntry {
     detail: String,
     progress: f32,
     path: Option<PathBuf>,
-    uploading: bool,
+    status: UploadStatus,
+    target: Option<UploadTarget>,
+}
+
+static UPLOAD_CANCELS: OnceLock<Mutex<HashMap<u64, CancellationToken>>> = OnceLock::new();
+
+fn upload_cancels() -> &'static Mutex<HashMap<u64, CancellationToken>> {
+    UPLOAD_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_upload_cancel(id: u64, token: CancellationToken) {
+    if let Ok(mut map) = upload_cancels().lock() {
+        map.insert(id, token);
+    }
+}
+
+fn finish_upload_cancel(id: u64) {
+    if let Ok(mut map) = upload_cancels().lock() {
+        map.remove(&id);
+    }
+}
+
+fn cancel_upload(id: u64) {
+    let token = upload_cancels()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&id).cloned());
+    if let Some(token) = token {
+        token.cancel();
+        update_upload(id, |entry| {
+            if entry.status == UploadStatus::Uploading {
+                entry.detail = "Cancelling…".to_string();
+            }
+        });
+    }
+}
+
+fn upload_percent(sent: u64, total: u64) -> u32 {
+    if total == 0 {
+        return 100;
+    }
+    ((u128::from(sent.min(total)) * 100 / u128::from(total)) as u32).min(100)
+}
+
+fn upload_badge_text(entries: &[UploadEntry]) -> String {
+    let active = entries
+        .iter()
+        .filter(|entry| entry.status.is_active())
+        .count();
+    let failed = entries
+        .iter()
+        .filter(|entry| entry.status == UploadStatus::Failed)
+        .count();
+    if active > 0 {
+        format!("{active} active")
+    } else if failed > 0 {
+        format!("{failed} failed")
+    } else {
+        format!(
+            "{} item{}",
+            entries.len(),
+            if entries.len() == 1 { "" } else { "s" }
+        )
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -244,13 +336,15 @@ fn add_upload_path(path: PathBuf) -> u64 {
         detail: "Queued".to_string(),
         progress: 0.0,
         path: Some(path),
-        uploading: false,
+        status: UploadStatus::Queued,
+        target: None,
     };
     uploads().update(|state| state.0.push(entry));
     id
 }
 
 fn remove_upload(id: u64) {
+    finish_upload_cancel(id);
     uploads().update(|state| state.0.retain(|entry| entry.id != id));
 }
 
@@ -262,75 +356,170 @@ fn update_upload(id: u64, f: impl FnOnce(&mut UploadEntry)) {
     });
 }
 
+fn close_upload(id: u64) {
+    let uploading = uploads().with(|state| {
+        state
+            .0
+            .iter()
+            .find(|entry| entry.id == id)
+            .is_some_and(|entry| entry.status == UploadStatus::Uploading)
+    });
+    if uploading {
+        cancel_upload(id);
+    } else {
+        remove_upload(id);
+    }
+}
+
+fn retry_upload(id: u64) {
+    let retryable = uploads().with(|state| {
+        state
+            .0
+            .iter()
+            .find(|entry| entry.id == id)
+            .is_some_and(|entry| entry.status.can_retry())
+    });
+    if !retryable {
+        return;
+    }
+    update_upload(id, |entry| {
+        entry.status = UploadStatus::Queued;
+        entry.progress = 0.0;
+        entry.detail = "Retrying…".to_string();
+    });
+    start_upload(id);
+}
+
+fn clear_uploads() {
+    let ids: Vec<u64> = uploads().with(|state| state.0.iter().map(|entry| entry.id).collect());
+    for id in ids {
+        cancel_upload(id);
+        finish_upload_cancel(id);
+    }
+    uploads().set(UploadState::default());
+}
+
 fn start_upload(id: u64) {
     let Some(entry) = uploads().with(|state| state.0.iter().find(|entry| entry.id == id).cloned())
     else {
         return;
     };
-    if entry.uploading {
+    if entry.status == UploadStatus::Uploading {
         return;
     }
     let Some(path) = entry.path.clone() else {
         update_upload(id, |entry| {
+            entry.status = UploadStatus::Failed;
             entry.detail = "Failed · no local file".to_string();
         });
         store::error("Could not upload: the dropped item had no local path");
         return;
     };
-    let files = files_ui().get_untracked();
-    if files.server.is_empty() || files.username.is_empty() {
-        update_upload(id, |entry| {
-            entry.detail = "Failed · no account selected".to_string();
-        });
-        store::error("Sign in to an account before uploading");
-        return;
-    }
-    if files
-        .response
-        .as_ref()
-        .is_some_and(|response| response.encrypted)
-    {
-        update_upload(id, |entry| {
-            entry.detail = "Encrypted folder · unlock E2EE in settings first".to_string();
-        });
-        store::error("Encrypted folders need the E2EE unlock flow before uploading");
-        return;
-    }
-    let folder = if files.path.is_empty() {
-        "/".to_string()
+    let target = if let Some(target) = entry.target.clone() {
+        target
     } else {
-        files.path.clone()
+        let files = files_ui().get_untracked();
+        if files.server.is_empty() || files.username.is_empty() {
+            update_upload(id, |entry| {
+                entry.status = UploadStatus::Failed;
+                entry.detail = "Failed · no account selected".to_string();
+            });
+            store::error("Sign in to an account before uploading");
+            return;
+        }
+        if files
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted)
+        {
+            update_upload(id, |entry| {
+                entry.status = UploadStatus::Failed;
+                entry.progress = 0.0;
+                entry.detail = "Failed · encrypted folder needs E2EE unlock".to_string();
+            });
+            store::error("Encrypted folders need the E2EE unlock flow before uploading");
+            return;
+        }
+        let folder = if files.path.is_empty() {
+            "/".to_string()
+        } else {
+            files.path.clone()
+        };
+        let target = UploadTarget {
+            server: files.server.clone(),
+            username: files.username.clone(),
+            path: api::join_remote_path(&folder, &entry.name),
+        };
+        update_upload(id, |entry| entry.target = Some(target.clone()));
+        target
     };
-    let target = api::join_remote_path(&folder, &entry.name);
     let name = entry.name.clone();
+    let cancel = CancellationToken::new();
+    register_upload_cancel(id, cancel.clone());
     update_upload(id, |entry| {
-        entry.uploading = true;
-        entry.progress = 35.0;
-        entry.detail = "Uploading…".to_string();
+        entry.status = UploadStatus::Uploading;
+        entry.progress = 0.0;
+        entry.detail = "Preparing…".to_string();
     });
     spawn(async move {
-        let result = async {
-            let bytes = background(async move { std::fs::read(&path) })
-                .await
-                .map_err(|error| format!("could not read local file: {error}"))?
-                .map_err(|error| format!("could not read local file: {error}"))?;
-            let client =
-                store::api_client_for(files.server.clone(), files.username.clone()).await?;
-            client
-                .upload_file(&target, bytes)
-                .await
-                .map_err(|error| error.to_string())
+        enum UploadFailure {
+            Cancelled,
+            Message(String),
         }
-        .await;
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+        let last_percent = Arc::new(AtomicU64::new(u64::MAX));
+        let on_progress = move |sent: u64, total: u64| {
+            let percent = upload_percent(sent, total);
+            if last_percent.swap(u64::from(percent), Ordering::Relaxed) != u64::from(percent) {
+                let _ = progress_tx.send((sent, total));
+            }
+        };
+        let mut upload = Box::pin(async {
+            let client = store::api_client_for(target.server.clone(), target.username.clone())
+                .await
+                .map_err(UploadFailure::Message)?;
+            client
+                .upload_file_stream(&target.path, &path, cancel, on_progress)
+                .await
+                .map_err(|error| match error {
+                    api::ApiError::Cancelled => UploadFailure::Cancelled,
+                    other => UploadFailure::Message(other.to_string()),
+                })
+        });
+        let result: Result<(), UploadFailure> = loop {
+            tokio::select! {
+                biased;
+                result = upload.as_mut() => break result,
+                Some((sent, total)) = progress_rx.recv() => {
+                    let percent = upload_percent(sent, total);
+                    update_upload(id, |entry| {
+                        entry.progress = percent as f32;
+                        entry.detail = format!(
+                            "{} of {} · {percent}%",
+                            format_size(sent),
+                            format_size(total)
+                        );
+                    });
+                }
+            }
+        };
+        finish_upload_cancel(id);
         match result {
             Ok(()) => {
                 remove_upload(id);
                 store::okay(format!("Uploaded {name}"));
                 files_reload();
             }
-            Err(error) => {
+            Err(UploadFailure::Cancelled) => {
                 update_upload(id, |entry| {
-                    entry.uploading = false;
+                    entry.status = UploadStatus::Cancelled;
+                    entry.progress = 0.0;
+                    entry.detail = "Cancelled".to_string();
+                });
+            }
+            Err(UploadFailure::Message(error)) => {
+                update_upload(id, |entry| {
+                    entry.status = UploadStatus::Failed;
                     entry.progress = 0.0;
                     entry.detail = format!("Failed · {error}");
                 });
@@ -2127,23 +2316,25 @@ fn upload_tray() -> AnyElement {
                                         .text_color(FG),
                                 )
                                 .child(badge(
-                                    move || format!("{} queued", uploads().get().0.len()),
+                                    move || upload_badge_text(&uploads().get().0),
                                     Tone::Accent,
                                 )),
                         )
-                        .child(text_button("Clear", || {
-                            uploads().set(UploadState::default());
-                        })),
+                        .child(text_button("Clear", clear_uploads)),
                 )
                 .child(view().flex_col().gap(px(space::SM)).child(each(
                     move || uploads().get().0,
                     |entry| entry.id,
                     |entry, _| {
-                        let item = entry.get_untracked();
-                        let id = item.id;
-                        upload_item(item.name, item.detail, item.progress, move || {
-                            remove_upload(id)
-                        })
+                        let id = entry.get_untracked().id;
+                        upload_item(
+                            move || entry.get().name,
+                            move || entry.get().detail,
+                            move || entry.get().progress,
+                            move || entry.get().status.can_retry(),
+                            move || retry_upload(id),
+                            move || close_upload(id),
+                        )
                     },
                 )))
         },
@@ -2426,5 +2617,14 @@ mod tests {
         assert!(!escaped.contains('\\'));
         assert!(!escaped.starts_with('.'));
         assert_eq!(sanitize_download_name("report.pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn upload_progress_percentages_are_clamped() {
+        assert_eq!(upload_percent(0, 0), 100);
+        assert_eq!(upload_percent(0, 200), 0);
+        assert_eq!(upload_percent(50, 200), 25);
+        assert_eq!(upload_percent(200, 200), 100);
+        assert_eq!(upload_percent(300, 200), 100);
     }
 }

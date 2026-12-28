@@ -1,5 +1,7 @@
 //! File rows, tiles and upload activity items.
 
+use std::rc::Rc;
+
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
@@ -154,8 +156,12 @@ pub fn upload_item(
     name: impl IntoReactive<SharedString>,
     detail: impl IntoReactive<SharedString>,
     progress: impl IntoReactive<f32>,
-    on_cancel: impl Fn() + 'static,
+    retryable: impl IntoReactive<bool>,
+    on_retry: impl Fn() + 'static,
+    on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let retryable = retryable.into_reactive();
+    let on_retry = Rc::new(on_retry);
     view()
         .flex_col()
         .gap(px(6.0))
@@ -171,25 +177,45 @@ pub fn upload_item(
                 .gap(px(space::SM))
                 .child(icon(Icon::Upload, 15.0).text_color(ACCENT))
                 .child(
-                    text(name)
+                    view()
+                        .flex_col()
                         .flex_1()
-                        .text_size(px(type_size::SMALL))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(FG)
-                        .number_of_lines(1),
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(name)
+                                .text_size(px(type_size::SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(FG)
+                                .number_of_lines(1),
+                        )
+                        .child(
+                            text(detail)
+                                .text_size(px(type_size::MICRO))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        ),
                 )
+                .child(when(
+                    move || retryable.get(),
+                    move || {
+                        let on_retry = Rc::clone(&on_retry);
+                        icon_button(
+                            Icon::Refresh,
+                            "Retry upload",
+                            ButtonKind::Ghost,
+                            false,
+                            move || on_retry(),
+                        )
+                    },
+                ))
                 .child(icon_button(
                     Icon::Close,
-                    "Cancel transfer",
+                    "Cancel or dismiss transfer",
                     ButtonKind::Ghost,
                     false,
-                    on_cancel,
-                ))
-                .child(
-                    text(detail)
-                        .text_size(px(type_size::MICRO))
-                        .text_color(MUTED),
-                ),
+                    on_close,
+                )),
         )
         .child(progress_bar(progress))
 }

@@ -5,11 +5,13 @@
 //! native screens.
 
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 /// A stable error surface for native API calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +23,8 @@ pub enum ApiError {
     RateLimited,
     Http { status: u16, message: String },
     Network(String),
+    Io(String),
+    Cancelled,
     Decode(String),
 }
 
@@ -76,6 +80,8 @@ impl fmt::Display for ApiError {
                 write!(f, "server returned HTTP {status}: {message}")
             }
             ApiError::Network(message) => write!(f, "cannot reach server: {message}"),
+            ApiError::Io(message) => write!(f, "{message}"),
+            ApiError::Cancelled => f.write_str("transfer cancelled"),
             ApiError::Decode(message) => write!(f, "unexpected server response: {message}"),
         }
     }
@@ -355,16 +361,84 @@ impl ApiClient {
             .map_err(|error| ApiError::Network(error.to_string()))
     }
 
-    /// Uploads plaintext bytes to `path` through WebDAV PUT.
-    pub async fn upload_file(&self, path: &str, bytes: Vec<u8>) -> Result<(), ApiError> {
-        let response = self
+    /// Uploads a local file to `path` through WebDAV PUT, streaming chunks
+    /// from disk instead of loading the whole file into memory.
+    ///
+    /// `on_progress(sent, total)` is called as chunks are read. Cancelling
+    /// `cancel` aborts an in-flight transfer and returns [`ApiError::Cancelled`].
+    pub async fn upload_file_stream<F>(
+        &self,
+        path: &str,
+        local: &Path,
+        cancel: CancellationToken,
+        on_progress: F,
+    ) -> Result<(), ApiError>
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(ApiError::Cancelled);
+        }
+        let total = tokio::fs::metadata(local)
+            .await
+            .map_err(|error| {
+                ApiError::Io(format!(
+                    "could not read local file {}: {error}",
+                    local.display()
+                ))
+            })?
+            .len();
+        let file = tokio::fs::File::open(local).await.map_err(|error| {
+            ApiError::Io(format!(
+                "could not open local file {}: {error}",
+                local.display()
+            ))
+        })?;
+        on_progress(0, total);
+        const CHUNK_SIZE: usize = 64 * 1024;
+        let stream = futures_util::stream::unfold(
+            (file, 0_u64, cancel.clone(), on_progress),
+            move |(mut file, sent, cancel, on_progress)| async move {
+                if cancel.is_cancelled() {
+                    return Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "upload cancelled",
+                        )),
+                        (file, sent, cancel, on_progress),
+                    ));
+                }
+                let mut buffer = vec![0_u8; CHUNK_SIZE];
+                match tokio::io::AsyncReadExt::read(&mut file, &mut buffer).await {
+                    Ok(0) => None,
+                    Ok(read) => {
+                        buffer.truncate(read);
+                        let sent = sent + read as u64;
+                        on_progress(sent, total);
+                        Some((Ok(buffer), (file, sent, cancel, on_progress)))
+                    }
+                    Err(error) => Some((Err(error), (file, sent, cancel, on_progress))),
+                }
+            },
+        );
+        let request = self
             .http
             .put(self.dav_url(path))
             .basic_auth(&self.username, Some(&self.token))
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|error| ApiError::Network(error.to_string()))?;
+            .timeout(Duration::from_secs(60 * 60))
+            .header(reqwest::header::CONTENT_LENGTH, total)
+            .body(reqwest::Body::wrap_stream(stream));
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            result = request.send() => result.map_err(|error| {
+                if cancel.is_cancelled() {
+                    ApiError::Cancelled
+                } else {
+                    ApiError::Network(error.to_string())
+                }
+            })?,
+        };
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -521,5 +595,127 @@ mod tests {
         assert!(!page.entries[0].is_dir());
         assert!(page.entries[1].is_dir());
         assert!(page.entries[1].encrypted);
+    }
+
+    fn upload_stub_server() -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 8192];
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break request.len();
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            let mut body = request[header_end..].to_vec();
+            while body.len() < content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buffer[..read]);
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            body
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn streaming_upload_sends_file_and_reports_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let data: Vec<u8> = (0..200_000_u32).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let (server, received) = upload_stub_server();
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let sink = reports.clone();
+        client
+            .upload_file_stream(
+                "/Docs/data.bin",
+                &path,
+                CancellationToken::new(),
+                move |sent, total| {
+                    sink.lock().unwrap().push((sent, total));
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(received.join().unwrap(), data);
+        let reports = reports.lock().unwrap().clone();
+        assert!(!reports.is_empty());
+        assert_eq!(reports.first(), Some(&(0, data.len() as u64)));
+        assert_eq!(
+            reports.last(),
+            Some(&(data.len() as u64, data.len() as u64))
+        );
+        assert!(reports.iter().all(|(_, total)| *total == data.len() as u64));
+    }
+
+    #[tokio::test]
+    async fn streaming_upload_cancels_in_flight_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stalled.bin");
+        std::fs::write(&path, vec![9_u8; 4096]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buffer = [0_u8; 1024];
+                        let _ = stream.read(&mut buffer);
+                        std::thread::sleep(Duration::from_millis(300));
+                        break;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let client = ApiClient::new(&format!("http://{address}"), "alice", "app-password").unwrap();
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let upload_path = path.clone();
+        let task = tokio::spawn(async move {
+            client
+                .upload_file_stream("/Docs/stalled.bin", &upload_path, token, |_, _| {})
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, Err(ApiError::Cancelled));
+        server.join().unwrap();
     }
 }
