@@ -355,6 +355,24 @@ impl ApiClient {
             .map_err(|error| ApiError::Network(error.to_string()))
     }
 
+    /// Uploads plaintext bytes to `path` through WebDAV PUT.
+    pub async fn upload_file(&self, path: &str, bytes: Vec<u8>) -> Result<(), ApiError> {
+        let response = self
+            .http
+            .put(self.dav_url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(ApiError::from_response(status, &text))
+    }
+
     /// Lists recoverable deleted items from `GET /api/trash`.
     pub async fn list_trash(&self) -> Result<TrashResponse, ApiError> {
         self.get_json("/api/trash").await
