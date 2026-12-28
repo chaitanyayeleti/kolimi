@@ -1068,6 +1068,120 @@ where
     .map_err(|error| format!("decrypt task failed: {error}"))?
 }
 
+async fn unlock_e2ee_master(
+    client: &ApiClient,
+    passphrase: &str,
+) -> Result<kolimi_crypto::MasterKey, String> {
+    let keyring_response: serde_json::Value = client
+        .get_json("/api/e2ee/keyring")
+        .await
+        .map_err(|error| format!("could not load E2EE keyring: {error}"))?;
+    let keyring_json = keyring_response["keyring"]
+        .as_str()
+        .ok_or_else(|| "server returned no E2EE keyring".to_string())?;
+    let keyring = kolimi_crypto::Keyring::from_json(keyring_json)
+        .map_err(|_| "Malformed E2EE keyring".to_string())?;
+    let (salt, params) = keyring
+        .passphrase_params()
+        .ok_or_else(|| "This keyring has no passphrase wrap".to_string())?;
+    let passphrase = passphrase.to_string();
+    let kek = tokio::task::spawn_blocking(move || {
+        kolimi_crypto::kek_from_passphrase(&passphrase, &salt, &params)
+    })
+    .await
+    .map_err(|error| format!("key derivation task failed: {error}"))?
+    .map_err(|_| "Wrong E2EE passphrase".to_string())?;
+    keyring
+        .unlock_with_kek(&kek)
+        .map_err(|_| "Wrong E2EE passphrase".to_string())
+}
+
+/// Encrypts and uploads a local file into one of the account's own encrypted
+/// folders. The filename is encoded for the folder and the wrapped file key
+/// travels atomically with the manifest.
+pub async fn upload_encrypted_file<F>(
+    server: String,
+    username: String,
+    folder_stored_path: String,
+    name: String,
+    local: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: Fn(u64, u64) + Send + Sync + 'static,
+{
+    background(async move {
+        if cancel.is_cancelled() {
+            return Err("upload cancelled".to_string());
+        }
+        let key = account_key(&server, &username);
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "Sign in to upload files for this account".to_string())?;
+        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
+            "Encrypted folders need E2EE unlocked in Accounts & Sync first".to_string()
+        })?;
+        let client = ApiClient::new(&server, &username, secrets.sync_password())
+            .map_err(|error| format!("account credentials task failed: {error}"))?;
+        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let plaintext = tokio::fs::read(&local)
+            .await
+            .map_err(|error| format!("could not read local file: {error}"))?;
+        let total = plaintext.len() as u64;
+        let padded = kolimi_crypto::pad_file(&plaintext);
+        let file_key = kolimi_crypto::FileKey::generate()
+            .map_err(|_| "Could not generate file key".to_string())?;
+        on_progress(0, total);
+        let mut chunks = Vec::new();
+        let mut ciphertext_total = 0_u64;
+        let mut completed = 0_u64;
+        for chunk in kolimi_chunk::chunker::split(&padded) {
+            if cancel.is_cancelled() {
+                return Err("upload cancelled".to_string());
+            }
+            let ciphertext = file_key
+                .encrypt_chunk(chunk.data)
+                .map_err(|_| "Could not encrypt file data".to_string())?;
+            let hash = kolimi_chunk::Hash::of(&ciphertext);
+            let len = u32::try_from(ciphertext.len())
+                .map_err(|_| "Encrypted chunk is too large".to_string())?;
+            client
+                .put_chunk_bytes(&hash, &ciphertext)
+                .await
+                .map_err(|error| format!("could not upload encrypted chunk: {error}"))?;
+            chunks.push(kolimi_chunk::ChunkRef { hash, len });
+            ciphertext_total = ciphertext_total.saturating_add(u64::from(len));
+            completed = completed.saturating_add(chunk.data.len() as u64);
+            on_progress(completed.min(total), total);
+        }
+        let manifest = kolimi_chunk::Manifest {
+            version: kolimi_chunk::Manifest::VERSION,
+            size: ciphertext_total,
+            chunks,
+        };
+        let wrapped = master
+            .wrap_file_key(&file_key)
+            .map_err(|_| "Could not wrap file key".to_string())?;
+        let wrapped_b64 = base64::engine::general_purpose::STANDARD.encode(wrapped);
+        let decoded_parent = kolimi_crypto::decode_name_path(&master, &folder_stored_path);
+        let name_key = kolimi_crypto::name_key_for_path(&master, &decoded_parent)
+            .map_err(|_| "Could not derive folder name key".to_string())?;
+        let encoded_name = name_key
+            .encode(&name)
+            .map_err(|_| "Could not encrypt the file name".to_string())?;
+        let target_path = crate::api::join_remote_path(&folder_stored_path, &encoded_name);
+        client
+            .commit_manifest(&target_path, &manifest, Some(&wrapped_b64))
+            .await
+            .map_err(|error| format!("could not commit encrypted file: {error}"))?;
+        on_progress(total, total);
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("encrypt upload task failed: {error}"))?
+}
+
 // ---------------------------------------------------------------------------
 // Windows / account actions
 // ---------------------------------------------------------------------------

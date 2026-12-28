@@ -679,19 +679,10 @@ fn start_upload_transfer(id: u64) {
             store::error("Sign in to an account before uploading");
             return;
         }
-        if files
+        let encrypted = files
             .response
             .as_ref()
-            .is_some_and(|response| response.encrypted)
-        {
-            update_transfer(id, |entry| {
-                entry.status = TransferStatus::Failed;
-                entry.progress = 0.0;
-                entry.detail = "Failed · encrypted folder needs E2EE unlock".to_string();
-            });
-            store::error("Encrypted folders need the E2EE unlock flow before uploading");
-            return;
-        }
+            .is_some_and(|response| response.encrypted);
         let folder = if files.path.is_empty() {
             "/".to_string()
         } else {
@@ -701,7 +692,7 @@ fn start_upload_transfer(id: u64) {
             server: files.server.clone(),
             username: files.username.clone(),
             path: api::join_remote_path(&folder, &entry.name),
-            encrypted: false,
+            encrypted,
         };
         update_transfer(id, |entry| entry.target = Some(target.clone()));
         target
@@ -728,16 +719,37 @@ fn start_upload_transfer(id: u64) {
             }
         };
         let mut upload = std::pin::pin!(async {
-            let client = store::api_client_for(target.server.clone(), target.username.clone())
+            if target.encrypted {
+                let folder = parent_path(&target.path);
+                store::upload_encrypted_file(
+                    target.server.clone(),
+                    target.username.clone(),
+                    folder,
+                    name.clone(),
+                    path.clone(),
+                    cancel.clone(),
+                    on_progress,
+                )
                 .await
-                .map_err(UploadFailure::Message)?;
-            client
-                .upload_file_chunked(&target.path, &path, cancel, on_progress)
-                .await
-                .map_err(|error| match error {
-                    api::ApiError::Cancelled => UploadFailure::Cancelled,
-                    other => UploadFailure::Message(other.to_string()),
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        UploadFailure::Cancelled
+                    } else {
+                        UploadFailure::Message(error)
+                    }
                 })
+            } else {
+                let client = store::api_client_for(target.server.clone(), target.username.clone())
+                    .await
+                    .map_err(UploadFailure::Message)?;
+                client
+                    .upload_file_chunked(&target.path, &path, cancel, on_progress)
+                    .await
+                    .map_err(|error| match error {
+                        api::ApiError::Cancelled => UploadFailure::Cancelled,
+                        other => UploadFailure::Message(other.to_string()),
+                    })
+            }
         });
         let result: Result<(), UploadFailure> = loop {
             tokio::select! {
