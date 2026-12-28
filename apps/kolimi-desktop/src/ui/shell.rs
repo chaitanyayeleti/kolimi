@@ -153,6 +153,7 @@ struct TransferTarget {
     server: String,
     username: String,
     path: String,
+    encrypted: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -678,19 +679,10 @@ fn start_upload_transfer(id: u64) {
             store::error("Sign in to an account before uploading");
             return;
         }
-        if files
+        let encrypted = files
             .response
             .as_ref()
-            .is_some_and(|response| response.encrypted)
-        {
-            update_transfer(id, |entry| {
-                entry.status = TransferStatus::Failed;
-                entry.progress = 0.0;
-                entry.detail = "Failed · encrypted folder needs E2EE unlock".to_string();
-            });
-            store::error("Encrypted folders need the E2EE unlock flow before uploading");
-            return;
-        }
+            .is_some_and(|response| response.encrypted);
         let folder = if files.path.is_empty() {
             "/".to_string()
         } else {
@@ -700,6 +692,7 @@ fn start_upload_transfer(id: u64) {
             server: files.server.clone(),
             username: files.username.clone(),
             path: api::join_remote_path(&folder, &entry.name),
+            encrypted,
         };
         update_transfer(id, |entry| entry.target = Some(target.clone()));
         target
@@ -726,16 +719,37 @@ fn start_upload_transfer(id: u64) {
             }
         };
         let mut upload = std::pin::pin!(async {
-            let client = store::api_client_for(target.server.clone(), target.username.clone())
+            if target.encrypted {
+                let folder = parent_path(&target.path);
+                store::upload_encrypted_file(
+                    target.server.clone(),
+                    target.username.clone(),
+                    folder,
+                    name.clone(),
+                    path.clone(),
+                    cancel.clone(),
+                    on_progress,
+                )
                 .await
-                .map_err(UploadFailure::Message)?;
-            client
-                .upload_file_chunked(&target.path, &path, cancel, on_progress)
-                .await
-                .map_err(|error| match error {
-                    api::ApiError::Cancelled => UploadFailure::Cancelled,
-                    other => UploadFailure::Message(other.to_string()),
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        UploadFailure::Cancelled
+                    } else {
+                        UploadFailure::Message(error)
+                    }
                 })
+            } else {
+                let client = store::api_client_for(target.server.clone(), target.username.clone())
+                    .await
+                    .map_err(UploadFailure::Message)?;
+                client
+                    .upload_file_chunked(&target.path, &path, cancel, on_progress)
+                    .await
+                    .map_err(|error| match error {
+                        api::ApiError::Cancelled => UploadFailure::Cancelled,
+                        other => UploadFailure::Message(other.to_string()),
+                    })
+            }
         });
         let result: Result<(), UploadFailure> = loop {
             tokio::select! {
@@ -804,6 +818,8 @@ pub fn install_shortcuts() {
     let escape = on_key_with_handle("escape", always, |_| {
         if palette_is_open() {
             close_palette();
+        } else if admin::prompt_is_open() {
+            admin::cancel_prompt();
         } else if prompt_is_open() {
             close_prompt();
         } else if share_dialog_is_open() {
@@ -848,7 +864,7 @@ pub fn install_shortcuts() {
     effect(move || {
         let palette_open = palette_is_open();
         let pass_through = !palette_open;
-        escape.set_pass_through(!(palette_open || prompt_is_open()));
+        escape.set_pass_through(!(palette_open || prompt_is_open() || admin::prompt_is_open()));
         down.set_pass_through(pass_through);
         up.set_pass_through(pass_through);
         enter.set_pass_through(pass_through);
@@ -1691,30 +1707,37 @@ fn move_entry_to_trash(entry: BrowseEntry) {
 }
 
 fn download_entry(entry: BrowseEntry) {
-    if entry.encrypted
-        || files_ui().with(|state| {
-            state
-                .response
-                .as_ref()
-                .is_some_and(|response| response.encrypted)
-        })
-    {
-        store::error("Encrypted files download after the E2EE unlock flow is added");
-        return;
-    }
     let files = files_ui().get_untracked();
     if files.server.is_empty() || files.username.is_empty() {
         store::error("Sign in to an account before downloading");
         return;
     }
+    let encrypted = entry.encrypted
+        || files
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted);
     let target = TransferTarget {
         server: files.server,
         username: files.username,
         path: entry.path.clone(),
+        encrypted,
     };
     let id = add_download_transfer(&entry, target);
     start_download_transfer(id);
-    store::okay(format!("Downloading {}", entry.name));
+    store::okay(format!(
+        "Downloading {}{}",
+        entry.name,
+        if encrypted { " (decrypting)" } else { "" }
+    ));
+}
+
+fn total_to_unit(total: u64, percent: u32, sent: u64) -> u64 {
+    if total > 0 {
+        u64::from(percent)
+    } else {
+        sent / (64 * 1024)
+    }
 }
 
 fn start_download_transfer(id: u64) {
@@ -1764,9 +1787,6 @@ fn start_download_transfer(id: u64) {
             .await
             .map_err(|error| DownloadFailure::Message(format!("download task failed: {error}")))?
             .map_err(DownloadFailure::Message)?;
-            let client = store::api_client_for(target.server.clone(), target.username.clone())
-                .await
-                .map_err(DownloadFailure::Message)?;
             let last_percent = Arc::new(AtomicU64::new(u64::MAX));
             let progress_id = id;
             let on_progress = move |sent: u64, total: Option<u64>| {
@@ -1776,11 +1796,7 @@ fn start_download_transfer(id: u64) {
                 } else {
                     0
                 };
-                let unit = if total > 0 {
-                    u64::from(percent)
-                } else {
-                    sent / (64 * 1024)
-                };
+                let unit = total_to_unit(total, percent, sent);
                 if last_percent.swap(unit, Ordering::Relaxed) == unit {
                     return;
                 }
@@ -1797,17 +1813,40 @@ fn start_download_transfer(id: u64) {
                     }
                 });
             };
-            client
-                .download_file_stream(&target.path, &temp, cancel, on_progress)
+            let download_name = if target.encrypted {
+                store::download_encrypted_file(
+                    target.server.clone(),
+                    target.username.clone(),
+                    target.path.clone(),
+                    temp.clone(),
+                    cancel.clone(),
+                    on_progress,
+                )
                 .await
-                .map_err(|error| match error {
-                    api::ApiError::Cancelled => DownloadFailure::Cancelled,
-                    other => DownloadFailure::Message(other.to_string()),
-                })?;
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        DownloadFailure::Cancelled
+                    } else {
+                        DownloadFailure::Message(error)
+                    }
+                })?
+            } else {
+                let client = store::api_client_for(target.server.clone(), target.username.clone())
+                    .await
+                    .map_err(DownloadFailure::Message)?;
+                client
+                    .download_file_stream(&target.path, &temp, cancel.clone(), on_progress)
+                    .await
+                    .map_err(|error| match error {
+                        api::ApiError::Cancelled => DownloadFailure::Cancelled,
+                        other => DownloadFailure::Message(other.to_string()),
+                    })?;
+                name.clone()
+            };
             let saved_name = background({
                 let dir = dir.clone();
                 let temp = temp.clone();
-                let name = name.clone();
+                let name = download_name;
                 async move {
                     let destination = unique_download_path(&dir, &name);
                     if let Err(error) = std::fs::rename(&temp, &destination) {
@@ -1839,7 +1878,7 @@ fn start_download_transfer(id: u64) {
                 });
                 store::record_activity(
                     ActivityKind::Downloaded,
-                    &name,
+                    &file_name,
                     &target.path,
                     format!("Saved to Downloads/{file_name}"),
                     false,
@@ -2925,10 +2964,25 @@ fn preview_body(snapshot: PreviewUiState) -> AnyElement {
                     .object_fit(ResizeMode::Contain),
             )
             .into_element(),
-        Some(PreviewOutcome::Unavailable(message)) => text(message)
-            .text_size(px(type_size::MICRO))
-            .text_color(MUTED)
-            .into_element(),
+        Some(PreviewOutcome::Unavailable(message)) => {
+            let mut body = view().flex_col().gap(px(space::SM)).child(
+                text(message)
+                    .text_size(px(type_size::MICRO))
+                    .text_color(MUTED),
+            );
+            if let Some(entry) =
+                inspector_selection().filter(|entry| !entry.is_dir() && !entry.encrypted)
+            {
+                body = body.child(button_icon(
+                    Icon::Download,
+                    "Download to open",
+                    ButtonKind::Secondary,
+                    false,
+                    move || download_entry(entry.clone()),
+                ));
+            }
+            body.into_element()
+        }
         Some(PreviewOutcome::Error(error)) => text(format!("Preview failed: {error}"))
             .text_size(px(type_size::MICRO))
             .text_color(DANGER)

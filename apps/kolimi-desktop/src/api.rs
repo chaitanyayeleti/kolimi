@@ -461,6 +461,26 @@ impl ApiClient {
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         self.send(Method::GET, path, None).await
     }
+    /// Fetches raw bytes (chunk downloads) with the app-password credential.
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let response = self
+            .http
+            .get(self.url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ApiError::from_response(status, &text));
+        }
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| ApiError::Network(error.to_string()))
+    }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
@@ -911,6 +931,60 @@ impl ApiClient {
         }
         on_progress(total, total);
         Ok(())
+    }
+
+    /// Uploads one raw blob chunk (idempotent on the server).
+    pub async fn put_chunk_bytes(&self, hash: &Hash, data: &[u8]) -> Result<(), ApiError> {
+        let url = chunk_url("", hash);
+        let response = self
+            .http
+            .put(self.url(&url))
+            .basic_auth(&self.username, Some(&self.token))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(data.to_vec())
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(ApiError::from_response(status, &text))
+    }
+
+    /// Commits a manifest, optionally with a base64-wrapped file key.
+    pub async fn commit_manifest(
+        &self,
+        path: &str,
+        manifest: &Manifest,
+        wrapped_key_b64: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut value =
+            serde_json::to_value(manifest).map_err(|error| ApiError::Decode(error.to_string()))?;
+        if let Some(wrapped) = wrapped_key_b64 {
+            value["wrapped_key"] = serde_json::json!(wrapped);
+        }
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        let body =
+            serde_json::to_vec(&value).map_err(|error| ApiError::Decode(error.to_string()))?;
+        let response = self
+            .http
+            .put(self.url(&format!("/api/files?{query}")))
+            .basic_auth(&self.username, Some(&self.token))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(ApiError::from_response(status, &text))
     }
 
     /// Creates a user, group, or public link share through `POST /api/shares`.
