@@ -8,7 +8,7 @@ pub use crate::ui::kit::feedback::{Tone, badge, dot, notice, progress_bar, skele
 pub use crate::ui::kit::field::{field, search_input, text_input};
 pub use crate::ui::kit::icon::{Icon, icon};
 pub use crate::ui::kit::navigation::{
-    breadcrumb, sidebar_heading, sidebar_item, stat_chip, status_pill, toolbar,
+    breadcrumb, breadcrumb_owned, sidebar_heading, sidebar_item, stat_chip, status_pill, toolbar,
 };
 pub use crate::ui::kit::select::segmented;
 pub use crate::ui::kit::surface::{

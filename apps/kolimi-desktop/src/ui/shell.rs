@@ -1,19 +1,22 @@
 //! The main native Kolimi shell: sidebar navigation, header, screen
 //! placeholders, inspector, command palette, transfer tray and status bar.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nsh_base::button as base_button;
+use nsh_base::{alert_dialog, button as base_button, input as base_input};
 use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 
+use crate::api::{self, BrowseEntry, BrowseResponse};
+use crate::config::{self, relative_time};
 use crate::store;
-use crate::ui::gallery;
-use crate::ui::kit::file::{inspector_action, inspector_field, upload_item};
+use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
+use crate::ui::{accounts, gallery};
 
 /// Main navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,6 +102,40 @@ struct UploadEntry {
     name: String,
     detail: String,
     progress: f32,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct FilesUiState {
+    server: String,
+    username: String,
+    path: String,
+    loading: bool,
+    error: Option<String>,
+    response: Option<BrowseResponse>,
+    history: Vec<String>,
+    history_index: usize,
+    selected: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct FilesJob(u64);
+
+#[derive(Clone, PartialEq)]
+enum PromptAction {
+    NewFolder,
+    Rename { path: String },
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct PromptState {
+    action: Option<PromptAction>,
+    title: String,
+    description: String,
+    placeholder: String,
+    value: String,
+    confirm: String,
+    busy: bool,
+    error: Option<String>,
 }
 
 /// The active main-window section.
@@ -197,7 +234,7 @@ fn remove_upload(id: u64) {
 /// Registers app-wide shortcuts for the main shell.
 pub fn install_shortcuts() {
     on_key("mod+k", |_| open_palette());
-    on_key("mod+,", |_| store::open_settings_window());
+    on_key("mod+,", |_| navigate(Section::Settings));
 
     let always = KeyOptions {
         when: nsh_core::keymap::When::Always,
@@ -208,6 +245,8 @@ pub fn install_shortcuts() {
     let escape = on_key_with_handle("escape", always, |_| {
         if palette_is_open() {
             close_palette();
+        } else if prompt_is_open() {
+            close_prompt();
         }
     });
     let down = on_key_with_handle(
@@ -240,8 +279,9 @@ pub fn install_shortcuts() {
         }
     });
     effect(move || {
-        let pass_through = !palette_is_open();
-        escape.set_pass_through(pass_through);
+        let palette_open = palette_is_open();
+        let pass_through = !palette_open;
+        escape.set_pass_through(!(palette_open || prompt_is_open()));
         down.set_pass_through(pass_through);
         up.set_pass_through(pass_through);
         enter.set_pass_through(pass_through);
@@ -308,6 +348,7 @@ pub fn screen() -> impl IntoElement {
                 .child(status_bar()),
         )
         .child(when(palette_is_open, palette_overlay))
+        .child(when(prompt_is_open, prompt_overlay))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -437,10 +478,10 @@ fn sidebar() -> impl IntoElement {
                 .gap(px(space::SM))
                 .child(button_icon(
                     Icon::Lock,
-                    "Accounts & Sync…",
+                    "Settings & Sync",
                     ButtonKind::Secondary,
                     false,
-                    store::open_settings_window,
+                    || navigate(Section::Settings),
                 ))
                 .child(
                     view()
@@ -656,7 +697,7 @@ fn placeholder_screen(
                         "Open Accounts & Sync",
                         ButtonKind::Secondary,
                         false,
-                        store::open_settings_window,
+                        || navigate(Section::Settings),
                     )),
                 ))
                 .child(
@@ -667,6 +708,631 @@ fn placeholder_screen(
                 ),
         )
         .into_element()
+}
+
+fn files_ui() -> Signal<FilesUiState> {
+    global::<FilesUiState>()
+}
+
+fn prompt() -> Signal<PromptState> {
+    global::<PromptState>()
+}
+
+fn prompt_is_open() -> bool {
+    prompt().with(|state| state.action.is_some())
+}
+
+fn close_prompt() {
+    prompt().set(PromptState::default());
+}
+
+fn open_prompt(
+    action: PromptAction,
+    title: impl Into<String>,
+    description: impl Into<String>,
+    placeholder: impl Into<String>,
+    value: impl Into<String>,
+    confirm: impl Into<String>,
+) {
+    prompt().set(PromptState {
+        action: Some(action),
+        title: title.into(),
+        description: description.into(),
+        placeholder: placeholder.into(),
+        value: value.into(),
+        confirm: confirm.into(),
+        busy: false,
+        error: None,
+    });
+}
+
+fn open_new_folder_prompt() {
+    open_prompt(
+        PromptAction::NewFolder,
+        "New folder",
+        "Create a folder in the current location.",
+        "Folder name",
+        "",
+        "Create",
+    );
+}
+
+fn open_rename_prompt(entry: &BrowseEntry) {
+    open_prompt(
+        PromptAction::Rename {
+            path: entry.path.clone(),
+        },
+        "Rename item",
+        format!("Rename “{}”.", entry.name),
+        "New name",
+        entry.name.clone(),
+        "Rename",
+    );
+}
+
+fn valid_entry_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("enter a name".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("that name is not allowed".to_string());
+    }
+    if name.chars().count() > 255 {
+        return Err("name is too long".to_string());
+    }
+    if name
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        return Err("name cannot contain slashes or control characters".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn submit_prompt() {
+    let state = prompt().get_untracked();
+    let Some(action) = state.action.clone() else {
+        return;
+    };
+    if state.busy {
+        return;
+    }
+    let name = match valid_entry_name(&state.value) {
+        Ok(name) => name,
+        Err(error) => {
+            prompt().update(|state| state.error = Some(error));
+            return;
+        }
+    };
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        prompt().update(|state| state.error = Some("no account selected".to_string()));
+        return;
+    }
+    prompt().update(|state| {
+        state.busy = true;
+        state.error = None;
+    });
+    spawn(async move {
+        let result = async {
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            match &action {
+                PromptAction::NewFolder => {
+                    client
+                        .create_folder(&files.path, &name)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok::<String, String>(format!("Created {name}"))
+                }
+                PromptAction::Rename { path } => {
+                    let target = api::join_remote_path(&parent_path(path), &name);
+                    client
+                        .move_node(path, &target)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(format!("Renamed to {name}"))
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(message) => {
+                close_prompt();
+                files_ui().update(|state| state.selected = None);
+                store::okay(message);
+                files_reload();
+            }
+            Err(error) => {
+                prompt().update(|state| {
+                    state.busy = false;
+                    state.error = Some(error);
+                });
+            }
+        }
+    });
+}
+
+fn next_files_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn current_files_account() -> Option<(String, String)> {
+    let server = store::main_server().get();
+    store::settings().with(|settings| {
+        settings
+            .accounts
+            .iter()
+            .find(|account| account.server == server)
+            .or_else(|| settings.accounts.first())
+            .map(|account| (account.server.clone(), account.username.clone()))
+    })
+}
+
+fn fetch_files() {
+    let state = files_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_files_job();
+    global::<FilesJob>().set(FilesJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    let path = current.path.clone();
+    spawn(async move {
+        let result = match store::api_client_for(server, username).await {
+            Ok(client) => client
+                .browse(&path)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+        if global::<FilesJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        next.loading = false;
+        match result {
+            Ok(response) => {
+                next.path = response.path.clone();
+                next.response = Some(response);
+                next.error = None;
+            }
+            Err(error) => {
+                next.response = None;
+                next.error = Some(error);
+            }
+        }
+        state.set(next);
+    });
+}
+
+fn sanitize_download_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | '\0' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let base = sanitize_download_name(filename);
+    let candidate = dir.join(&base);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (base.clone(), String::new()),
+    };
+    for index in 1..1000 {
+        let path = dir.join(format!("{stem} ({index}){ext}"));
+        if !path.exists() {
+            return path;
+        }
+    }
+    candidate
+}
+
+fn move_entry_to_trash(entry: BrowseEntry) {
+    let name = entry.name.clone();
+    let path = entry.path.clone();
+    let answer = alert_dialog()
+        .title(format!("Move “{name}” to trash?"))
+        .description("You can restore it from Trash later.")
+        .cancel("cancel", "Cancel")
+        .destructive("trash", "Move to trash")
+        .show();
+    spawn(async move {
+        if !answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("trash"))
+        {
+            return;
+        }
+        let files = files_ui().get_untracked();
+        let result = async {
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            client
+                .trash_path(&path)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                files_ui().update(|state| state.selected = None);
+                store::okay(format!("Moved {name} to trash"));
+                files_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn download_entry(entry: BrowseEntry) {
+    if entry.encrypted {
+        store::error("Encrypted files download after the E2EE unlock flow is added");
+        return;
+    }
+    let name = entry.name.clone();
+    let path = entry.path.clone();
+    spawn(async move {
+        let files = files_ui().get_untracked();
+        let result = async {
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            let bytes = client
+                .download(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+            let dir = PathBuf::from(config::home_dir()).join("Downloads");
+            background(async move {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| format!("could not create Downloads: {error}"))?;
+                let destination = unique_download_path(&dir, &name);
+                std::fs::write(&destination, bytes)
+                    .map_err(|error| format!("could not save file: {error}"))?;
+                Ok::<String, String>(
+                    destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or(name),
+                )
+            })
+            .await
+            .map_err(|error| format!("download task failed: {error}"))?
+        }
+        .await;
+        match result {
+            Ok(file_name) => store::okay(format!("Downloaded {file_name}")),
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn files_reload() {
+    let state = files_ui();
+    let mut current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_files();
+}
+
+fn open_files_account(server: String, username: String) {
+    let state = files_ui();
+    state.set(FilesUiState {
+        server,
+        username,
+        path: "/".to_string(),
+        loading: true,
+        history: vec!["/".to_string()],
+        history_index: 0,
+        ..Default::default()
+    });
+    fetch_files();
+}
+
+fn load_files_path(path: String, record_history: bool) {
+    let state = files_ui();
+    let mut current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    if record_history {
+        current.history.truncate(current.history_index + 1);
+        if current.history.last().map(String::as_str) != Some(path.as_str()) {
+            current.history.push(path.clone());
+            current.history_index = current.history.len() - 1;
+        }
+    }
+    current.path = path;
+    current.selected = None;
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_files();
+}
+
+fn resume_files_history(index: usize) {
+    let state = files_ui();
+    let mut current = state.get_untracked();
+    let Some(path) = current.history.get(index).cloned() else {
+        return;
+    };
+    current.history_index = index;
+    current.path = path;
+    current.selected = None;
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_files();
+}
+
+fn files_back() {
+    let current = files_ui().get_untracked();
+    if current.history_index > 0 {
+        resume_files_history(current.history_index - 1);
+    }
+}
+
+fn files_forward() {
+    let current = files_ui().get_untracked();
+    if current.history_index + 1 < current.history.len() {
+        resume_files_history(current.history_index + 1);
+    }
+}
+
+fn parent_path(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => format!("/{parent}"),
+        _ => "/".to_string(),
+    }
+}
+
+fn files_up() {
+    let current = files_ui().get_untracked();
+    if current.path == "/" || current.path.is_empty() {
+        return;
+    }
+    load_files_path(parent_path(&current.path), true);
+}
+
+fn files_crumbs(path: &str) -> Vec<String> {
+    let mut parts = vec!["My files".to_string()];
+    if path != "/" && !path.is_empty() {
+        for segment in path.trim_matches('/').split('/') {
+            if !segment.is_empty() {
+                parts.push(segment.to_string());
+            }
+        }
+    }
+    parts
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let size = bytes as f64;
+    if size < KB {
+        format!("{bytes} B")
+    } else if size < MB {
+        format!("{:.1} KB", size / KB)
+    } else if size < GB {
+        format!("{:.1} MB", size / MB)
+    } else {
+        format!("{:.1} GB", size / GB)
+    }
+}
+
+fn entry_meta(entry: &BrowseEntry) -> String {
+    let mut parts = Vec::new();
+    if entry.is_dir() {
+        parts.push("Folder".to_string());
+    } else {
+        parts.push(format_size(entry.size));
+    }
+    if entry.shared {
+        parts.push("Shared".to_string());
+    }
+    if entry.encrypted {
+        parts.push("Encrypted".to_string());
+    }
+    if entry.modified_at > 0 {
+        parts.push(relative_time(Some(entry.modified_at)));
+    }
+    parts.join(" · ")
+}
+
+fn files_entry_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
+    let initial = entry.get_untracked();
+    let path = initial.path.clone();
+    let is_dir = initial.is_dir();
+    let glyph = if is_dir { Icon::Folder } else { Icon::File };
+    let selected_path = path.clone();
+    let press_path = path;
+    file_row(
+        glyph,
+        move || entry.get().name,
+        move || entry_meta(&entry.get()),
+        move || files_ui().with(|state| state.selected.as_deref() == Some(selected_path.as_str())),
+        move || {
+            if is_dir {
+                load_files_path(press_path.clone(), true);
+            } else {
+                files_ui().update(|state| state.selected = Some(press_path.clone()));
+            }
+        },
+    )
+    .into_element()
+}
+
+fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
+    let initial = entry.get_untracked();
+    let path = initial.path.clone();
+    let is_dir = initial.is_dir();
+    let glyph = if is_dir { Icon::Folder } else { Icon::File };
+    let selected_path = path.clone();
+    let press_path = path;
+    file_tile(
+        glyph,
+        move || entry.get().name,
+        move || entry_meta(&entry.get()),
+        move || files_ui().with(|state| state.selected.as_deref() == Some(selected_path.as_str())),
+        move || {
+            if is_dir {
+                load_files_path(press_path.clone(), true);
+            } else {
+                files_ui().update(|state| state.selected = Some(press_path.clone()));
+            }
+        },
+    )
+    .into_element()
+}
+
+fn files_list() -> AnyElement {
+    scroll()
+        .flex_1()
+        .child(view().flex_col().gap(px(2.0)).p(px(space::SM)).child(each(
+            move || {
+                files_ui().with(|state| {
+                    state
+                        .response
+                        .as_ref()
+                        .map(|response| response.entries.clone())
+                        .unwrap_or_default()
+                })
+            },
+            |entry| entry.path.clone(),
+            |entry, _| files_entry_row(entry),
+        )))
+        .into_element()
+}
+
+fn files_grid() -> AnyElement {
+    scroll()
+        .flex_1()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(space::SM))
+                .p(px(space::MD))
+                .child(each(
+                    move || {
+                        files_ui().with(|state| {
+                            state
+                                .response
+                                .as_ref()
+                                .map(|response| response.entries.clone())
+                                .unwrap_or_default()
+                        })
+                    },
+                    |entry| entry.path.clone(),
+                    |entry, _| files_entry_tile(entry),
+                )),
+        )
+        .into_element()
+}
+
+fn files_loading() -> AnyElement {
+    view()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .p(px(space::XXL))
+        .child(
+            view()
+                .flex_col()
+                .items_center()
+                .gap(px(space::SM))
+                .child(skeleton(240.0, 14.0))
+                .child(skeleton(320.0, 12.0))
+                .child(skeleton(200.0, 12.0))
+                .child(
+                    text("Loading folder…")
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                ),
+        )
+        .into_element()
+}
+
+fn files_content(mode: Signal<&'static str>) -> AnyElement {
+    let state = files_ui();
+    let snapshot = state.get();
+    if snapshot.loading && snapshot.response.is_none() {
+        return files_loading();
+    }
+    if let Some(error) = snapshot.error.clone() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Alert,
+                "Could not load this folder",
+                error,
+                Some(button_icon(
+                    Icon::Refresh,
+                    "Try again",
+                    ButtonKind::Primary,
+                    false,
+                    files_reload,
+                )),
+            )))
+            .into_element();
+    }
+    let Some(response) = snapshot.response else {
+        return files_loading();
+    };
+    if response.entries.is_empty() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Folder,
+                "This folder is empty",
+                "Files and folders from your server will appear here.",
+                None::<AnyElement>,
+            )))
+            .into_element();
+    }
+    dynamic(move || {
+        if mode.get() == "list" {
+            files_list()
+        } else {
+            files_grid()
+        }
+    })
 }
 
 fn files_screen() -> AnyElement {
@@ -693,7 +1359,7 @@ fn files_screen() -> AnyElement {
                             "Open Accounts & Sync",
                             ButtonKind::Primary,
                             false,
-                            store::open_settings_window,
+                            || navigate(Section::Settings),
                         )),
                     )))
             },
@@ -707,6 +1373,22 @@ fn files_screen() -> AnyElement {
 
 fn files_workspace() -> impl IntoElement {
     let mode = signal("list");
+    let state = files_ui();
+    effect(move || match current_files_account() {
+        Some((server, username)) => {
+            let snapshot = state.get();
+            if snapshot.server != server || snapshot.username != username {
+                open_files_account(server, username);
+            } else if !snapshot.loading && snapshot.response.is_none() && snapshot.error.is_none() {
+                files_reload();
+            }
+        }
+        None => {
+            if state.get_untracked() != FilesUiState::default() {
+                state.set(FilesUiState::default());
+            }
+        }
+    });
     view()
         .flex_row()
         .flex_1()
@@ -732,74 +1414,81 @@ fn files_workspace() -> impl IntoElement {
                             Icon::ArrowLeft,
                             "Back",
                             ButtonKind::Ghost,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.history.is_empty() || state.history_index == 0
+                            },
+                            files_back,
                         ))
                         .child(icon_button(
                             Icon::ArrowRight,
                             "Forward",
                             ButtonKind::Ghost,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.history_index + 1 >= state.history.len()
+                            },
+                            files_forward,
                         ))
                         .child(icon_button(
                             Icon::Sync,
                             "Up one folder",
                             ButtonKind::Ghost,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.path.is_empty() || state.path == "/"
+                            },
+                            files_up,
                         ))
-                        .child(breadcrumb(&["My files"]))
+                        .child(dynamic(move || {
+                            let path = files_ui().with(|state| state.path.clone());
+                            breadcrumb_owned(files_crumbs(&path)).into_element()
+                        }))
                         .child(view().flex_1())
-                        .child(segmented(
-                            &[("list", "List"), ("grid", "Grid")],
-                            mode,
+                        .child(segmented(&[("list", "List"), ("grid", "Grid")], mode))
+                        .child(icon_button(
+                            Icon::Refresh,
+                            "Refresh folder",
+                            ButtonKind::Ghost,
+                            false,
+                            files_reload,
                         ))
                         .child(icon_button(
                             Icon::Plus,
                             "New folder",
                             ButtonKind::Secondary,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.loading || state.response.is_none() || state.server.is_empty()
+                            },
+                            open_new_folder_prompt,
                         )),
                 )
                 .child(
                     view()
+                        .flex_col()
                         .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .p(px(space::XXL))
-                        .child(
-                            view()
-                                .w_full()
-                                .max_w(px(600.0))
-                                .flex_col()
-                                .gap(px(space::MD))
-                                .child(empty_state(
-                                    Icon::Folder,
-                                    "Native file workspace",
-                                    "The shell, transitions, file drop and component kit are ready. Phase 3 wires this view to the Kolimi files API with real folders, uploads, previews and trash.",
-                                    Some(button_icon(
-                                        Icon::Gallery,
-                                        "Open component gallery",
-                                        ButtonKind::Secondary,
-                                        false,
-                                        || navigate(Section::Gallery),
-                                    )),
-                                ))
-                                .child(
-                                    text("Tip: drop files on this window to see the native file-drop path stage them in the transfer tray.")
-                                        .text_size(px(type_size::SMALL))
-                                        .text_color(FAINT)
-                                        .text_center(),
-                                ),
-                        ),
+                        .min_h(px(0.0))
+                        .child(dynamic(move || files_content(mode))),
                 ),
         )
         .child(when(
             move || global::<InspectorOpen>().get().0,
             inspector_pane,
         ))
+}
+
+fn inspector_selection() -> Option<BrowseEntry> {
+    files_ui().with(|state| {
+        let selected = state.selected.as_deref()?;
+        state
+            .response
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.path == selected)
+            .cloned()
+    })
 }
 
 fn inspector_pane() -> impl IntoElement {
@@ -819,9 +1508,48 @@ fn inspector_pane() -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(FAINT),
         )
-        .child(
-            card().p(px(space::MD)).child(
-                view()
+        .child(card().p(px(space::MD)).child(dynamic(move || {
+            let _ = files_ui().get();
+            match inspector_selection() {
+                Some(entry) => view()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .child(
+                        text(entry.name.clone())
+                            .text_size(px(type_size::SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG)
+                            .number_of_lines(2),
+                    )
+                    .child(inspector_field(
+                        "Kind",
+                        if entry.is_dir() { "Folder" } else { "File" },
+                    ))
+                    .child(inspector_field(
+                        "Size",
+                        if entry.is_dir() {
+                            "—".to_string()
+                        } else {
+                            format_size(entry.size)
+                        },
+                    ))
+                    .child(inspector_field(
+                        "Modified",
+                        relative_time(Some(entry.modified_at)),
+                    ))
+                    .child(inspector_field("Path", entry.path.clone()))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(space::XS))
+                            .flex_wrap()
+                            .when(entry.encrypted, |v| {
+                                v.child(badge("Encrypted", Tone::Accent))
+                            })
+                            .when(entry.shared, |v| v.child(badge("Shared", Tone::Warn))),
+                    )
+                    .into_element(),
+                None => view()
                     .flex_col()
                     .gap(px(space::SM))
                     .child(
@@ -844,173 +1572,73 @@ fn inspector_pane() -> impl IntoElement {
                     .child(inspector_field("Accounts", move || {
                         let n = store::settings().with(|s| s.accounts.len());
                         format!("{n} configured")
-                    })),
-            ),
-        )
+                    }))
+                    .child(
+                        text("Select a file or folder to inspect its details.")
+                            .text_size(px(type_size::MICRO))
+                            .text_color(FAINT),
+                    )
+                    .into_element(),
+            }
+        })))
+        .child(dynamic(move || {
+            let _ = files_ui().get();
+            match inspector_selection() {
+                Some(entry) => {
+                    let rename_entry = entry.clone();
+                    let trash_entry = entry.clone();
+                    let download_entry_value = entry.clone();
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .when(!entry.is_dir(), |actions| {
+                            actions.child(inspector_action(Icon::Download, "Download", move || {
+                                download_entry(download_entry_value.clone())
+                            }))
+                        })
+                        .child(inspector_action(Icon::Plus, "Rename", move || {
+                            open_rename_prompt(&rename_entry)
+                        }))
+                        .child(inspector_action(Icon::Trash, "Move to trash", move || {
+                            move_entry_to_trash(trash_entry.clone())
+                        }))
+                        .into_element()
+                }
+                None => view()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(inspector_action(Icon::Lock, "Accounts & Sync", || {
+                        navigate(Section::Settings)
+                    }))
+                    .child(inspector_action(Icon::Refresh, "Sync now", || {
+                        store::run_sync();
+                        store::okay("Sync started — see status");
+                    }))
+                    .child(inspector_action(
+                        Icon::Folder,
+                        "Open synced folder",
+                        store::open_first_folder,
+                    ))
+                    .child(inspector_action(Icon::Gallery, "Component gallery", || {
+                        navigate(Section::Gallery)
+                    }))
+                    .into_element(),
+            }
+        }))
         .child(
-            view()
-                .flex_col()
-                .gap(px(2.0))
-                .child(inspector_action(
-                    Icon::Lock,
-                    "Accounts & Sync",
-                    store::open_settings_window,
-                ))
-                .child(inspector_action(Icon::Refresh, "Sync now", || {
-                    store::run_sync();
-                    store::okay("Sync started — see status");
-                }))
-                .child(inspector_action(
-                    Icon::Folder,
-                    "Open synced folder",
-                    store::open_first_folder,
-                ))
-                .child(inspector_action(Icon::Gallery, "Component gallery", || {
-                    navigate(Section::Gallery)
-                })),
-        )
-        .child(
-            text("Select a file in Phase 3 to see details, versions, sharing and previews here.")
+            text("Select a file or folder for quick actions.")
                 .text_size(px(type_size::MICRO))
                 .text_color(FAINT),
         )
 }
 
 fn settings_screen() -> AnyElement {
-    let autostart = signal(store::settings().with_untracked(|s| s.autostart));
-    effect(move || {
-        let current = store::settings().with(|s| s.autostart);
-        if autostart.get_untracked() != current {
-            autostart.set(current);
-        }
-    });
     view()
         .flex_col()
         .flex_1()
         .h_full()
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .w_full()
-                    .max_w(px(780.0))
-                    .self_center()
-                    .px(px(space::XXL))
-                    .py(px(space::XL))
-                    .flex_col()
-                    .gap(px(space::LG))
-                    .child(card().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::MD))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(space::XS))
-                                    .child(
-                                        text("Accounts & Sync")
-                                            .text_size(px(type_size::HEADING))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG),
-                                    )
-                                    .child(
-                                        text("Sign in, choose synced folders and manage encryption in the native Accounts & Sync window.")
-                                            .text_size(px(type_size::SMALL))
-                                            .text_color(MUTED),
-                                    ),
-                            )
-                            .child(button_icon(
-                                Icon::Users,
-                                "Open Accounts & Sync",
-                                ButtonKind::Primary,
-                                false,
-                                store::open_settings_window,
-                            )),
-                    ))
-                    .child(card().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::MD))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(space::XS))
-                                    .child(
-                                        text("Start Kolimi on login")
-                                            .text_size(px(type_size::BODY))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG),
-                                    )
-                                    .child(
-                                        text("Keeps synced folders current in the background after you sign in.")
-                                            .text_size(px(type_size::SMALL))
-                                            .text_color(MUTED),
-                                    ),
-                            )
-                            .child(toggle(
-                                autostart,
-                                "Start Kolimi on login",
-                                move |enabled| match store::set_autostart_enabled(enabled) {
-                                    Ok(()) => store::okay(if enabled {
-                                        "Kolimi will start on login"
-                                    } else {
-                                        "Kolimi will not start on login"
-                                    }),
-                                    Err(err) => {
-                                        autostart.set(!enabled);
-                                        store::error(err);
-                                    }
-                                },
-                            )),
-                    ))
-                    .child(card().child(
-                        view()
-                            .flex_col()
-                            .gap(px(space::SM))
-                            .child(
-                                text("Appearance")
-                                    .text_size(px(type_size::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG),
-                            )
-                            .child(
-                                text("Kolimi follows the system light or dark appearance with adaptive native design tokens.")
-                                    .text_size(px(type_size::SMALL))
-                                    .text_color(MUTED),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(space::SM))
-                                    .child(badge("Adaptive", Tone::Accent))
-                                    .child(badge("Native Rust UI", Tone::Ok))
-                                    .child(badge("Fully native", Tone::Neutral)),
-                            ),
-                    ))
-                    .child(card().child(
-                        view()
-                            .flex_col()
-                            .gap(px(space::XS))
-                            .child(
-                                text("About")
-                                    .text_size(px(type_size::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG),
-                            )
-                            .child(
-                                text(format!(
-                                    "Kolimi Desktop {} · dev.kolimi.desktop · Native Shell (NSH)",
-                                    env!("CARGO_PKG_VERSION")
-                                ))
-                                .text_size(px(type_size::SMALL))
-                                .text_color(MUTED),
-                            ),
-                    )),
-            ),
-        )
+        .min_h(px(0.0))
+        .child(accounts::body())
         .into_element()
 }
 
@@ -1126,6 +1754,90 @@ fn status_tone(status: &crate::config::SyncStatus) -> Tone {
     }
 }
 
+fn prompt_overlay() -> impl IntoElement {
+    let state = prompt();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1100)
+        .bg(BACKDROP)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(420.0))
+                .max_w(relative(0.9))
+                .flex_col()
+                .gap(px(space::MD))
+                .p(px(space::LG))
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(
+                    text(move || state.with(|prompt| prompt.title.clone()))
+                        .text_size(px(type_size::HEADING))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FG),
+                )
+                .child(
+                    text(move || state.with(|prompt| prompt.description.clone()))
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                )
+                .child(
+                    base_input()
+                        .value(move || state.with(|prompt| prompt.value.clone()))
+                        .on_change(move |text: &str| {
+                            state.update(|prompt| prompt.value = text.to_owned());
+                        })
+                        .on_submit(move |_: &str| submit_prompt())
+                        .placeholder(move || state.with(|prompt| prompt.placeholder.clone()))
+                        .placeholder_color(move || color(FAINT))
+                        .caret_color(move || color(ACCENT))
+                        .selection_color(move || color(ACCENT).opacity(0.28))
+                        .auto_focus(true)
+                        .select_text_on_focus(true)
+                        .h(px(36.0))
+                        .px(px(11.0))
+                        .text_size(px(type_size::BODY))
+                        .text_color(FG)
+                        .bg(SURFACE)
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(BORDER_STRONG)
+                        .focus(|s| {
+                            s.border_color(ACCENT)
+                                .outline(px(2.0))
+                                .outline_color(ACCENT.opacity(0.35))
+                                .outline_offset(px(1.0))
+                        }),
+                )
+                .child(when(
+                    move || state.with(|prompt| prompt.error.is_some()),
+                    move || {
+                        notice(Tone::Danger, move || {
+                            state.with(|prompt| prompt.error.clone().unwrap_or_default())
+                        })
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(space::SM))
+                        .child(button("Cancel", ButtonKind::Ghost, false, close_prompt))
+                        .child(button(
+                            move || state.with(|prompt| prompt.confirm.clone()),
+                            ButtonKind::Primary,
+                            move || state.with(|prompt| prompt.busy),
+                            submit_prompt,
+                        )),
+                ),
+        )
+}
+
 fn palette_overlay() -> impl IntoElement {
     command_palette(
         palette_query_get,
@@ -1172,7 +1884,7 @@ fn palette_actions() -> Vec<CommandAction> {
             "Open Accounts & Sync",
             "Settings",
             "Ctrl ,",
-            store::open_settings_window,
+            || navigate(Section::Settings),
         ),
         CommandAction::new("sync.now", "Sync now", "Sync", "", || {
             store::run_sync();
@@ -1239,5 +1951,29 @@ fn handle_file_drop(event: &FileDropEvent) {
             "Queued {count} dropped file{} in the transfer tray",
             if count == 1 { "" } else { "s" }
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_names_are_validated() {
+        assert_eq!(valid_entry_name(" Docs ").unwrap(), "Docs");
+        assert!(valid_entry_name("").is_err());
+        assert!(valid_entry_name("..").is_err());
+        assert!(valid_entry_name("a/b").is_err());
+        assert!(valid_entry_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn download_names_are_sanitized() {
+        assert_eq!(sanitize_download_name(""), "download");
+        let escaped = sanitize_download_name("../../etc/passwd");
+        assert!(!escaped.contains('/'));
+        assert!(!escaped.contains('\\'));
+        assert!(!escaped.starts_with('.'));
+        assert_eq!(sanitize_download_name("report.pdf"), "report.pdf");
     }
 }

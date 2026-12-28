@@ -16,46 +16,72 @@ pub fn screen() -> impl IntoElement {
         .relative()
         .bg(BACKGROUND)
         .text_color(FG)
+        .child(view().flex_col().flex_1().child(topbar()).child(body()))
+        .child(toast::overlay())
+}
+
+/// The scrollable Accounts & Sync content, reusable inside the main Settings
+/// section and the standalone tray/settings window.
+pub fn body() -> impl IntoElement {
+    scroll().flex_1().child(
+        view()
+            .w_full()
+            .max_w(px(860.0))
+            .self_center()
+            .px(px(24.0))
+            .py(px(20.0))
+            .gap(px(16.0))
+            .flex_col()
+            .child(hero())
+            .child(summary_strip())
+            .child(sync_card())
+            .child(account_list())
+            .child(when(
+                move || store::settings().with(|s| s.accounts.is_empty()),
+                empty_state,
+            ))
+            .child(add_account_card())
+            .child(settings_card())
+            .child(appearance_card())
+            .child(about_card())
+            .child(
+                view().flex_col().items_center().p(px(10.0)).child(
+                    text("Keys stay on this device. The server never receives your passphrase.")
+                        .text_size(px(12.0))
+                        .text_color(FAINT)
+                        .text_center(),
+                ),
+            ),
+    )
+}
+
+fn appearance_card() -> impl IntoElement {
+    card()
+        .child(section_header(
+            "Appearance",
+            "Kolimi follows the system light or dark appearance with native adaptive tokens.",
+        ))
         .child(
             view()
-                .flex_col()
-                .flex_1()
-                .child(topbar())
-                .child(
-                    scroll().flex_1().child(
-                        view()
-                            .w_full()
-                            .max_w(px(860.0))
-                            .self_center()
-                            .px(px(24.0))
-                            .py(px(20.0))
-                            .gap(px(16.0))
-                            .flex_col()
-                            .child(hero())
-                            .child(sync_card())
-                            .child(account_list())
-                            .child(when(
-                                move || store::settings().with(|s| s.accounts.is_empty()),
-                                empty_state,
-                            ))
-                            .child(add_account_card())
-                            .child(settings_card())
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .items_center()
-                                    .p(px(10.0))
-                                    .child(
-                                        text("Keys stay on this device. The server never receives your passphrase.")
-                                            .text_size(px(12.0))
-                                            .text_color(FAINT)
-                                            .text_center(),
-                                    ),
-                            ),
-                    ),
-                ),
+                .flex_row()
+                .gap(px(8.0))
+                .child(badge("Adaptive light/dark", Tone::Accent))
+                .child(badge("Native Rust UI", Tone::Ok))
+                .child(badge("Fully native", Tone::Neutral)),
         )
-        .child(toast::overlay())
+}
+
+fn about_card() -> impl IntoElement {
+    card()
+        .child(section_header(
+            "About",
+            "Kolimi Desktop · dev.kolimi.desktop · Native Shell (NSH)",
+        ))
+        .child(
+            text(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                .text_size(px(type_size::SMALL))
+                .text_color(MUTED),
+        )
 }
 
 fn topbar() -> impl IntoElement {
@@ -139,6 +165,45 @@ fn hero() -> impl IntoElement {
                     .text_color(ACCENT),
                 ),
         )
+}
+
+fn summary_strip() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .flex_wrap()
+        .child(stat_chip(
+            "Accounts",
+            move || {
+                let n = store::settings().with(|s| s.accounts.len());
+                n.to_string()
+            },
+            Tone::Accent,
+        ))
+        .child(stat_chip(
+            "Synced folders",
+            move || {
+                let n: usize = store::settings()
+                    .with(|s| s.accounts.iter().map(|account| account.pairs.len()).sum());
+                n.to_string()
+            },
+            Tone::Neutral,
+        ))
+        .child(stat_chip(
+            "Encrypted folders",
+            move || {
+                let n: usize = store::settings().with(|s| {
+                    s.accounts
+                        .iter()
+                        .flat_map(|account| account.pairs.iter())
+                        .map(|pair| pair.encrypted_roots.len())
+                        .sum()
+                });
+                n.to_string()
+            },
+            Tone::Ok,
+        ))
 }
 
 fn status_detail_display(status: &SyncStatus) -> String {
@@ -1777,6 +1842,16 @@ fn add_account_card() -> impl IntoElement {
         .child(
             view()
                 .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .flex_wrap()
+                .child(badge("Password + TOTP", Tone::Accent))
+                .child(badge("App password", Tone::Neutral))
+                .child(badge("Keychain storage", Tone::Ok)),
+        )
+        .child(
+            view()
+                .flex_row()
                 .items_end()
                 .gap(px(8.0))
                 .child(field(
@@ -1804,7 +1879,7 @@ fn add_account_card() -> impl IntoElement {
                 .child(button("Sign in", ButtonKind::Primary, busy, submit)),
         )
         .child(
-            text("Background sync keeps running when the window is closed. Enter a current code if your account has two-factor authentication.")
+            text("Background sync keeps running when the window is closed. Enter a current code if your account has two-factor authentication. Passkey-only accounts can paste an app password created in the browser app.")
                 .text_size(px(12.0))
                 .text_color(MUTED),
         )

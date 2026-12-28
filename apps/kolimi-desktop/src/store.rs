@@ -14,6 +14,7 @@ use nsh_core::element::desktop::{WindowRef, current_window, set_quit_mode};
 use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
 
+use crate::api::ApiClient;
 use crate::auth::{self, SessionLogin};
 use crate::config::{
     self, Account, PairSyncInfo, Settings, SyncPair, SyncStatus, account_key, looks_offline,
@@ -859,6 +860,23 @@ pub fn apply_pause(pause: bool) {
     }
 }
 
+/// Builds an authenticated native API client for `(server, username)` using
+/// the stored revocable app password. Keychain access runs off the engine
+/// thread.
+pub async fn api_client_for(server: String, username: String) -> Result<ApiClient, String> {
+    let key = account_key(&server, &username);
+    background(async move {
+        let secrets = secrets::keyring_get(&key)
+            .ok_or_else(|| "sign in to browse files for this account".to_string())?;
+        if !secrets.signed_in() {
+            return Err("sign in to browse files for this account".to_string());
+        }
+        ApiClient::new(&server, &username, secrets.sync_password())
+    })
+    .await
+    .map_err(|error| format!("account credentials task failed: {error}"))?
+}
+
 // ---------------------------------------------------------------------------
 // Windows / account actions
 // ---------------------------------------------------------------------------
@@ -1113,6 +1131,9 @@ pub async fn sign_in(
                 }
                 Ok(())
             })?;
+            if main_server().get_untracked().is_empty() {
+                main_server().set(server.clone());
+            }
             refresh_account_meta();
             run_sync();
             Ok(false)
@@ -1160,6 +1181,18 @@ pub async fn remove_account(server: String, username: String) -> Result<(), Stri
         settings
             .accounts
             .retain(|account| !(account.server == server && account.username == username));
+        if settings
+            .accounts
+            .iter()
+            .all(|account| account.server != main_server().get_untracked())
+        {
+            let next = settings
+                .accounts
+                .first()
+                .map(|account| account.server.clone())
+                .unwrap_or_default();
+            main_server().set(next);
+        }
         Ok(())
     })?;
     refresh_account_meta();
