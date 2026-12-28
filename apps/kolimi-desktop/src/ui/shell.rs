@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use nsh_base::{alert_dialog, button as base_button, input as base_input};
+use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{self, BrowseEntry, BrowseResponse, TrashEntry};
+use crate::api::{self, BrowseEntry, BrowseResponse, PreviewData, TrashEntry};
 use crate::config::{self, relative_time};
 use crate::store;
 use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
@@ -214,6 +217,40 @@ struct FilesUiState {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FilesJob(u64);
 
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    server: String,
+    username: String,
+    path: String,
+    etag: String,
+    size: u64,
+    modified_at: i64,
+    encrypted: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum PreviewOutcome {
+    Text(String),
+    Image(String),
+    Unavailable(String),
+    Error(String),
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct PreviewUiState {
+    key: Option<PreviewKey>,
+    loading: bool,
+    outcome: Option<PreviewOutcome>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PreviewJob(u64);
+
+enum PreviewFailure {
+    Unavailable(String),
+    Error(String),
+}
+
 #[derive(Clone, Default, PartialEq)]
 struct TrashUiState {
     server: String,
@@ -258,6 +295,9 @@ pub fn navigate(next: Section) {
 
 fn set_inspector_open(open: bool) {
     global::<InspectorOpen>().set(InspectorOpen(open));
+    if !open {
+        clear_preview();
+    }
 }
 
 /// Whether the command palette is currently shown.
@@ -1784,7 +1824,279 @@ fn inspector_selection() -> Option<BrowseEntry> {
     })
 }
 
+fn preview_ui() -> Signal<PreviewUiState> {
+    global::<PreviewUiState>()
+}
+
+fn next_preview_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn preview_key_for_selection() -> Option<PreviewKey> {
+    files_ui().with(|state| {
+        if state.server.is_empty() || state.username.is_empty() {
+            return None;
+        }
+        let selected = state.selected.as_deref()?;
+        let response = state.response.as_ref()?;
+        let entry = response
+            .entries
+            .iter()
+            .find(|entry| entry.path == selected)?;
+        if entry.is_dir() {
+            return None;
+        }
+        Some(PreviewKey {
+            server: state.server.clone(),
+            username: state.username.clone(),
+            path: entry.path.clone(),
+            etag: entry.etag.clone(),
+            size: entry.size,
+            modified_at: entry.modified_at,
+            encrypted: entry.encrypted || response.encrypted,
+        })
+    })
+}
+
+fn preview_image_uri(bytes: &[u8]) -> String {
+    format!("data:image/png;base64,{}", BASE64.encode(bytes))
+}
+
+fn preview_excerpt(text: &str) -> String {
+    const MAX_LINES: usize = 80;
+    const MAX_BYTES: usize = 6000;
+    let mut excerpt = String::new();
+    let mut truncated = false;
+    for (index, line) in text.lines().enumerate() {
+        if index >= MAX_LINES || excerpt.len() >= MAX_BYTES {
+            truncated = true;
+            break;
+        }
+        if index > 0 {
+            excerpt.push('\n');
+        }
+        let remaining = MAX_BYTES - excerpt.len();
+        if line.len() > remaining {
+            let mut cut = remaining;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            excerpt.push_str(&line[..cut]);
+            truncated = true;
+            break;
+        }
+        excerpt.push_str(line);
+    }
+    if truncated {
+        excerpt.push_str("\n…");
+    }
+    excerpt
+}
+
+fn clear_preview() {
+    global::<PreviewJob>().set(PreviewJob(next_preview_job()));
+    let state = preview_ui();
+    if state.get_untracked() != PreviewUiState::default() {
+        state.set(PreviewUiState::default());
+    }
+}
+
+fn start_preview_fetch(key: PreviewKey) {
+    let job = next_preview_job();
+    global::<PreviewJob>().set(PreviewJob(job));
+    preview_ui().set(PreviewUiState {
+        key: Some(key.clone()),
+        loading: true,
+        outcome: None,
+    });
+    spawn(async move {
+        let result: Result<PreviewData, PreviewFailure> = async {
+            let client = store::api_client_for(key.server.clone(), key.username.clone())
+                .await
+                .map_err(PreviewFailure::Error)?;
+            client
+                .preview(&key.path, 512)
+                .await
+                .map_err(|error| match error {
+                    api::ApiError::Unsupported => PreviewFailure::Unavailable(
+                        "No preview is available for this file type.".to_string(),
+                    ),
+                    other => PreviewFailure::Error(other.to_string()),
+                })
+        }
+        .await;
+        if global::<PreviewJob>().get_untracked().0 != job {
+            return;
+        }
+        let outcome = match result {
+            Ok(PreviewData::Text(text)) => PreviewOutcome::Text(preview_excerpt(&text)),
+            Ok(PreviewData::Image(bytes)) => PreviewOutcome::Image(preview_image_uri(&bytes)),
+            Err(PreviewFailure::Unavailable(message)) => PreviewOutcome::Unavailable(message),
+            Err(PreviewFailure::Error(error)) => PreviewOutcome::Error(error),
+        };
+        preview_ui().set(PreviewUiState {
+            key: Some(key),
+            loading: false,
+            outcome: Some(outcome),
+        });
+    });
+}
+
+fn retry_preview() {
+    let Some(key) = preview_ui().with(|state| state.key.clone()) else {
+        return;
+    };
+    if key.encrypted {
+        preview_ui().set(PreviewUiState {
+            key: Some(key),
+            loading: false,
+            outcome: Some(PreviewOutcome::Unavailable(
+                "Encrypted files can be previewed after the E2EE unlock flow arrives.".to_string(),
+            )),
+        });
+        return;
+    }
+    start_preview_fetch(key);
+}
+
+fn sync_preview() {
+    let Some(key) = preview_key_for_selection() else {
+        if preview_ui().get_untracked() != PreviewUiState::default() {
+            clear_preview();
+        }
+        return;
+    };
+    let current = preview_ui().get_untracked();
+    if current.key.as_ref() == Some(&key) {
+        return;
+    }
+    if key.encrypted {
+        global::<PreviewJob>().set(PreviewJob(next_preview_job()));
+        preview_ui().set(PreviewUiState {
+            key: Some(key),
+            loading: false,
+            outcome: Some(PreviewOutcome::Unavailable(
+                "Encrypted files can be previewed after the E2EE unlock flow arrives.".to_string(),
+            )),
+        });
+        return;
+    }
+    start_preview_fetch(key);
+}
+
+fn preview_body(snapshot: PreviewUiState) -> AnyElement {
+    if snapshot.loading {
+        return view()
+            .w_full()
+            .h(px(112.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(radius::INSET))
+            .bg(SURFACE_2)
+            .child(
+                text("Loading preview…")
+                    .text_size(px(type_size::MICRO))
+                    .text_color(MUTED),
+            )
+            .into_element();
+    }
+    match snapshot.outcome {
+        Some(PreviewOutcome::Text(preview_text)) if preview_text.trim().is_empty() => view()
+            .w_full()
+            .p(px(space::MD))
+            .rounded(px(radius::INSET))
+            .border_1()
+            .border_color(BORDER)
+            .bg(BG_SOFT)
+            .child(
+                text("Empty file")
+                    .text_size(px(type_size::MICRO))
+                    .text_color(MUTED),
+            )
+            .into_element(),
+        Some(PreviewOutcome::Text(preview_text)) => view()
+            .w_full()
+            .max_h(px(220.0))
+            .rounded(px(radius::INSET))
+            .border_1()
+            .border_color(BORDER)
+            .bg(BG_SOFT)
+            .child(
+                scroll().max_h(px(220.0)).child(
+                    view().p(px(space::SM)).selectable(true).child(
+                        text(preview_text)
+                            .text_size(px(type_size::MICRO))
+                            .text_color(FG),
+                    ),
+                ),
+            )
+            .into_element(),
+        Some(PreviewOutcome::Image(uri)) => view()
+            .w_full()
+            .h(px(160.0))
+            .items_center()
+            .justify_center()
+            .rounded(px(radius::INSET))
+            .border_1()
+            .border_color(BORDER)
+            .bg(SURFACE_2)
+            .overflow_hidden()
+            .child(
+                image(ImageSrc::from(uri))
+                    .w_full()
+                    .h_full()
+                    .object_fit(ResizeMode::Contain),
+            )
+            .into_element(),
+        Some(PreviewOutcome::Unavailable(message)) => text(message)
+            .text_size(px(type_size::MICRO))
+            .text_color(MUTED)
+            .into_element(),
+        Some(PreviewOutcome::Error(error)) => text(format!("Preview failed: {error}"))
+            .text_size(px(type_size::MICRO))
+            .text_color(DANGER)
+            .into_element(),
+        None => view().into_element(),
+    }
+}
+
+fn preview_card() -> impl IntoElement {
+    let state = preview_ui();
+    card().p(px(space::MD)).child(
+        view()
+            .flex_col()
+            .gap(px(space::SM))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("PREVIEW")
+                            .text_size(px(type_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FAINT),
+                    )
+                    .child(when(
+                        move || {
+                            matches!(
+                                state.with(|snapshot| snapshot.outcome.clone()),
+                                Some(PreviewOutcome::Error(_))
+                            )
+                        },
+                        move || text_button("Retry", retry_preview),
+                    )),
+            )
+            .child(dynamic(move || preview_body(state.get()))),
+    )
+}
+
 fn inspector_pane() -> impl IntoElement {
+    effect(move || {
+        let _ = files_ui().get();
+        sync_preview();
+    });
     view()
         .w(px(INSPECTOR_WIDTH))
         .flex_none()
@@ -1801,79 +2113,95 @@ fn inspector_pane() -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(FAINT),
         )
-        .child(card().p(px(space::MD)).child(dynamic(move || {
-            let _ = files_ui().get();
-            match inspector_selection() {
-                Some(entry) => view()
+        .child(
+            scroll().flex_1().min_h(px(0.0)).child(
+                view()
                     .flex_col()
-                    .gap(px(space::SM))
-                    .child(
-                        text(entry.name.clone())
-                            .text_size(px(type_size::SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG)
-                            .number_of_lines(2),
-                    )
-                    .child(inspector_field(
-                        "Kind",
-                        if entry.is_dir() { "Folder" } else { "File" },
-                    ))
-                    .child(inspector_field(
-                        "Size",
-                        if entry.is_dir() {
-                            "—".to_string()
-                        } else {
-                            format_size(entry.size)
-                        },
-                    ))
-                    .child(inspector_field(
-                        "Modified",
-                        relative_time(Some(entry.modified_at)),
-                    ))
-                    .child(inspector_field("Path", entry.path.clone()))
-                    .child(
-                        view()
-                            .flex_row()
-                            .gap(px(space::XS))
-                            .flex_wrap()
-                            .when(entry.encrypted, |v| {
-                                v.child(badge("Encrypted", Tone::Accent))
-                            })
-                            .when(entry.shared, |v| v.child(badge("Shared", Tone::Warn))),
-                    )
-                    .into_element(),
-                None => view()
-                    .flex_col()
-                    .gap(px(space::SM))
-                    .child(
-                        text("Workspace")
-                            .text_size(px(type_size::SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(FG),
-                    )
-                    .child(inspector_field("Server", move || {
-                        let server = store::main_server().get();
-                        if server.is_empty() {
-                            "No server selected".to_string()
-                        } else {
-                            server
+                    .gap(px(space::MD))
+                    .child(card().p(px(space::MD)).child(dynamic(move || {
+                        let _ = files_ui().get();
+                        match inspector_selection() {
+                            Some(entry) => view()
+                                .flex_col()
+                                .gap(px(space::SM))
+                                .child(
+                                    text(entry.name.clone())
+                                        .text_size(px(type_size::SMALL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(FG)
+                                        .number_of_lines(2),
+                                )
+                                .child(inspector_field(
+                                    "Kind",
+                                    if entry.is_dir() { "Folder" } else { "File" },
+                                ))
+                                .child(inspector_field(
+                                    "Size",
+                                    if entry.is_dir() {
+                                        "—".to_string()
+                                    } else {
+                                        format_size(entry.size)
+                                    },
+                                ))
+                                .child(inspector_field(
+                                    "Modified",
+                                    relative_time(Some(entry.modified_at)),
+                                ))
+                                .child(inspector_field("Path", entry.path.clone()))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(space::XS))
+                                        .flex_wrap()
+                                        .when(entry.encrypted, |v| {
+                                            v.child(badge("Encrypted", Tone::Accent))
+                                        })
+                                        .when(entry.shared, |v| {
+                                            v.child(badge("Shared", Tone::Warn))
+                                        }),
+                                )
+                                .into_element(),
+                            None => view()
+                                .flex_col()
+                                .gap(px(space::SM))
+                                .child(
+                                    text("Workspace")
+                                        .text_size(px(type_size::SMALL))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(FG),
+                                )
+                                .child(inspector_field("Server", move || {
+                                    let server = store::main_server().get();
+                                    if server.is_empty() {
+                                        "No server selected".to_string()
+                                    } else {
+                                        server
+                                    }
+                                }))
+                                .child(inspector_field("Sync", move || {
+                                    store::current_status().title()
+                                }))
+                                .child(inspector_field("Accounts", move || {
+                                    let n = store::settings().with(|s| s.accounts.len());
+                                    format!("{n} configured")
+                                }))
+                                .child(
+                                    text("Select a file or folder to inspect its details.")
+                                        .text_size(px(type_size::MICRO))
+                                        .text_color(FAINT),
+                                )
+                                .into_element(),
                         }
-                    }))
-                    .child(inspector_field("Sync", move || {
-                        store::current_status().title()
-                    }))
-                    .child(inspector_field("Accounts", move || {
-                        let n = store::settings().with(|s| s.accounts.len());
-                        format!("{n} configured")
-                    }))
-                    .child(
-                        text("Select a file or folder to inspect its details.")
-                            .text_size(px(type_size::MICRO))
-                            .text_color(FAINT),
-                    )
-                    .into_element(),
-            }
-        })))
+                    })))
+                    .child(when(
+                        move || {
+                            let _ = files_ui().get();
+                            inspector_selection().is_some_and(|entry| !entry.is_dir())
+                        },
+                        preview_card,
+                    )),
+            ),
+        )
         .child(dynamic(move || {
             let _ = files_ui().get();
             match inspector_selection() {
@@ -2626,5 +2954,23 @@ mod tests {
         assert_eq!(upload_percent(50, 200), 25);
         assert_eq!(upload_percent(200, 200), 100);
         assert_eq!(upload_percent(300, 200), 100);
+    }
+
+    #[test]
+    fn preview_excerpt_is_bounded_and_marks_truncation() {
+        assert_eq!(preview_excerpt("hello\nworld"), "hello\nworld");
+        let long = "line\n".repeat(120);
+        let excerpt = preview_excerpt(&long);
+        assert!(excerpt.ends_with('…'));
+        assert!(excerpt.lines().count() <= 81);
+        let wide = "x".repeat(10_000);
+        let excerpt = preview_excerpt(&wide);
+        assert!(excerpt.ends_with('…'));
+        assert!(excerpt.len() <= 6100);
+    }
+
+    #[test]
+    fn preview_images_encode_as_data_uris() {
+        assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
     }
 }
