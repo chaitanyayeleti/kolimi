@@ -9,7 +9,7 @@ use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 
-use crate::api::{self, BrowseEntry, BrowseResponse};
+use crate::api::{self, BrowseEntry, BrowseResponse, TrashEntry};
 use crate::config::{self, relative_time};
 use crate::store;
 use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
@@ -119,6 +119,19 @@ struct FilesUiState {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FilesJob(u64);
+
+#[derive(Clone, Default, PartialEq)]
+struct TrashUiState {
+    server: String,
+    username: String,
+    loading: bool,
+    error: Option<String>,
+    entries: Option<Vec<TrashEntry>>,
+    busy_id: Option<i64>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TrashJob(u64);
 
 #[derive(Clone, PartialEq)]
 enum PromptAction {
@@ -652,12 +665,7 @@ fn section_screen(current: Section) -> AnyElement {
             "A lightweight activity view for recent uploads, downloads, shares and sync events.",
             "This view will be filled from real server activity once file operations land.",
         ),
-        Section::Trash => placeholder_screen(
-            Icon::Trash,
-            "Trash",
-            "Restore deleted files or remove them permanently from your server.",
-            "Trash actions arrive with the native file workspace in Phase 3.",
-        ),
+        Section::Trash => trash_screen(),
         Section::Settings => settings_screen(),
         Section::Admin => placeholder_screen(
             Icon::Admin,
@@ -1630,6 +1638,358 @@ fn inspector_pane() -> impl IntoElement {
                 .text_size(px(type_size::MICRO))
                 .text_color(FAINT),
         )
+}
+
+fn trash_ui() -> Signal<TrashUiState> {
+    global::<TrashUiState>()
+}
+
+fn next_trash_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn fetch_trash() {
+    let state = trash_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_trash_job();
+    global::<TrashJob>().set(TrashJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    spawn(async move {
+        let result = match store::api_client_for(server, username).await {
+            Ok(client) => client
+                .list_trash()
+                .await
+                .map(|page| page.entries)
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+        if global::<TrashJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        next.loading = false;
+        match result {
+            Ok(entries) => {
+                next.entries = Some(entries);
+                next.error = None;
+            }
+            Err(error) => {
+                next.entries = None;
+                next.error = Some(error);
+            }
+        }
+        state.set(next);
+    });
+}
+
+fn trash_reload() {
+    let state = trash_ui();
+    let mut current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_trash();
+}
+
+fn open_trash_account(server: String, username: String) {
+    let state = trash_ui();
+    state.set(TrashUiState {
+        server,
+        username,
+        loading: true,
+        ..Default::default()
+    });
+    fetch_trash();
+}
+
+fn restore_trash_entry(id: i64, name: String) {
+    let state = trash_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() || current.busy_id.is_some() {
+        return;
+    }
+    state.update(|state| state.busy_id = Some(id));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(server, username).await?;
+            client
+                .restore_trash(id)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        trash_ui().update(|state| state.busy_id = None);
+        match result {
+            Ok(()) => {
+                store::okay(format!("Restored {name}"));
+                trash_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn purge_trash_entry(id: i64, name: String) {
+    let state = trash_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() || current.busy_id.is_some() {
+        return;
+    }
+    let server = current.server.clone();
+    let username = current.username.clone();
+    let answer = alert_dialog()
+        .title(format!("Delete “{name}” forever?"))
+        .description("This cannot be undone.")
+        .cancel("cancel", "Cancel")
+        .destructive("delete", "Delete forever")
+        .show();
+    spawn(async move {
+        if !answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("delete"))
+        {
+            return;
+        }
+        trash_ui().update(|state| state.busy_id = Some(id));
+        let result = async {
+            let client = store::api_client_for(server, username).await?;
+            client
+                .purge_trash(id)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        trash_ui().update(|state| state.busy_id = None);
+        match result {
+            Ok(()) => {
+                store::okay(format!("Deleted {name} forever"));
+                trash_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn trash_row(entry: ReadSignal<TrashEntry>) -> AnyElement {
+    let item = entry.get_untracked();
+    let id = item.id;
+    let name = item.name.clone();
+    let restore_name = name.clone();
+    let purge_name = name.clone();
+    let is_dir = item.is_dir();
+    let glyph = if is_dir { Icon::Folder } else { Icon::File };
+    let meta = if is_dir {
+        format!(
+            "Folder · {}",
+            item.original_path.as_deref().unwrap_or("unknown location")
+        )
+    } else {
+        format!(
+            "{} · {}",
+            format_size(item.size),
+            item.original_path.as_deref().unwrap_or("unknown location")
+        )
+    };
+    let busy = move || trash_ui().with(|state| state.busy_id == Some(id));
+    card()
+        .p(px(space::MD))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::MD))
+                .child(icon(glyph, 18.0).text_color(MUTED))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(name)
+                                .text_size(px(type_size::BODY))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(FG)
+                                .number_of_lines(1),
+                        )
+                        .child(
+                            text(meta)
+                                .text_size(px(type_size::SMALL))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        ),
+                )
+                .child(button_icon(
+                    Icon::Refresh,
+                    "Restore",
+                    ButtonKind::Secondary,
+                    busy,
+                    move || restore_trash_entry(id, restore_name.clone()),
+                ))
+                .child(button_icon(
+                    Icon::Trash,
+                    "Delete forever",
+                    ButtonKind::Danger,
+                    busy,
+                    move || purge_trash_entry(id, purge_name.clone()),
+                )),
+        )
+        .into_element()
+}
+
+fn trash_content() -> AnyElement {
+    let state = trash_ui();
+    let snapshot = state.get();
+    if snapshot.loading && snapshot.entries.is_none() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(
+                view()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(skeleton(240.0, 14.0))
+                    .child(skeleton(320.0, 12.0))
+                    .child(
+                        text("Loading trash…")
+                            .text_size(px(type_size::SMALL))
+                            .text_color(MUTED),
+                    ),
+            )
+            .into_element();
+    }
+    if let Some(error) = snapshot.error.clone() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Alert,
+                "Could not load trash",
+                error,
+                Some(button_icon(
+                    Icon::Refresh,
+                    "Try again",
+                    ButtonKind::Primary,
+                    false,
+                    trash_reload,
+                )),
+            )))
+            .into_element();
+    }
+    let entries = snapshot.entries.unwrap_or_default();
+    if entries.is_empty() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Trash,
+                "Trash is empty",
+                "Deleted files and folders will appear here, ready to restore.",
+                None::<AnyElement>,
+            )))
+            .into_element();
+    }
+    scroll()
+        .flex_1()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(860.0))
+                .self_center()
+                .px(px(space::XXL))
+                .py(px(space::XL))
+                .flex_col()
+                .gap(px(space::SM))
+                .child(each(
+                    move || trash_ui().with(|state| state.entries.clone().unwrap_or_default()),
+                    |entry| entry.id,
+                    |entry, _| trash_row(entry),
+                )),
+        )
+        .into_element()
+}
+
+fn trash_screen() -> AnyElement {
+    let state = trash_ui();
+    effect(move || match current_files_account() {
+        Some((server, username)) => {
+            let snapshot = state.get();
+            if snapshot.server != server || snapshot.username != username {
+                open_trash_account(server, username);
+            } else if !snapshot.loading && snapshot.entries.is_none() && snapshot.error.is_none() {
+                trash_reload();
+            }
+        }
+        None => {
+            if state.get_untracked() != TrashUiState::default() {
+                state.set(TrashUiState::default());
+            }
+        }
+    });
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(
+            view()
+                .h(px(46.0))
+                .px(px(space::LG))
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .border_b_1()
+                .border_b_color(BORDER)
+                .bg(BACKGROUND)
+                .child(icon(Icon::Trash, 16.0).text_color(MUTED))
+                .child(
+                    text("Deleted items")
+                        .text_size(px(type_size::SMALL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FG),
+                )
+                .child(
+                    text("Items here can be restored or permanently deleted.")
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                )
+                .child(view().flex_1())
+                .child(icon_button(
+                    Icon::Refresh,
+                    "Refresh trash",
+                    ButtonKind::Ghost,
+                    false,
+                    trash_reload,
+                )),
+        )
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(dynamic(trash_content)),
+        )
+        .into_element()
 }
 
 fn settings_screen() -> AnyElement {

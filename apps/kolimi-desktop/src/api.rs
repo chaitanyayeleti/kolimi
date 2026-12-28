@@ -131,6 +131,38 @@ impl BrowseEntry {
     }
 }
 
+/// One page from `GET /api/trash`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct TrashResponse {
+    #[serde(default)]
+    pub entries: Vec<TrashEntry>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// One recoverable deleted item.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct TrashEntry {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub original_path: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+impl TrashEntry {
+    pub fn is_dir(&self) -> bool {
+        self.kind == "dir"
+    }
+}
+
 /// An authenticated native API client for one account.
 #[derive(Clone)]
 pub struct ApiClient {
@@ -322,6 +354,24 @@ impl ApiClient {
             .map(|bytes| bytes.to_vec())
             .map_err(|error| ApiError::Network(error.to_string()))
     }
+
+    /// Lists recoverable deleted items from `GET /api/trash`.
+    pub async fn list_trash(&self) -> Result<TrashResponse, ApiError> {
+        self.get_json("/api/trash").await
+    }
+
+    /// Restores one trashed item.
+    pub async fn restore_trash(&self, id: i64) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .post_json(&format!("/api/trash/{id}/restore"), &serde_json::json!({}))
+            .await?;
+        Ok(())
+    }
+
+    /// Permanently deletes one trashed item.
+    pub async fn purge_trash(&self, id: i64) -> Result<(), ApiError> {
+        self.delete(&format!("/api/trash/{id}")).await
+    }
 }
 
 /// Joins a server folder path and one file/folder name.
@@ -421,6 +471,23 @@ mod tests {
         assert_eq!(join_remote_path("/", "Docs"), "/Docs");
         assert_eq!(join_remote_path("/Docs", "Notes.md"), "/Docs/Notes.md");
         assert_eq!(join_remote_path("/Docs/", "Sub"), "/Docs/Sub");
+    }
+
+    #[tokio::test]
+    async fn trash_response_decodes_entries() {
+        let server = stub_server(
+            "200 OK",
+            r#"{"entries":[{"id":7,"name":"old.txt","original_path":"/Docs/old.txt","kind":"file","size":42}],"has_more":false,"next_cursor":null}"#,
+        );
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let page = client.list_trash().await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].id, 7);
+        assert_eq!(
+            page.entries[0].original_path.as_deref(),
+            Some("/Docs/old.txt")
+        );
+        assert!(!page.entries[0].is_dir());
     }
 
     #[tokio::test]
