@@ -43,28 +43,35 @@ impl PartialEq for CommandAction {
     }
 }
 
+/// The commands matching `query`, in their original order.
+pub fn matching_actions(actions: &[CommandAction], query: &str) -> Vec<CommandAction> {
+    let needle = query.trim().to_lowercase();
+    actions
+        .iter()
+        .filter(|action| {
+            needle.is_empty()
+                || action.label.to_lowercase().contains(&needle)
+                || action.group.to_lowercase().contains(&needle)
+                || action.id.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect()
+}
+
 /// A native modal command palette. The palette owns filtering and keyboard
-/// focus of its search field; Escape is bound by the shell.
+/// focus of its search field; arrow keys, Enter and Escape are bound by the
+/// shell while it is open.
 pub fn command_palette(
     query_get: impl Fn() -> String + Copy + 'static,
     query_set: impl Fn(String) + Copy + 'static,
+    highlight_get: impl Fn() -> usize + Copy + 'static,
     actions: Vec<CommandAction>,
     dismiss: impl Fn() + 'static,
 ) -> impl IntoElement {
     let actions_for_list = actions.clone();
-    let filtered = move || {
-        let needle = query_get().trim().to_lowercase();
-        actions_for_list
-            .iter()
-            .filter(|action| {
-                needle.is_empty()
-                    || action.label.to_lowercase().contains(&needle)
-                    || action.group.to_lowercase().contains(&needle)
-                    || action.id.to_lowercase().contains(&needle)
-            })
-            .cloned()
-            .collect::<Vec<_>>()
-    };
+    let filtered = move || matching_actions(&actions_for_list, &query_get());
+    let dismiss: Rc<dyn Fn()> = Rc::new(dismiss);
+    let dismiss_for_rows = dismiss.clone();
     view()
         .absolute()
         .inset(px(0.0))
@@ -116,12 +123,16 @@ pub fn command_palette(
                         .child(view().flex_col().p(px(6.0)).child(each(
                             filtered,
                             |action| action.id,
-                            |action, _| {
+                            move |action, index| {
                                 let action = action.get_untracked();
                                 let run = action.run.clone();
+                                let dismiss = dismiss_for_rows.clone();
                                 base_button()
                                     .accessibility_label(action.label)
-                                    .on_press(move || (run)())
+                                    .on_press(move || {
+                                        dismiss();
+                                        (run)();
+                                    })
                                     .h(px(38.0))
                                     .w_full()
                                     .px(px(10.0))
@@ -129,6 +140,13 @@ pub fn command_palette(
                                     .items_center()
                                     .gap(px(space::SM))
                                     .rounded(px(radius::CONTROL))
+                                    .bg(move || {
+                                        if highlight_get() == index.get() {
+                                            ACCENT_SOFT
+                                        } else {
+                                            SURFACE
+                                        }
+                                    })
                                     .hover(|s| s.bg(SURFACE_2))
                                     .focus_visible(|s| {
                                         s.outline(px(2.0))
@@ -170,7 +188,10 @@ pub fn command_palette(
                         .child(
                             base_button()
                                 .accessibility_label("Close command palette")
-                                .on_press(dismiss)
+                                .on_press({
+                                    let dismiss = dismiss.clone();
+                                    move || dismiss()
+                                })
                                 .h(px(26.0))
                                 .px(px(8.0))
                                 .flex_row()

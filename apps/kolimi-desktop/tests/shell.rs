@@ -57,13 +57,12 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.wait_for("Virtualized file list")?;
     app.wait_for("10,000 rows rendered natively; only visible cells exist and are recycled.")?;
 
-    // Command palette opens, filters and navigates.
+    // Command palette opens, filters, supports keyboard selection and navigates.
     app.press("Open command palette")?;
     app.wait_for("Search files, actions and settings…")?;
     app.type_text("text:Search files, actions and settings…", "Trash")?;
     app.wait_for("Go to Trash")?;
-    app.press("label:Go to Trash")?;
-    app.wait_for("Trash")?;
+    app.press_key("enter")?;
     app.wait_for("Restore deleted files or remove them permanently from your server.")?;
     app.press_key("mod+k")?;
     app.wait_for("Search files, actions and settings…")?;
@@ -72,5 +71,10 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
         "text:Search files, actions and settings…",
         std::time::Duration::from_secs(5),
     )?;
+    app.press_key("mod+k")?;
+    app.wait_for("Search files, actions and settings…")?;
+    app.press_key("down")?;
+    app.press_key("enter")?;
+    app.wait_for("Shared with you")?;
     Ok(())
 }

@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nsh_base::button as base_button;
 use nsh_core::element::desktop::{Window, window as app_window};
+use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 
 use crate::store;
 use crate::ui::gallery;
 use crate::ui::kit::file::{inspector_action, inspector_field, upload_item};
-use crate::ui::kit::overlay::{CommandAction, command_palette};
+use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
 
@@ -72,6 +73,9 @@ struct ActiveSection(Section);
 struct PaletteQuery(String);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PaletteHighlight(usize);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PaletteOpen(bool);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +124,7 @@ pub fn palette_is_open() -> bool {
 /// Opens the command palette with a fresh query.
 pub fn open_palette() {
     global::<PaletteQuery>().set(PaletteQuery(String::new()));
+    global::<PaletteHighlight>().set(PaletteHighlight(0));
     global::<PaletteOpen>().set(PaletteOpen(true));
 }
 
@@ -127,6 +132,7 @@ pub fn open_palette() {
 pub fn close_palette() {
     global::<PaletteOpen>().set(PaletteOpen(false));
     global::<PaletteQuery>().set(PaletteQuery(String::new()));
+    global::<PaletteHighlight>().set(PaletteHighlight(0));
 }
 
 fn palette_query_get() -> String {
@@ -135,6 +141,34 @@ fn palette_query_get() -> String {
 
 fn palette_query_set(text: String) {
     global::<PaletteQuery>().set(PaletteQuery(text));
+    global::<PaletteHighlight>().set(PaletteHighlight(0));
+}
+
+fn palette_highlight_get() -> usize {
+    global::<PaletteHighlight>().get().0
+}
+
+fn palette_move(delta: isize) {
+    let actions = palette_actions();
+    let count = matching_actions(&actions, &palette_query_get()).len();
+    if count == 0 {
+        return;
+    }
+    let current = global::<PaletteHighlight>().get_untracked().0 as isize;
+    let next = (current + delta).rem_euclid(count as isize) as usize;
+    global::<PaletteHighlight>().set(PaletteHighlight(next));
+}
+
+fn palette_activate() {
+    let actions = palette_actions();
+    let matches = matching_actions(&actions, &palette_query_get());
+    let index = global::<PaletteHighlight>().get_untracked().0;
+    let Some(action) = matches.get(index).or_else(|| matches.first()) else {
+        return;
+    };
+    let run = action.run.clone();
+    close_palette();
+    (run)();
 }
 
 fn uploads() -> Signal<UploadState> {
@@ -163,19 +197,55 @@ fn remove_upload(id: u64) {
 /// Registers app-wide shortcuts for the main shell.
 pub fn install_shortcuts() {
     on_key("mod+k", |_| open_palette());
-    on_key_with(
-        "escape",
+    on_key("mod+,", |_| store::open_settings_window());
+
+    let always = KeyOptions {
+        when: nsh_core::keymap::When::Always,
+        over_focused: nsh_core::keymap::OverFocused::Always,
+        pass_through: true,
+        ..Default::default()
+    };
+    let escape = on_key_with_handle("escape", always, |_| {
+        if palette_is_open() {
+            close_palette();
+        }
+    });
+    let down = on_key_with_handle(
+        "down",
         KeyOptions {
-            when: nsh_core::keymap::When::Always,
-            ..Default::default()
+            repeat: true,
+            ..always
         },
         |_| {
             if palette_is_open() {
-                close_palette();
+                palette_move(1);
             }
         },
     );
-    on_key("mod+,", |_| store::open_settings_window());
+    let up = on_key_with_handle(
+        "up",
+        KeyOptions {
+            repeat: true,
+            ..always
+        },
+        |_| {
+            if palette_is_open() {
+                palette_move(-1);
+            }
+        },
+    );
+    let enter = on_key_with_handle("enter", always, |_| {
+        if palette_is_open() {
+            palette_activate();
+        }
+    });
+    effect(move || {
+        let pass_through = !palette_is_open();
+        escape.set_pass_through(pass_through);
+        down.set_pass_through(pass_through);
+        up.set_pass_through(pass_through);
+        enter.set_pass_through(pass_through);
+    });
 }
 
 /// The main native Kolimi window.
@@ -1060,6 +1130,7 @@ fn palette_overlay() -> impl IntoElement {
     command_palette(
         palette_query_get,
         palette_query_set,
+        palette_highlight_get,
         palette_actions(),
         close_palette,
     )
