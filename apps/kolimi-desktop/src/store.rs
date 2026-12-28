@@ -61,6 +61,13 @@ struct CloseTipShown(bool);
 #[derive(Clone, Default)]
 struct LockedTipShown(bool);
 
+/// Which account the native security window is managing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecurityTarget {
+    pub server: String,
+    pub username: String,
+}
+
 #[derive(Clone, Default)]
 struct WindowRefs(std::rc::Rc<std::cell::RefCell<WindowRefsInner>>);
 
@@ -68,6 +75,7 @@ struct WindowRefs(std::rc::Rc<std::cell::RefCell<WindowRefsInner>>);
 struct WindowRefsInner {
     main: Option<WindowRef>,
     settings: Option<WindowRef>,
+    security: Option<WindowRef>,
 }
 
 pub fn settings() -> Signal<Settings> {
@@ -127,9 +135,14 @@ bool_signal!(PausedSignal, PausedFlag, paused);
 bool_signal!(SyncingSignal, SyncingFlag, syncing);
 bool_signal!(MainOpenSignal, MainOpenFlag, main_open);
 bool_signal!(SettingsOpenSignal, SettingsOpenFlag, settings_open);
+bool_signal!(SecurityOpenSignal, SecurityOpenFlag, security_open);
 
 pub fn main_server() -> Signal<String> {
     global::<String>()
+}
+
+pub fn security_target() -> Signal<SecurityTarget> {
+    global::<SecurityTarget>()
 }
 
 pub fn account_meta() -> Signal<BTreeMap<String, AccountMeta>> {
@@ -954,6 +967,19 @@ pub fn clear_settings_window() {
     });
 }
 
+pub fn register_security_window() {
+    let window = current_window();
+    global::<WindowRefs>().with_untracked(|refs| {
+        refs.0.borrow_mut().security = Some(window);
+    });
+}
+
+pub fn clear_security_window() {
+    global::<WindowRefs>().with_untracked(|refs| {
+        refs.0.borrow_mut().security = None;
+    });
+}
+
 fn focus_main_window() -> bool {
     let window = global::<WindowRefs>().with_untracked(|refs| refs.0.borrow().main.clone());
     match window {
@@ -981,6 +1007,29 @@ pub fn open_settings_window() {
         return;
     }
     settings_open().set(true);
+}
+
+fn focus_security_window() -> bool {
+    let window = global::<WindowRefs>().with_untracked(|refs| refs.0.borrow().security.clone());
+    match window {
+        Some(window) => {
+            window.focus();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Opens the native Account Security window for `(server, username)`.
+pub fn open_security_window(server: &str, username: &str) {
+    security_target().set(SecurityTarget {
+        server: config::normalize_server(server),
+        username: username.to_string(),
+    });
+    if security_open().get_untracked() && focus_security_window() {
+        return;
+    }
+    security_open().set(true);
 }
 
 pub fn open_account_window(server: &str) -> Result<(), String> {
@@ -1083,7 +1132,7 @@ async fn sign_in_work(
             Ok(SessionLogin::MfaSetupRequired) => {
                 return Err("finish two-factor or passkey setup in the web app first".to_string());
             }
-            Ok(SessionLogin::Success(token)) => {
+            Ok(SessionLogin::Success { token, .. }) => {
                 let app_name = format!("Kolimi Desktop on {}", config::device_label());
                 let app_password = match auth::create_app_password(&server, &token, &app_name).await
                 {

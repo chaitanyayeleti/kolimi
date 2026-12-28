@@ -52,6 +52,10 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.wait_for("Shared by me")?;
     app.press("label:Trash")?;
     app.wait_for("Items here can be restored or permanently deleted.")?;
+    app.press("label:Admin")?;
+    app.wait_for("Server administration")?;
+    app.wait_for("Unlock administration")?;
+    app.wait_for("Unlock admin")?;
     app.press("label:Settings")?;
     app.wait_for("Sign in to servers and choose which local folders stay in sync.")?;
     app.wait_for("Start Kolimi on login")?;
@@ -60,6 +64,7 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.press("label:Component gallery")?;
     app.wait_for("Virtualized file list")?;
     app.wait_for("10,000 rows rendered natively; only visible cells exist and are recycled.")?;
+    app.wait_for("Show in folder")?;
 
     // Command palette opens, filters, supports keyboard selection and navigates.
     app.press("Open command palette")?;

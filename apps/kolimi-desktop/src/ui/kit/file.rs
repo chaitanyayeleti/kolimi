@@ -6,7 +6,7 @@ use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
 use crate::ui::design::*;
-use crate::ui::kit::button::{ButtonKind, icon_button};
+use crate::ui::kit::button::{ButtonKind, button_icon, icon_button};
 use crate::ui::kit::feedback::progress_bar;
 use crate::ui::kit::icon::{Icon, icon};
 
@@ -264,6 +264,89 @@ pub fn transfer_item(
                 )),
         )
         .child(progress_bar(progress))
+}
+
+/// A completed download row with native Open and Show-in-folder actions.
+pub fn download_item(
+    name: impl IntoReactive<SharedString>,
+    detail: impl IntoReactive<SharedString>,
+    on_open: impl Fn() + 'static,
+    on_reveal: impl Fn() + 'static,
+    on_close: impl Fn() + 'static,
+) -> impl IntoElement {
+    let on_open = Rc::new(on_open);
+    let on_reveal = Rc::new(on_reveal);
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(space::MD))
+        .rounded(px(radius::CONTROL))
+        .bg(SURFACE)
+        .border_1()
+        .border_color(BORDER)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .child(
+                    view()
+                        .size(px(30.0))
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(radius::SMALL))
+                        .bg(OK_SOFT)
+                        .child(icon(Icon::Check, 16.0).text_color(OK)),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(name)
+                                .text_size(px(type_size::SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(FG)
+                                .number_of_lines(1),
+                        )
+                        .child(
+                            text(detail)
+                                .text_size(px(type_size::MICRO))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        ),
+                )
+                .child(icon_button(
+                    Icon::Close,
+                    "Dismiss download",
+                    ButtonKind::Ghost,
+                    false,
+                    on_close,
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .child(button_icon(
+                    Icon::File,
+                    "Open",
+                    ButtonKind::Primary,
+                    false,
+                    move || on_open(),
+                ))
+                .child(button_icon(
+                    Icon::Folder,
+                    "Show in folder",
+                    ButtonKind::Secondary,
+                    false,
+                    move || on_reveal(),
+                )),
+        )
 }
 
 /// A detail row in the right-hand inspector pane.

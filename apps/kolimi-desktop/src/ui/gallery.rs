@@ -4,7 +4,9 @@
 use nsh_core::prelude::*;
 
 use crate::ui::design::*;
-use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, transfer_item};
+use crate::ui::kit::file::{
+    download_item, file_row, file_tile, inspector_action, inspector_field, transfer_item,
+};
 use crate::ui::kit::prelude::*;
 use crate::ui::shell;
 
@@ -355,15 +357,27 @@ fn files_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl 
                     )
                 })),
         )
-        .child(view().flex_col().gap(px(space::SM)).child(transfer_item(
-            Icon::Upload,
-            "Mountain.jpg",
-            "2.4 of 4.8 MB · 52%",
-            52.0,
-            false,
-            || {},
-            || {},
-        )))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(transfer_item(
+                    Icon::Upload,
+                    "Mountain.jpg",
+                    "2.4 of 4.8 MB · 52%",
+                    52.0,
+                    false,
+                    || {},
+                    || {},
+                ))
+                .child(download_item(
+                    "Q4-report.pdf",
+                    "Saved to Downloads/Q4-report.pdf",
+                    || {},
+                    || {},
+                    || {},
+                )),
+        )
         .child(
             text(move || {
                 if view_mode.get() == "grid" {
