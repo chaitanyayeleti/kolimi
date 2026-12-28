@@ -19,6 +19,7 @@ fn main() -> impl std::process::Termination {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "dev.kolimi.desktop".to_owned(),
             size: (1100, 720),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             single_instance: true,
             ..Default::default()
         },
