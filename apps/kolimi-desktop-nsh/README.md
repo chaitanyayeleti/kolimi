@@ -25,9 +25,10 @@ app id (`dev.kolimi.desktop.nsh`) so it can run beside the Tauri client.
   Tauri client's auto-approve, account-state propagation, conflict/locked/
   offline handling and notifications. Downloads go to `~/Downloads`.
 - E2EE passphrases and app passwords stay in the OS keychain (with the same
-  session-keyring / `0600` fallback as the Tauri client). The remote server
-  origin never receives local folder paths: the injected status object strips
-  `pairs`.
+  session-keyring / `0600` fallback as the Tauri client). Startup does not
+  block on the keychain: account status probes run in the background. The
+  remote server origin never receives local folder paths: the injected status
+  object strips `pairs`.
 - `nsh.json` declares the minimum capabilities the app uses (`windows`,
   `notifications`, `application`) and restricts the main web view to the
   configured server's exact origin via `webview.runtimeOrigin` +
