@@ -91,9 +91,9 @@ cargo vet --locked
 - Desktop: pure-Rust Native Shell (NSH) app in `apps/kolimi-desktop`.
   It has its own `Cargo.lock`; check it with
   `cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml`.
-  Build/test/lint from that directory with `nsh check`, `nsh test`,
-  `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` using
-  `nsh` 0.11.1. The app is fully native Rust with no WebView: design tokens
+  Build/test/lint from that directory with `nsh check`, `cargo test --locked`,
+  `cargo clippy --locked --all-targets -- -D warnings` and `cargo fmt --check`
+  using `nsh` 0.11.1. The app is fully native Rust with no WebView: design tokens
   live in `src/ui/design.rs`, the component kit in `src/ui/kit/`, the main
   shell in `src/ui/shell.rs`, the component gallery in `src/ui/gallery.rs`
   and Accounts & Sync in `src/ui/accounts.rs`. Package with

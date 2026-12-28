@@ -60,9 +60,10 @@ browser client.
 ```sh
 # from apps/kolimi-desktop
 nsh check
-nsh test          # cargo tests (unit + headless UI; no TSX tests)
-cargo clippy --all-targets -- -D warnings
-nsh run           # native window, tray and sync loop
+cargo test --locked   # unit + headless UI tests (no TSX entry)
+cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all --check
+nsh run               # native window, tray and sync loop
 ```
 
 Use a throwaway config while developing so the app does not touch your real

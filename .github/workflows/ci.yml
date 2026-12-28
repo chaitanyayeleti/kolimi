@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 # A newer push supersedes the previous run instead of both burning runners.
@@ -301,7 +302,7 @@ jobs:
         working-directory: apps/kolimi-desktop
         run: |
           nsh check
-          nsh test
+          cargo test --locked
 
   desktop:
     name: desktop (${{ matrix.name }})
@@ -335,10 +336,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev clang xvfb xauth desktop-file-utils appstream dbus x11-utils
-      - name: Install Inno Setup
-        if: runner.os == 'Windows'
-        run: choco install innosetup --no-progress -y
+          sudo apt-get install -y libgtk-4-dev clang
       - name: Check the desktop lockfile is current
         shell: bash
         run: cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml --format-version 1 > /dev/null
@@ -355,11 +353,58 @@ jobs:
         run: |
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
-      - name: Check and test (cargo + NSH headless)
+      - name: NSH manifest check
+        if: runner.os == 'Linux'
         working-directory: apps/kolimi-desktop
+        run: nsh check
+      - name: Cargo tests (headless UI)
+        working-directory: apps/kolimi-desktop
+        run: cargo test --locked
+
+  # Packaging builds release runners (fat LTO) and installers; run it on main,
+  # on workflow_dispatch, or on a PR explicitly labelled desktop-package so
+  # ordinary desktop PRs get fast compile/test feedback.
+  desktop-package:
+    name: desktop package (${{ matrix.name }})
+    needs: changes
+    if: |
+      (needs.changes.outputs.desktop_app == 'true' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'desktop-package')))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+          - name: Windows
+            os: windows-latest
+          - name: macOS
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/kolimi-desktop
+          key: desktop-package-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.1"
+      - name: Install Linux NSH dependencies
+        if: runner.os == 'Linux'
         run: |
-          nsh check
-          nsh test
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev clang xvfb xauth desktop-file-utils appstream dbus x11-utils
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup --no-progress -y
+      - name: Check the desktop lockfile is current
+        shell: bash
+        run: cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml --format-version 1 > /dev/null
       - name: Install appimagetool
         if: runner.os == 'Linux'
         run: |
