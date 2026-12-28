@@ -8,8 +8,10 @@ use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 
+use crate::api::{BrowseEntry, BrowseResponse};
+use crate::config::relative_time;
 use crate::store;
-use crate::ui::kit::file::{inspector_action, inspector_field, upload_item};
+use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
@@ -100,6 +102,22 @@ struct UploadEntry {
     detail: String,
     progress: f32,
 }
+
+#[derive(Clone, Default, PartialEq)]
+struct FilesUiState {
+    server: String,
+    username: String,
+    path: String,
+    loading: bool,
+    error: Option<String>,
+    response: Option<BrowseResponse>,
+    history: Vec<String>,
+    history_index: usize,
+    selected: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct FilesJob(u64);
 
 /// The active main-window section.
 pub fn section() -> Section {
@@ -669,6 +687,377 @@ fn placeholder_screen(
         .into_element()
 }
 
+fn files_ui() -> Signal<FilesUiState> {
+    global::<FilesUiState>()
+}
+
+fn next_files_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn current_files_account() -> Option<(String, String)> {
+    let server = store::main_server().get();
+    store::settings().with(|settings| {
+        settings
+            .accounts
+            .iter()
+            .find(|account| account.server == server)
+            .or_else(|| settings.accounts.first())
+            .map(|account| (account.server.clone(), account.username.clone()))
+    })
+}
+
+fn fetch_files() {
+    let state = files_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_files_job();
+    global::<FilesJob>().set(FilesJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    let path = current.path.clone();
+    spawn(async move {
+        let result = match store::api_client_for(server, username).await {
+            Ok(client) => client
+                .browse(&path)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+        if global::<FilesJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        next.loading = false;
+        match result {
+            Ok(response) => {
+                next.path = response.path.clone();
+                next.response = Some(response);
+                next.error = None;
+            }
+            Err(error) => {
+                next.response = None;
+                next.error = Some(error);
+            }
+        }
+        state.set(next);
+    });
+}
+
+fn files_reload() {
+    let state = files_ui();
+    let mut current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_files();
+}
+
+fn open_files_account(server: String, username: String) {
+    let state = files_ui();
+    state.set(FilesUiState {
+        server,
+        username,
+        path: "/".to_string(),
+        loading: true,
+        history: vec!["/".to_string()],
+        history_index: 0,
+        ..Default::default()
+    });
+    fetch_files();
+}
+
+fn load_files_path(path: String, record_history: bool) {
+    let state = files_ui();
+    let mut current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    if record_history {
+        current.history.truncate(current.history_index + 1);
+        if current.history.last().map(String::as_str) != Some(path.as_str()) {
+            current.history.push(path.clone());
+            current.history_index = current.history.len() - 1;
+        }
+    }
+    current.path = path;
+    current.selected = None;
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_files();
+}
+
+fn resume_files_history(index: usize) {
+    let state = files_ui();
+    let mut current = state.get_untracked();
+    let Some(path) = current.history.get(index).cloned() else {
+        return;
+    };
+    current.history_index = index;
+    current.path = path;
+    current.selected = None;
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_files();
+}
+
+fn files_back() {
+    let current = files_ui().get_untracked();
+    if current.history_index > 0 {
+        resume_files_history(current.history_index - 1);
+    }
+}
+
+fn files_forward() {
+    let current = files_ui().get_untracked();
+    if current.history_index + 1 < current.history.len() {
+        resume_files_history(current.history_index + 1);
+    }
+}
+
+fn parent_path(path: &str) -> String {
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_string();
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, _)) if !parent.is_empty() => format!("/{parent}"),
+        _ => "/".to_string(),
+    }
+}
+
+fn files_up() {
+    let current = files_ui().get_untracked();
+    if current.path == "/" || current.path.is_empty() {
+        return;
+    }
+    load_files_path(parent_path(&current.path), true);
+}
+
+fn files_crumbs(path: &str) -> Vec<String> {
+    let mut parts = vec!["My files".to_string()];
+    if path != "/" && !path.is_empty() {
+        for segment in path.trim_matches('/').split('/') {
+            if !segment.is_empty() {
+                parts.push(segment.to_string());
+            }
+        }
+    }
+    parts
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let size = bytes as f64;
+    if size < KB {
+        format!("{bytes} B")
+    } else if size < MB {
+        format!("{:.1} KB", size / KB)
+    } else if size < GB {
+        format!("{:.1} MB", size / MB)
+    } else {
+        format!("{:.1} GB", size / GB)
+    }
+}
+
+fn entry_meta(entry: &BrowseEntry) -> String {
+    let mut parts = Vec::new();
+    if entry.is_dir() {
+        parts.push("Folder".to_string());
+    } else {
+        parts.push(format_size(entry.size));
+    }
+    if entry.shared {
+        parts.push("Shared".to_string());
+    }
+    if entry.encrypted {
+        parts.push("Encrypted".to_string());
+    }
+    if entry.modified_at > 0 {
+        parts.push(relative_time(Some(entry.modified_at)));
+    }
+    parts.join(" · ")
+}
+
+fn files_entry_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
+    let initial = entry.get_untracked();
+    let path = initial.path.clone();
+    let is_dir = initial.is_dir();
+    let glyph = if is_dir { Icon::Folder } else { Icon::File };
+    let selected_path = path.clone();
+    let press_path = path;
+    file_row(
+        glyph,
+        move || entry.get().name,
+        move || entry_meta(&entry.get()),
+        move || files_ui().with(|state| state.selected.as_deref() == Some(selected_path.as_str())),
+        move || {
+            if is_dir {
+                load_files_path(press_path.clone(), true);
+            } else {
+                files_ui().update(|state| state.selected = Some(press_path.clone()));
+            }
+        },
+    )
+    .into_element()
+}
+
+fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
+    let initial = entry.get_untracked();
+    let path = initial.path.clone();
+    let is_dir = initial.is_dir();
+    let glyph = if is_dir { Icon::Folder } else { Icon::File };
+    let selected_path = path.clone();
+    let press_path = path;
+    file_tile(
+        glyph,
+        move || entry.get().name,
+        move || entry_meta(&entry.get()),
+        move || files_ui().with(|state| state.selected.as_deref() == Some(selected_path.as_str())),
+        move || {
+            if is_dir {
+                load_files_path(press_path.clone(), true);
+            } else {
+                files_ui().update(|state| state.selected = Some(press_path.clone()));
+            }
+        },
+    )
+    .into_element()
+}
+
+fn files_list() -> AnyElement {
+    scroll()
+        .flex_1()
+        .child(view().flex_col().gap(px(2.0)).p(px(space::SM)).child(each(
+            move || {
+                files_ui().with(|state| {
+                    state
+                        .response
+                        .as_ref()
+                        .map(|response| response.entries.clone())
+                        .unwrap_or_default()
+                })
+            },
+            |entry| entry.path.clone(),
+            |entry, _| files_entry_row(entry),
+        )))
+        .into_element()
+}
+
+fn files_grid() -> AnyElement {
+    scroll()
+        .flex_1()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(space::SM))
+                .p(px(space::MD))
+                .child(each(
+                    move || {
+                        files_ui().with(|state| {
+                            state
+                                .response
+                                .as_ref()
+                                .map(|response| response.entries.clone())
+                                .unwrap_or_default()
+                        })
+                    },
+                    |entry| entry.path.clone(),
+                    |entry, _| files_entry_tile(entry),
+                )),
+        )
+        .into_element()
+}
+
+fn files_loading() -> AnyElement {
+    view()
+        .flex_1()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .p(px(space::XXL))
+        .child(
+            view()
+                .flex_col()
+                .items_center()
+                .gap(px(space::SM))
+                .child(skeleton(240.0, 14.0))
+                .child(skeleton(320.0, 12.0))
+                .child(skeleton(200.0, 12.0))
+                .child(
+                    text("Loading folder…")
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                ),
+        )
+        .into_element()
+}
+
+fn files_content(mode: Signal<&'static str>) -> AnyElement {
+    let state = files_ui();
+    let snapshot = state.get();
+    if snapshot.loading && snapshot.response.is_none() {
+        return files_loading();
+    }
+    if let Some(error) = snapshot.error.clone() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Alert,
+                "Could not load this folder",
+                error,
+                Some(button_icon(
+                    Icon::Refresh,
+                    "Try again",
+                    ButtonKind::Primary,
+                    false,
+                    files_reload,
+                )),
+            )))
+            .into_element();
+    }
+    let Some(response) = snapshot.response else {
+        return files_loading();
+    };
+    if response.entries.is_empty() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Folder,
+                "This folder is empty",
+                "Files and folders from your server will appear here.",
+                None::<AnyElement>,
+            )))
+            .into_element();
+    }
+    dynamic(move || {
+        if mode.get() == "list" {
+            files_list()
+        } else {
+            files_grid()
+        }
+    })
+}
+
 fn files_screen() -> AnyElement {
     view()
         .flex_col()
@@ -707,6 +1096,22 @@ fn files_screen() -> AnyElement {
 
 fn files_workspace() -> impl IntoElement {
     let mode = signal("list");
+    let state = files_ui();
+    effect(move || match current_files_account() {
+        Some((server, username)) => {
+            let snapshot = state.get();
+            if snapshot.server != server || snapshot.username != username {
+                open_files_account(server, username);
+            } else if !snapshot.loading && snapshot.response.is_none() && snapshot.error.is_none() {
+                files_reload();
+            }
+        }
+        None => {
+            if state.get_untracked() != FilesUiState::default() {
+                state.set(FilesUiState::default());
+            }
+        }
+    });
     view()
         .flex_row()
         .flex_1()
@@ -732,28 +1137,44 @@ fn files_workspace() -> impl IntoElement {
                             Icon::ArrowLeft,
                             "Back",
                             ButtonKind::Ghost,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.history.is_empty() || state.history_index == 0
+                            },
+                            files_back,
                         ))
                         .child(icon_button(
                             Icon::ArrowRight,
                             "Forward",
                             ButtonKind::Ghost,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.history_index + 1 >= state.history.len()
+                            },
+                            files_forward,
                         ))
                         .child(icon_button(
                             Icon::Sync,
                             "Up one folder",
                             ButtonKind::Ghost,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.path.is_empty() || state.path == "/"
+                            },
+                            files_up,
                         ))
-                        .child(breadcrumb(&["My files"]))
+                        .child(dynamic(move || {
+                            let path = files_ui().with(|state| state.path.clone());
+                            breadcrumb_owned(files_crumbs(&path)).into_element()
+                        }))
                         .child(view().flex_1())
-                        .child(segmented(
-                            &[("list", "List"), ("grid", "Grid")],
-                            mode,
+                        .child(segmented(&[("list", "List"), ("grid", "Grid")], mode))
+                        .child(icon_button(
+                            Icon::Refresh,
+                            "Refresh folder",
+                            ButtonKind::Ghost,
+                            false,
+                            files_reload,
                         ))
                         .child(icon_button(
                             Icon::Plus,
@@ -765,41 +1186,29 @@ fn files_workspace() -> impl IntoElement {
                 )
                 .child(
                     view()
+                        .flex_col()
                         .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .p(px(space::XXL))
-                        .child(
-                            view()
-                                .w_full()
-                                .max_w(px(600.0))
-                                .flex_col()
-                                .gap(px(space::MD))
-                                .child(empty_state(
-                                    Icon::Folder,
-                                    "Native file workspace",
-                                    "The shell, transitions, file drop and component kit are ready. Phase 3 wires this view to the Kolimi files API with real folders, uploads, previews and trash.",
-                                    Some(button_icon(
-                                        Icon::Gallery,
-                                        "Open component gallery",
-                                        ButtonKind::Secondary,
-                                        false,
-                                        || navigate(Section::Gallery),
-                                    )),
-                                ))
-                                .child(
-                                    text("Tip: drop files on this window to see the native file-drop path stage them in the transfer tray.")
-                                        .text_size(px(type_size::SMALL))
-                                        .text_color(FAINT)
-                                        .text_center(),
-                                ),
-                        ),
+                        .min_h(px(0.0))
+                        .child(dynamic(move || files_content(mode))),
                 ),
         )
         .child(when(
             move || global::<InspectorOpen>().get().0,
             inspector_pane,
         ))
+}
+
+fn inspector_selection() -> Option<BrowseEntry> {
+    files_ui().with(|state| {
+        let selected = state.selected.as_deref()?;
+        state
+            .response
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|entry| entry.path == selected)
+            .cloned()
+    })
 }
 
 fn inspector_pane() -> impl IntoElement {
@@ -819,9 +1228,48 @@ fn inspector_pane() -> impl IntoElement {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(FAINT),
         )
-        .child(
-            card().p(px(space::MD)).child(
-                view()
+        .child(card().p(px(space::MD)).child(dynamic(move || {
+            let _ = files_ui().get();
+            match inspector_selection() {
+                Some(entry) => view()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .child(
+                        text(entry.name.clone())
+                            .text_size(px(type_size::SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG)
+                            .number_of_lines(2),
+                    )
+                    .child(inspector_field(
+                        "Kind",
+                        if entry.is_dir() { "Folder" } else { "File" },
+                    ))
+                    .child(inspector_field(
+                        "Size",
+                        if entry.is_dir() {
+                            "—".to_string()
+                        } else {
+                            format_size(entry.size)
+                        },
+                    ))
+                    .child(inspector_field(
+                        "Modified",
+                        relative_time(Some(entry.modified_at)),
+                    ))
+                    .child(inspector_field("Path", entry.path.clone()))
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(space::XS))
+                            .flex_wrap()
+                            .when(entry.encrypted, |v| {
+                                v.child(badge("Encrypted", Tone::Accent))
+                            })
+                            .when(entry.shared, |v| v.child(badge("Shared", Tone::Warn))),
+                    )
+                    .into_element(),
+                None => view()
                     .flex_col()
                     .gap(px(space::SM))
                     .child(
@@ -844,18 +1292,22 @@ fn inspector_pane() -> impl IntoElement {
                     .child(inspector_field("Accounts", move || {
                         let n = store::settings().with(|s| s.accounts.len());
                         format!("{n} configured")
-                    })),
-            ),
-        )
+                    }))
+                    .child(
+                        text("Select a file or folder to inspect its details.")
+                            .text_size(px(type_size::MICRO))
+                            .text_color(FAINT),
+                    )
+                    .into_element(),
+            }
+        })))
         .child(
             view()
                 .flex_col()
                 .gap(px(2.0))
-                .child(inspector_action(
-                    Icon::Lock,
-                    "Accounts & Sync",
-                    store::open_settings_window,
-                ))
+                .child(inspector_action(Icon::Lock, "Accounts & Sync", || {
+                    navigate(Section::Settings)
+                }))
                 .child(inspector_action(Icon::Refresh, "Sync now", || {
                     store::run_sync();
                     store::okay("Sync started — see status");
@@ -870,7 +1322,7 @@ fn inspector_pane() -> impl IntoElement {
                 })),
         )
         .child(
-            text("Select a file in Phase 3 to see details, versions, sharing and previews here.")
+            text("Folder and file actions will be wired next.")
                 .text_size(px(type_size::MICRO))
                 .text_color(FAINT),
         )

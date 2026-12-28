@@ -8,8 +8,8 @@ use std::fmt;
 use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// A stable error surface for native API calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +82,54 @@ impl fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+/// One directory listing page from `GET /api/browse`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct BrowseResponse {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<BrowseEntry>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// One entry in a directory listing.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct BrowseEntry {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified_at: i64,
+    #[serde(default)]
+    pub etag: String,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub permission: Option<String>,
+    #[serde(default)]
+    pub encrypted: bool,
+}
+
+impl BrowseEntry {
+    pub fn is_dir(&self) -> bool {
+        self.kind == "dir"
+    }
+}
 
 /// An authenticated native API client for one account.
 #[derive(Clone)]
@@ -197,6 +245,14 @@ impl ApiClient {
         let _: serde_json::Value = self.send(Method::DELETE, path, None).await?;
         Ok(())
     }
+
+    /// Lists one directory of the account tree through `GET /api/browse`.
+    pub async fn browse(&self, path: &str) -> Result<BrowseResponse, ApiError> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        self.get_json(&format!("/api/browse?{query}")).await
+    }
 }
 
 #[cfg(test)]
@@ -205,7 +261,8 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    fn stub_server(status: &'static str, body: &'static str) -> String {
+    fn stub_server(status: &'static str, body: impl Into<String>) -> String {
+        let body = body.into();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -278,5 +335,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, ApiError::NotFound);
+    }
+
+    #[tokio::test]
+    async fn browse_deserializes_entries_and_query_paths() {
+        let body = r#"{"path":"/Docs","encrypted":false,"parent":"/","entries":[{"name":"Notes.md","path":"/Docs/Notes.md","kind":"file","size":12,"modified_at":1700000000000,"etag":"\"f1\"","shared":false,"owner":null,"permission":null,"encrypted":false},{"name":"Sub","path":"/Docs/Sub","kind":"dir","size":0,"modified_at":1700000000001,"etag":"\"d2\"","shared":false,"owner":null,"permission":null,"encrypted":true}],"has_more":false,"next_cursor":null}"#;
+        let server = stub_server("200 OK", body);
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let page = client.browse("/Docs").await.unwrap();
+        assert_eq!(page.path, "/Docs");
+        assert_eq!(page.parent.as_deref(), Some("/"));
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].name, "Notes.md");
+        assert!(!page.entries[0].is_dir());
+        assert!(page.entries[1].is_dir());
+        assert!(page.entries[1].encrypted);
     }
 }

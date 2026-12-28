@@ -41,7 +41,7 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     let mut app = Headless::start(config).map_err(|error| error.to_string())?;
     app.wait_for("Files")?;
     app.wait_for("bob @ https://kolimi.invalid")?;
-    app.wait_for("Native file workspace")?;
+    app.wait_for("My files")?;
     app.wait_for("Search or run a command…")?;
 
     // Sidebar navigation swaps native screens without any WebView.

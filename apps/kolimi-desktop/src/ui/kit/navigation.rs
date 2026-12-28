@@ -93,6 +93,36 @@ pub fn breadcrumb(parts: &[&'static str]) -> impl IntoElement {
         }))
 }
 
+/// A breadcrumb trail from owned/dynamic labels (for server paths).
+pub fn breadcrumb_owned(parts: Vec<String>) -> impl IntoElement {
+    let count = parts.len();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(space::XS))
+        .children(parts.into_iter().enumerate().map(move |(index, part)| {
+            let last = index + 1 == count;
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::XS))
+                .child(
+                    text(part)
+                        .text_size(px(type_size::SMALL))
+                        .font_weight(if last {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if last { FG } else { MUTED })
+                        .number_of_lines(1),
+                )
+                .when(!last, |v| {
+                    v.child(icon(Icon::ChevronRight, 13.0).text_color(FAINT))
+                })
+        }))
+}
+
 /// A slim status row item: icon, label, optional tone dot.
 pub fn status_pill(
     glyph: Icon,

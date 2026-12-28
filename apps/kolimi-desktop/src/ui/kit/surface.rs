@@ -56,7 +56,7 @@ pub fn section_header(title: &'static str, subtitle: &'static str) -> impl IntoE
 pub fn empty_state(
     glyph: Icon,
     title: &'static str,
-    body: &'static str,
+    body: impl IntoReactive<SharedString>,
     action: Option<impl IntoElement>,
 ) -> impl IntoElement {
     let mut root = view()

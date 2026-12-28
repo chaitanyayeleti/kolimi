@@ -14,6 +14,7 @@ use nsh_core::element::desktop::{WindowRef, current_window, set_quit_mode};
 use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
 
+use crate::api::ApiClient;
 use crate::auth::{self, SessionLogin};
 use crate::config::{
     self, Account, PairSyncInfo, Settings, SyncPair, SyncStatus, account_key, looks_offline,
@@ -857,6 +858,23 @@ pub fn apply_pause(pause: bool) {
     } else {
         run_sync();
     }
+}
+
+/// Builds an authenticated native API client for `(server, username)` using
+/// the stored revocable app password. Keychain access runs off the engine
+/// thread.
+pub async fn api_client_for(server: String, username: String) -> Result<ApiClient, String> {
+    let key = account_key(&server, &username);
+    background(async move {
+        let secrets = secrets::keyring_get(&key)
+            .ok_or_else(|| "sign in to browse files for this account".to_string())?;
+        if !secrets.signed_in() {
+            return Err("sign in to browse files for this account".to_string());
+        }
+        ApiClient::new(&server, &username, secrets.sync_password())
+    })
+    .await
+    .map_err(|error| format!("account credentials task failed: {error}"))?
 }
 
 // ---------------------------------------------------------------------------
