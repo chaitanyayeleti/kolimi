@@ -37,8 +37,6 @@ jobs:
           filters: |
             code:
               - 'crates/**'
-              - 'apps/**'
-              - 'packaging/**'
               - 'scripts/**'
               - 'browser-e2e/**'
               - 'fuzz/**'
@@ -47,7 +45,7 @@ jobs:
               - 'deny.toml'
               - 'supply-chain/**'
               - '.cargo/**'
-              - '.github/workflows/**'
+              - '.github/workflows/release.yml'
             desktop_app:
               - 'apps/kolimi-desktop/**'
               - 'packaging/aur/kolimi-desktop/**'
@@ -69,38 +67,36 @@ jobs:
               - 'browser-e2e/**'
               - 'scripts/browser-e2e-server.sh'
               - 'scripts/build-ui.sh'
-              - '.github/workflows/ci.yml'
             ui:
               - 'crates/kolimi-ui/**'
               - 'crates/kolimi-kdf/**'
               - 'crates/kolimi-server/assets/**'
               - 'crates/kolimi-server/src/ui.rs'
               - 'scripts/build-ui.sh'
-              - '.github/workflows/ci.yml'
             packaging:
-              - 'packaging/**'
+              - 'packaging/arch/**'
+              - 'packaging/deb/**'
+              - 'packaging/docker/**'
+              - 'packaging/helm/**'
+              - 'packaging/systemd/**'
               - 'scripts/install.sh'
               - '.github/workflows/release.yml'
-              - '.github/workflows/desktop-release.yml'
             perf:
               - 'crates/kolimi-chunk/**'
               - 'crates/kolimi-store/**'
               - 'crates/kolimi-vfs/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
-              - '.github/workflows/ci.yml'
             litmus:
               - 'crates/kolimi-webdav/**'
               - 'crates/kolimi-vfs/**'
               - 'scripts/litmus.sh'
-              - '.github/workflows/ci.yml'
             fuzz:
               - 'crates/kolimi-chunk/**'
               - 'crates/kolimi-crypto/**'
               - 'crates/kolimi-mls/**'
               - 'crates/kolimi-preview/**'
               - 'fuzz/**'
-              - '.github/workflows/ci.yml'
 
   docs:
     name: docs (links)
