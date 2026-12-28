@@ -391,7 +391,7 @@ pub fn relative_time(ms: Option<i64>) -> String {
         return String::new();
     };
     let seconds = (now_ms() - ms).max(0) / 1000;
-    if seconds < 45 {
+    if seconds < 60 {
         "just now".to_string()
     } else if seconds < 3600 {
         format!("{}m ago", seconds / 60)

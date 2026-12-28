@@ -14,6 +14,7 @@ use nsh_core::element::desktop::{WindowRef, current_window, set_quit_mode};
 use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
 
+use crate::activity::{self, ActivityEntry, ActivityKind, ActivityLog};
 use crate::api::ApiClient;
 use crate::auth::{self, SessionLogin};
 use crate::config::{
@@ -71,6 +72,11 @@ struct WindowRefsInner {
 
 pub fn settings() -> Signal<Settings> {
     global::<Settings>()
+}
+
+/// The local recent-activity log shown in the Recent workspace.
+pub fn activity_log() -> Signal<ActivityLog> {
+    global::<ActivityLog>()
 }
 
 pub fn status() -> Signal<SyncStatus> {
@@ -194,6 +200,7 @@ pub fn init() {
         .map(|account| account.server.clone())
         .unwrap_or_default();
     settings().set(loaded.clone());
+    activity_log().set(activity::load());
     main_server().set(first_server.clone());
     status().set(SyncStatus::default());
 
@@ -245,6 +252,43 @@ pub fn okay(text: impl Into<String>) {
 
 pub fn error(text: impl Into<String>) {
     toast(text, true);
+}
+
+/// Records one local file activity event and persists the capped log.
+pub fn record_activity(
+    kind: ActivityKind,
+    name: impl Into<String>,
+    path: impl Into<String>,
+    detail: impl Into<String>,
+    is_dir: bool,
+    server: impl Into<String>,
+    username: impl Into<String>,
+) {
+    let mut log = activity_log().get_untracked();
+    log.push(ActivityEntry {
+        id: log.next_id(),
+        kind,
+        name: name.into(),
+        path: path.into(),
+        detail: detail.into(),
+        server: server.into(),
+        username: username.into(),
+        is_dir,
+        at: config::now_ms(),
+    });
+    if let Err(error) = activity::save(&log) {
+        log::warn!("could not save activity log: {error}");
+    }
+    activity_log().set(log);
+}
+
+/// Clears the local recent-activity log.
+pub fn clear_activity() {
+    let log = ActivityLog::default();
+    if let Err(error) = activity::save(&log) {
+        log::warn!("could not clear activity log: {error}");
+    }
+    activity_log().set(log);
 }
 
 /// Shows an OS notification (best-effort).
