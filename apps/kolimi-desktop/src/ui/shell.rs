@@ -197,7 +197,7 @@ fn remove_upload(id: u64) {
 /// Registers app-wide shortcuts for the main shell.
 pub fn install_shortcuts() {
     on_key("mod+k", |_| open_palette());
-    on_key("mod+,", |_| store::open_settings_window());
+    on_key("mod+,", |_| navigate(Section::Settings));
 
     let always = KeyOptions {
         when: nsh_core::keymap::When::Always,
@@ -437,10 +437,10 @@ fn sidebar() -> impl IntoElement {
                 .gap(px(space::SM))
                 .child(button_icon(
                     Icon::Lock,
-                    "Accounts & Sync…",
+                    "Settings & Sync",
                     ButtonKind::Secondary,
                     false,
-                    store::open_settings_window,
+                    || navigate(Section::Settings),
                 ))
                 .child(
                     view()
@@ -656,7 +656,7 @@ fn placeholder_screen(
                         "Open Accounts & Sync",
                         ButtonKind::Secondary,
                         false,
-                        store::open_settings_window,
+                        || navigate(Section::Settings),
                     )),
                 ))
                 .child(
@@ -693,7 +693,7 @@ fn files_screen() -> AnyElement {
                             "Open Accounts & Sync",
                             ButtonKind::Primary,
                             false,
-                            store::open_settings_window,
+                            || navigate(Section::Settings),
                         )),
                     )))
             },
@@ -1044,7 +1044,7 @@ fn palette_actions() -> Vec<CommandAction> {
             "Open Accounts & Sync",
             "Settings",
             "Ctrl ,",
-            store::open_settings_window,
+            || navigate(Section::Settings),
         ),
         CommandAction::new("sync.now", "Sync now", "Sync", "", || {
             store::run_sync();

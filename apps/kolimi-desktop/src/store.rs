@@ -1113,6 +1113,9 @@ pub async fn sign_in(
                 }
                 Ok(())
             })?;
+            if main_server().get_untracked().is_empty() {
+                main_server().set(server.clone());
+            }
             refresh_account_meta();
             run_sync();
             Ok(false)
@@ -1160,6 +1163,18 @@ pub async fn remove_account(server: String, username: String) -> Result<(), Stri
         settings
             .accounts
             .retain(|account| !(account.server == server && account.username == username));
+        if settings
+            .accounts
+            .iter()
+            .all(|account| account.server != main_server().get_untracked())
+        {
+            let next = settings
+                .accounts
+                .first()
+                .map(|account| account.server.clone())
+                .unwrap_or_default();
+            main_server().set(next);
+        }
         Ok(())
     })?;
     refresh_account_meta();
