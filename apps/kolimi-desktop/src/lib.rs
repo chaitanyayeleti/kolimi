@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod api;
+pub mod api_session;
 pub mod assets;
 pub mod auth;
 pub mod config;
@@ -16,7 +17,7 @@ use nsh_core::element::desktop::{MenuItem, on_reopen, quit, set_tray, tray};
 use nsh_core::prelude::*;
 
 use crate::assets::{TRAY_ERROR, TRAY_IDLE, TRAY_SYNCING};
-use crate::ui::{accounts, design, shell};
+use crate::ui::{accounts, design, security, shell};
 
 /// The app's UI set (`nsh.json` `"rust"`): the shipped assets and the root.
 #[native_module("kolimi/native")]
@@ -44,6 +45,7 @@ pub fn App() -> impl IntoElement {
         .bg(design::BACKGROUND)
         .text_color(design::FG)
         .child(accounts::window())
+        .child(security::window())
         .child(shell::window())
 }
 

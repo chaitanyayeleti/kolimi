@@ -11,7 +11,7 @@ pub struct SignInResult {
 
 /// Session login outcome.
 pub enum SessionLogin {
-    Success(String),
+    Success { token: String, is_admin: bool },
     TotpRequired,
     MfaSetupRequired,
 }
@@ -75,7 +75,10 @@ pub async fn session_login(
             }
             let token = session_token(&headers)
                 .ok_or_else(|| "server did not return a session token".to_string())?;
-            Ok(SessionLogin::Success(token))
+            Ok(SessionLogin::Success {
+                token,
+                is_admin: body["is_admin"].as_bool().unwrap_or(false),
+            })
         }
         401 if body["totp_required"].as_bool() == Some(true) => Ok(SessionLogin::TotpRequired),
         401 | 403 => Err("invalid username, password, or two-factor code".to_string()),
@@ -239,7 +242,10 @@ mod tests {
             .await
             .unwrap()
         {
-            SessionLogin::Success(token) => assert_eq!(token, "feedface"),
+            SessionLogin::Success { token, is_admin } => {
+                assert_eq!(token, "feedface");
+                assert!(!is_admin);
+            }
             SessionLogin::TotpRequired => panic!("expected a session"),
             SessionLogin::MfaSetupRequired => panic!("expected a session"),
         }

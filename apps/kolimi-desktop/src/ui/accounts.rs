@@ -488,6 +488,17 @@ fn account_card(account: ReadSignal<Account>) -> AnyElement {
                             }
                         })
                     }
+                }))
+                .child(when(move || signed_in.get(), {
+                    let server = server.clone();
+                    let username = username.clone();
+                    move || {
+                        let server = server.clone();
+                        let username = username.clone();
+                        button("Security", ButtonKind::Ghost, false, move || {
+                            store::open_security_window(&server, &username);
+                        })
+                    }
                 })),
         );
 

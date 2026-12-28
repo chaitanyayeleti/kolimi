@@ -24,6 +24,8 @@ pub enum ApiError {
     Unsupported,
     Conflict,
     RateLimited,
+    ReauthRequired,
+    Rejected(String),
     Http { status: u16, message: String },
     Network(String),
     Io(String),
@@ -55,6 +57,13 @@ impl ApiError {
             });
         match status {
             StatusCode::UNAUTHORIZED => ApiError::Unauthorized,
+            StatusCode::FORBIDDEN
+                if message
+                    .to_ascii_lowercase()
+                    .contains("re-authentication required") =>
+            {
+                ApiError::ReauthRequired
+            }
             StatusCode::FORBIDDEN => ApiError::Forbidden,
             StatusCode::NOT_FOUND => ApiError::NotFound,
             StatusCode::CONFLICT => ApiError::Conflict,
@@ -80,6 +89,10 @@ impl fmt::Display for ApiError {
             ApiError::Unsupported => f.write_str("no preview is available for this file"),
             ApiError::Conflict => f.write_str("that item already exists"),
             ApiError::RateLimited => f.write_str("too many attempts — wait a minute and try again"),
+            ApiError::ReauthRequired => {
+                f.write_str("confirm your password and two-factor code to continue")
+            }
+            ApiError::Rejected(message) => f.write_str(message),
             ApiError::Http { status, message } => {
                 write!(f, "server returned HTTP {status}: {message}")
             }

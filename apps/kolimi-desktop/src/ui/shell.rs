@@ -22,11 +22,13 @@ use crate::api::{
 };
 use crate::config::{self, relative_time};
 use crate::store;
-use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, transfer_item};
+use crate::ui::kit::file::{
+    download_item, file_row, file_tile, inspector_action, inspector_field, transfer_item,
+};
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
-use crate::ui::{accounts, gallery};
+use crate::ui::{accounts, admin, gallery};
 
 /// Main navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -115,6 +117,7 @@ enum TransferStatus {
     #[default]
     Queued,
     Uploading,
+    Done,
     Failed,
     Cancelled,
 }
@@ -467,6 +470,10 @@ pub fn section() -> Section {
 
 /// Switches the main window to `next`.
 pub fn navigate(next: Section) {
+    let current = global::<ActiveSection>().get_untracked().0;
+    if current == Section::Admin && next != Section::Admin {
+        admin::lock_session();
+    }
     if next != Section::Files {
         clear_file_selection();
     }
@@ -860,6 +867,7 @@ pub fn window() -> Window {
         .open(store::main_open())
         .on_open_change(|change| {
             if !change.open {
+                admin::lock_session();
                 store::main_open().set(false);
                 store::clear_main_window();
                 store::note_main_closed();
@@ -1357,55 +1365,9 @@ fn section_screen(current: Section) -> AnyElement {
         Section::Recent => recent_screen(),
         Section::Trash => trash_screen(),
         Section::Settings => settings_screen(),
-        Section::Admin => placeholder_screen(
-            Icon::Admin,
-            "Administration",
-            "User, invite, group and audit tools for server administrators.",
-            "Admin mutations keep re-auth requirements and arrive in Phase 5.",
-        ),
+        Section::Admin => admin::screen(),
         Section::Gallery => gallery::screen().into_element(),
     }
-}
-
-fn placeholder_screen(
-    glyph: Icon,
-    title: &'static str,
-    body: &'static str,
-    note: &'static str,
-) -> AnyElement {
-    view()
-        .flex_col()
-        .flex_1()
-        .h_full()
-        .items_center()
-        .justify_center()
-        .p(px(space::XXL))
-        .child(
-            view()
-                .w_full()
-                .max_w(px(620.0))
-                .flex_col()
-                .gap(px(space::MD))
-                .child(empty_state(
-                    glyph,
-                    title,
-                    body,
-                    Some(button_icon(
-                        Icon::Key,
-                        "Open Accounts & Sync",
-                        ButtonKind::Secondary,
-                        false,
-                        || navigate(Section::Settings),
-                    )),
-                ))
-                .child(
-                    text(note)
-                        .text_size(px(type_size::SMALL))
-                        .text_color(FAINT)
-                        .text_center(),
-                ),
-        )
-        .into_element()
 }
 
 fn files_ui() -> Signal<FilesUiState> {
@@ -1788,7 +1750,7 @@ fn start_download_transfer(id: u64) {
             Cancelled,
             Message(String),
         }
-        let result: Result<String, DownloadFailure> = async {
+        let result: Result<(String, PathBuf), DownloadFailure> = async {
             background({
                 let dir = dir.clone();
                 let temp = temp.clone();
@@ -1852,10 +1814,11 @@ fn start_download_transfer(id: u64) {
                         let _ = std::fs::remove_file(&temp);
                         return Err(format!("could not save file: {error}"));
                     }
-                    Ok(destination
+                    let file_name = destination
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or(name))
+                        .unwrap_or(name);
+                    Ok((file_name, destination))
                 }
             })
             .await
@@ -1866,8 +1829,14 @@ fn start_download_transfer(id: u64) {
         .await;
         finish_transfer_cancel(id);
         match result {
-            Ok(file_name) => {
-                remove_transfer(id);
+            Ok((file_name, saved_path)) => {
+                let detail = format!("Saved to Downloads/{file_name}");
+                update_transfer(id, move |entry| {
+                    entry.status = TransferStatus::Done;
+                    entry.progress = 100.0;
+                    entry.detail = detail;
+                    entry.path = Some(saved_path);
+                });
                 store::record_activity(
                     ActivityKind::Downloaded,
                     &name,
@@ -5330,15 +5299,55 @@ fn upload_tray() -> AnyElement {
                         let item = entry.get_untracked();
                         let id = item.id;
                         let glyph = item.direction.icon();
-                        transfer_item(
-                            glyph,
-                            move || entry.get().name,
-                            move || entry.get().detail,
-                            move || entry.get().progress,
-                            move || entry.get().status.can_retry(),
-                            move || retry_transfer(id),
-                            move || close_transfer(id),
+                        when(
+                            move || {
+                                let item = entry.get();
+                                item.status == TransferStatus::Done
+                                    && item.direction == TransferDirection::Download
+                            },
+                            move || {
+                                download_item(
+                                    move || entry.get().name,
+                                    move || entry.get().detail,
+                                    move || {
+                                        let Some(path) = entry.get().path else {
+                                            return;
+                                        };
+                                        spawn(async move {
+                                            if let Err(error) = open_path(path).await {
+                                                store::error(format!(
+                                                    "Could not open file: {error}"
+                                                ));
+                                            }
+                                        });
+                                    },
+                                    move || {
+                                        let Some(path) = entry.get().path else {
+                                            return;
+                                        };
+                                        spawn(async move {
+                                            if let Err(error) = reveal_path(path).await {
+                                                store::error(format!(
+                                                    "Could not show the file: {error}"
+                                                ));
+                                            }
+                                        });
+                                    },
+                                    move || close_transfer(id),
+                                )
+                            },
                         )
+                        .otherwise(move || {
+                            transfer_item(
+                                glyph,
+                                move || entry.get().name,
+                                move || entry.get().detail,
+                                move || entry.get().progress,
+                                move || entry.get().status.can_retry(),
+                                move || retry_transfer(id),
+                                move || close_transfer(id),
+                            )
+                        })
                     },
                 )))
         },
