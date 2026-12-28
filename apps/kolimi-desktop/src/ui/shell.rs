@@ -804,6 +804,8 @@ pub fn install_shortcuts() {
     let escape = on_key_with_handle("escape", always, |_| {
         if palette_is_open() {
             close_palette();
+        } else if admin::prompt_is_open() {
+            admin::cancel_prompt();
         } else if prompt_is_open() {
             close_prompt();
         } else if share_dialog_is_open() {
@@ -848,7 +850,7 @@ pub fn install_shortcuts() {
     effect(move || {
         let palette_open = palette_is_open();
         let pass_through = !palette_open;
-        escape.set_pass_through(!(palette_open || prompt_is_open()));
+        escape.set_pass_through(!(palette_open || prompt_is_open() || admin::prompt_is_open()));
         down.set_pass_through(pass_through);
         up.set_pass_through(pass_through);
         enter.set_pass_through(pass_through);
@@ -2925,10 +2927,25 @@ fn preview_body(snapshot: PreviewUiState) -> AnyElement {
                     .object_fit(ResizeMode::Contain),
             )
             .into_element(),
-        Some(PreviewOutcome::Unavailable(message)) => text(message)
-            .text_size(px(type_size::MICRO))
-            .text_color(MUTED)
-            .into_element(),
+        Some(PreviewOutcome::Unavailable(message)) => {
+            let mut body = view().flex_col().gap(px(space::SM)).child(
+                text(message)
+                    .text_size(px(type_size::MICRO))
+                    .text_color(MUTED),
+            );
+            if let Some(entry) =
+                inspector_selection().filter(|entry| !entry.is_dir() && !entry.encrypted)
+            {
+                body = body.child(button_icon(
+                    Icon::Download,
+                    "Download to open",
+                    ButtonKind::Secondary,
+                    false,
+                    move || download_entry(entry.clone()),
+                ));
+            }
+            body.into_element()
+        }
         Some(PreviewOutcome::Error(error)) => text(format!("Preview failed: {error}"))
             .text_size(px(type_size::MICRO))
             .text_color(DANGER)

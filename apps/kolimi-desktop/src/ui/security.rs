@@ -5,7 +5,8 @@ use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::prelude::*;
 
 use crate::api_session::{
-    AppPasswordInfo, CreatedAppPassword, MeInfo, SessionClient, SessionInfo, TotpBegin, TotpStatus,
+    AppPasswordInfo, CreatedAppPassword, MeInfo, PasskeyInfo, SessionClient, SessionInfo,
+    TotpBegin, TotpStatus,
 };
 use crate::auth::{self, SessionLogin};
 use crate::config::relative_time;
@@ -29,6 +30,7 @@ struct SecurityState {
     me: Option<MeInfo>,
     sessions: Option<Vec<SessionInfo>>,
     app_passwords: Option<Vec<AppPasswordInfo>>,
+    passkeys: Option<Vec<PasskeyInfo>>,
     totp: Option<TotpStatus>,
     loading: bool,
     error: Option<String>,
@@ -306,7 +308,7 @@ async fn unlock_work(
             password_signal.set(String::new());
             code_signal.set(String::new());
             match fetch_security_data(server.clone(), token.clone()).await {
-                Ok((me, sessions, app_passwords, totp)) => {
+                Ok((me, sessions, app_passwords, passkeys, totp)) => {
                     let mut accepted = false;
                     security_state().update(|s| {
                         if s.server == server && s.username == username {
@@ -314,6 +316,7 @@ async fn unlock_work(
                             s.me = Some(me);
                             s.sessions = Some(sessions);
                             s.app_passwords = Some(app_passwords);
+                            s.passkeys = Some(passkeys);
                             s.totp = Some(totp);
                             s.loading = false;
                             s.error = None;
@@ -360,7 +363,16 @@ async fn unlock_work(
 async fn fetch_security_data(
     server: String,
     token: String,
-) -> Result<(MeInfo, Vec<SessionInfo>, Vec<AppPasswordInfo>, TotpStatus), String> {
+) -> Result<
+    (
+        MeInfo,
+        Vec<SessionInfo>,
+        Vec<AppPasswordInfo>,
+        Vec<PasskeyInfo>,
+        TotpStatus,
+    ),
+    String,
+> {
     let client = SessionClient::new(&server, &token).map_err(|error| error.to_string())?;
     let me = client.me().await.map_err(|error| error.to_string())?;
     let sessions = client.sessions().await.map_err(|error| error.to_string())?;
@@ -368,11 +380,12 @@ async fn fetch_security_data(
         .app_passwords()
         .await
         .map_err(|error| error.to_string())?;
+    let passkeys = client.passkeys().await.map_err(|error| error.to_string())?;
     let totp = client
         .totp_status()
         .await
         .map_err(|error| error.to_string())?;
-    Ok((me, sessions, app_passwords, totp))
+    Ok((me, sessions, app_passwords, passkeys, totp))
 }
 
 fn session_client() -> Result<SessionClient, String> {
@@ -511,6 +524,18 @@ fn refresh_app_passwords() {
     });
 }
 
+fn refresh_passkeys() {
+    let Ok(client) = session_client() else {
+        return;
+    };
+    spawn_bg(async move {
+        match client.passkeys().await {
+            Ok(passkeys) => security_state().update(|s| s.passkeys = Some(passkeys)),
+            Err(error) => security_state().update(|s| s.error = Some(error.to_string())),
+        }
+    });
+}
+
 fn security_cards() -> impl IntoElement {
     view()
         .flex_col()
@@ -519,6 +544,7 @@ fn security_cards() -> impl IntoElement {
         .child(sessions_card())
         .child(app_passwords_card())
         .child(totp_card())
+        .child(passkey_card())
         .child(password_card())
 }
 
@@ -1431,6 +1457,180 @@ fn recovery_codes_panel(codes: Vec<String>) -> impl IntoElement {
                     security_state().update(|s| s.recovery_codes = None);
                 })),
         )
+}
+
+fn passkey_card() -> impl IntoElement {
+    let error = signal(Option::<String>::None);
+    let busy = signal(false);
+    let pending = signal(Option::<PasskeyInfo>::None);
+    let reauth_password = signal(String::new());
+    let reauth_code = signal(String::new());
+    let confirm = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(target) = pending.get_untracked() else {
+            return;
+        };
+        let password_value = reauth_password.get_untracked();
+        let code_value = reauth_code.get_untracked();
+        if password_value.is_empty() {
+            error.set(Some("Enter your account password".to_string()));
+            return;
+        }
+        let Ok(client) = session_client() else {
+            return;
+        };
+        busy.set(true);
+        error.set(None);
+        spawn_bg(async move {
+            let result = async {
+                let token = client
+                    .reauth(&password_value, &code_value)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                client
+                    .with_reauth(&token)
+                    .delete_passkey(target.id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok::<(), String>(())
+            }
+            .await;
+            busy.set(false);
+            match result {
+                Ok(()) => {
+                    pending.set(None);
+                    reauth_password.set(String::new());
+                    reauth_code.set(String::new());
+                    store::okay(format!("Removed passkey “{}”", target.name));
+                    refresh_passkeys();
+                }
+                Err(error_value) => error.set(Some(error_value)),
+            }
+        });
+    };
+    let cancel = move || {
+        pending.set(None);
+        reauth_password.set(String::new());
+        reauth_code.set(String::new());
+        error.set(None);
+    };
+    card()
+        .gap(px(12.0))
+        .child(section_header(
+            "Passkeys",
+            "Passkey credentials registered for this account. Add new passkeys in the browser app; remove ones you no longer use.",
+        ))
+        .child(error_notice(error))
+        .child(dynamic(move || {
+            let passkeys = security_state().with(|s| s.passkeys.clone().unwrap_or_default());
+            if passkeys.is_empty() {
+                return text("No passkeys registered.")
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED)
+                    .into_element();
+            }
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .children(passkeys.into_iter().map(|passkey| {
+                    let remove_target = passkey.clone();
+                    let last_used = passkey
+                        .last_used_at
+                        .map(|at| format!("Last used {}", relative_time(Some(at))))
+                        .unwrap_or_else(|| "Never used".to_string());
+                    let meta = format!(
+                        "Added {} · {}",
+                        relative_time(Some(passkey.created_at)),
+                        last_used
+                    );
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .p(px(10.0))
+                        .rounded(px(radius::INSET))
+                        .bg(BG_SOFT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .child(icon(Icon::Key, 15.0).text_color(MUTED))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text(passkey.name.clone())
+                                        .text_size(px(type_size::SMALL))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(FG)
+                                        .number_of_lines(1),
+                                )
+                                .child(
+                                    text(meta)
+                                        .text_size(px(type_size::MICRO))
+                                        .text_color(MUTED)
+                                        .number_of_lines(1),
+                                ),
+                        )
+                        .child(button("Remove", ButtonKind::Danger, busy, move || {
+                            pending.set(Some(remove_target.clone()));
+                            reauth_password.set(String::new());
+                            reauth_code.set(String::new());
+                            error.set(None);
+                        }))
+                        .into_element()
+                }))
+                .into_element()
+        }))
+        .child(when(
+            move || pending.get().is_some(),
+            move || {
+                let passkey = pending.get().unwrap_or_default();
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(radius::INSET))
+                    .bg(BG_SOFT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        text(format!("Remove passkey “{}”?", passkey.name))
+                            .text_size(px(type_size::SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG),
+                    )
+                    .child(
+                        text("Confirm with your account password and a fresh two-factor code. If you just unlocked this window, wait for the next 30-second code.")
+                            .text_size(px(type_size::MICRO))
+                            .text_color(MUTED),
+                    )
+                    .child(field(
+                        "Account password",
+                        text_input(reauth_password, "Current password").masked(true),
+                    ))
+                    .child(field(
+                        "Two-factor / recovery code (if enabled)",
+                        text_input(reauth_code, "6-digit or recovery code"),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(button("Cancel", ButtonKind::Ghost, false, cancel))
+                            .child(button(
+                                "Remove passkey",
+                                ButtonKind::Danger,
+                                busy,
+                                confirm,
+                            )),
+                    )
+            },
+        ))
 }
 
 fn password_card() -> AnyElement {

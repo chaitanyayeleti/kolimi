@@ -199,6 +199,16 @@ impl SessionClient {
 
     // -- account security -------------------------------------------------
 
+    /// Lists the caller's registered passkeys.
+    pub async fn passkeys(&self) -> Result<Vec<PasskeyInfo>, ApiError> {
+        self.get("/api/passkeys").await
+    }
+
+    /// Removes one passkey (requires a re-auth token).
+    pub async fn delete_passkey(&self, id: i64) -> Result<(), ApiError> {
+        self.delete(&format!("/api/passkeys/{id}")).await
+    }
+
     /// Current account profile and admin flag.
     pub async fn me(&self) -> Result<MeInfo, ApiError> {
         self.get("/api/me").await
@@ -489,6 +499,18 @@ pub struct MeInfo {
     pub must_change_password: bool,
     #[serde(default)]
     pub must_setup_mfa: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct PasskeyInfo {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

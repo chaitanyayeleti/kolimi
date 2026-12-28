@@ -166,6 +166,18 @@ fn request_admin_action(action: AdminAction) {
     });
 }
 
+/// Whether the re-authentication prompt is open.
+pub fn prompt_is_open() -> bool {
+    admin_prompt().with(|prompt| prompt.open)
+}
+
+/// Closes the re-authentication prompt unless it is currently submitting.
+pub fn cancel_prompt() {
+    if !admin_prompt().with(|prompt| prompt.busy) {
+        close_admin_prompt();
+    }
+}
+
 fn close_admin_prompt() {
     admin_prompt().set(AdminPrompt::default());
 }
