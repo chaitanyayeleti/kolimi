@@ -15,7 +15,10 @@ use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{self, BrowseEntry, BrowseResponse, PreviewData, SearchHit, TrashEntry};
+use crate::api::{
+    self, BrowseEntry, BrowseResponse, PreviewData, ReceivedMount, SearchHit, ShareEntry,
+    TrashEntry,
+};
 use crate::config::{self, relative_time};
 use crate::store;
 use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
@@ -266,6 +269,20 @@ struct SearchJob(u64);
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct PendingSelection(Option<String>);
+
+#[derive(Clone, Default, PartialEq)]
+struct SharedUiState {
+    server: String,
+    username: String,
+    loading: bool,
+    error: Option<String>,
+    owned: Option<Vec<ShareEntry>>,
+    received: Option<Vec<ReceivedMount>>,
+    busy: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct SharedJob(u64);
 
 enum PreviewFailure {
     Unavailable(String),
@@ -1001,12 +1018,7 @@ fn section_screen(current: Section) -> AnyElement {
     match current {
         Section::Files => files_screen(),
         Section::Search => search_screen(),
-        Section::Shared => placeholder_screen(
-            Icon::Shared,
-            "Shared with you",
-            "Received shares, owned shares, groups and public links will appear here in Phase 4.",
-            "Share and link management is next after the native file workspace.",
-        ),
+        Section::Shared => shared_screen(),
         Section::Recent => placeholder_screen(
             Icon::Recent,
             "Recent activity",
@@ -2635,6 +2647,871 @@ fn trash_screen() -> AnyElement {
         .into_element()
 }
 
+fn shared_ui() -> Signal<SharedUiState> {
+    global::<SharedUiState>()
+}
+
+fn next_shared_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn fetch_shared() {
+    let state = shared_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_shared_job();
+    global::<SharedJob>().set(SharedJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(server, username).await?;
+            let owned = client
+                .owned_shares()
+                .await
+                .map_err(|error| error.to_string())?;
+            let received = client
+                .received_shares()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<(Vec<ShareEntry>, Vec<ReceivedMount>), String>((owned, received))
+        }
+        .await;
+        if global::<SharedJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        next.loading = false;
+        match result {
+            Ok((owned, received)) => {
+                next.owned = Some(owned);
+                next.received = Some(received);
+                next.error = None;
+            }
+            Err(error) => {
+                next.error = Some(error);
+            }
+        }
+        state.set(next);
+    });
+}
+
+fn shared_reload() {
+    let state = shared_ui();
+    let mut current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    current.loading = true;
+    current.error = None;
+    state.set(current);
+    fetch_shared();
+}
+
+fn open_shared_account(server: String, username: String) {
+    shared_ui().set(SharedUiState {
+        server,
+        username,
+        loading: true,
+        ..Default::default()
+    });
+    fetch_shared();
+}
+
+fn share_permission_label(permission: &str, upload_only: bool) -> &'static str {
+    match (permission, upload_only) {
+        ("write", true) => "Upload only",
+        ("write", false) => "Can edit",
+        _ => "Can view",
+    }
+}
+
+fn share_is_expired(expires_at: Option<i64>) -> bool {
+    expires_at.is_some_and(|at| at <= config::now_ms())
+}
+
+fn share_expiry_label(expires_at: Option<i64>) -> String {
+    let Some(at) = expires_at else {
+        return "Never expires".to_string();
+    };
+    let remaining = at - config::now_ms();
+    if remaining <= 0 {
+        return "Expired".to_string();
+    }
+    let minutes = remaining / 60_000;
+    if minutes < 60 {
+        format!("Expires in {minutes}m")
+    } else if minutes < 24 * 60 {
+        format!("Expires in {}h", minutes / 60)
+    } else {
+        format!("Expires in {}d", minutes / (24 * 60))
+    }
+}
+
+fn share_counts_text(state: &SharedUiState) -> String {
+    let owned = state.owned.as_deref().unwrap_or(&[]);
+    let links = owned.iter().filter(|share| share.is_link()).count();
+    let shared = owned.len().saturating_sub(links);
+    let received = state.received.as_deref().map_or(0, <[ReceivedMount]>::len);
+    format!(
+        "{shared} shared · {links} link{} · {received} received",
+        if links == 1 { "" } else { "s" }
+    )
+}
+
+fn open_shared_mount(path: String) {
+    let shared = shared_ui().get_untracked();
+    if shared.server.is_empty() || shared.username.is_empty() {
+        return;
+    }
+    let same_account =
+        files_ui().with(|files| files.server == shared.server && files.username == shared.username);
+    navigate(Section::Files);
+    if !same_account {
+        open_files_account(shared.server.clone(), shared.username.clone());
+    }
+    global::<PendingSelection>().set(PendingSelection(None));
+    load_files_path(path, true);
+}
+
+fn remove_received_share(share_id: i64, name: String) {
+    if shared_ui().with(|state| state.busy) {
+        return;
+    }
+    let answer = alert_dialog()
+        .title(format!("Remove “{name}” from your shares?"))
+        .description("You will lose access to this shared item unless it is shared with you again.")
+        .cancel("cancel", "Cancel")
+        .destructive("remove", "Remove")
+        .show();
+    spawn(async move {
+        if !answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("remove"))
+        {
+            return;
+        }
+        shared_ui().update(|state| state.busy = true);
+        let shared = shared_ui().get_untracked();
+        let result = async {
+            let client = store::api_client_for(shared.server, shared.username).await?;
+            client
+                .revoke_share(share_id)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        shared_ui().update(|state| state.busy = false);
+        match result {
+            Ok(()) => {
+                store::okay(format!("Removed {name}"));
+                shared_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn revoke_owned_share(share_id: i64, name: String, is_link: bool) {
+    if shared_ui().with(|state| state.busy) {
+        return;
+    }
+    let (title, description) = if is_link {
+        (
+            format!("Revoke the public link for “{name}”?"),
+            "The link will stop working immediately.",
+        )
+    } else {
+        (
+            format!("Revoke the share for “{name}”?"),
+            "The recipient will lose access immediately.",
+        )
+    };
+    let answer = alert_dialog()
+        .title(title)
+        .description(description)
+        .cancel("cancel", "Cancel")
+        .destructive("revoke", "Revoke")
+        .show();
+    spawn(async move {
+        if !answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("revoke"))
+        {
+            return;
+        }
+        shared_ui().update(|state| state.busy = true);
+        let shared = shared_ui().get_untracked();
+        let result = async {
+            let client = store::api_client_for(shared.server, shared.username).await?;
+            client
+                .revoke_share(share_id)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        shared_ui().update(|state| state.busy = false);
+        match result {
+            Ok(()) => {
+                store::okay(if is_link {
+                    "Public link revoked"
+                } else {
+                    "Share revoked"
+                });
+                shared_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn update_share_permission(share_id: i64, permission: String, name: String) {
+    if shared_ui().with(|state| state.busy) {
+        return;
+    }
+    shared_ui().update(|state| state.busy = true);
+    let shared = shared_ui().get_untracked();
+    let next = permission.clone();
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(shared.server, shared.username).await?;
+            client
+                .update_share_permission(share_id, &next)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        shared_ui().update(|state| state.busy = false);
+        match result {
+            Ok(()) => {
+                store::okay(if permission == "write" {
+                    format!("{name} can now edit")
+                } else {
+                    format!("{name} is now read-only")
+                });
+                shared_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn copy_public_link(share_id: i64) {
+    let shared = shared_ui().get_untracked();
+    let Some(share) = shared
+        .owned
+        .as_ref()
+        .and_then(|owned| owned.iter().find(|share| share.id == share_id))
+        .cloned()
+    else {
+        return;
+    };
+    if share.encrypted {
+        store::error("Encrypted links need the E2EE unlock flow before copying a working URL");
+        return;
+    }
+    let url = share
+        .url
+        .clone()
+        .or_else(|| share.token.clone().map(|token| format!("/s/{token}")));
+    let Some(url) = url else {
+        store::error("This link has no URL");
+        return;
+    };
+    let full = if url.starts_with("http://") || url.starts_with("https://") {
+        url
+    } else {
+        format!(
+            "{}/{}",
+            shared.server.trim_end_matches('/'),
+            url.trim_start_matches('/')
+        )
+    };
+    spawn(async move {
+        match set_clipboard_text(full).await {
+            ClipboardWrite::Failed => store::error("The system clipboard refused the link"),
+            _ => store::okay("Link copied to clipboard"),
+        }
+    });
+}
+
+fn received_mount_row(entry: ReadSignal<ReceivedMount>) -> AnyElement {
+    let mount = entry.get_untracked();
+    let share_id = mount.share_id;
+    let encrypted = mount.encrypted;
+    let display = if encrypted {
+        "Encrypted share".to_string()
+    } else if mount.name.trim().is_empty() {
+        "Shared item".to_string()
+    } else {
+        mount.name.clone()
+    };
+    let mount_path = mount.mount.clone();
+    let remove_name = display.clone();
+    let glyph = if mount.is_dir() {
+        Icon::Folder
+    } else {
+        Icon::File
+    };
+    let meta = format!(
+        "from {} · {} · {}",
+        mount.owner,
+        share_permission_label(&mount.permission, false),
+        if mount.is_dir() {
+            "Folder".to_string()
+        } else if mount.modified_at > 0 {
+            format!(
+                "{} · {}",
+                format_size(mount.size),
+                relative_time(Some(mount.modified_at))
+            )
+        } else {
+            format_size(mount.size)
+        }
+    );
+    let busy = move || shared_ui().with(|state| state.busy);
+    card()
+        .p(px(space::MD))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::MD))
+                .child(icon(glyph, 18.0).text_color(MUTED))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(
+                                    text(display)
+                                        .text_size(px(type_size::BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(FG)
+                                        .number_of_lines(1),
+                                )
+                                .when(encrypted, |v| v.child(badge("Encrypted", Tone::Accent))),
+                        )
+                        .child(
+                            text(meta)
+                                .text_size(px(type_size::SMALL))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        ),
+                )
+                .child(button_icon(
+                    Icon::Folder,
+                    "Open",
+                    ButtonKind::Secondary,
+                    busy,
+                    move || open_shared_mount(mount_path.clone()),
+                ))
+                .child(button_icon(
+                    Icon::Trash,
+                    "Remove",
+                    ButtonKind::Danger,
+                    busy,
+                    move || remove_received_share(share_id, remove_name.clone()),
+                )),
+        )
+        .into_element()
+}
+
+fn owned_share_row(entry: ReadSignal<ShareEntry>) -> AnyElement {
+    let share = entry.get_untracked();
+    let share_id = share.id;
+    let name = if share.name.is_empty() {
+        share.path.clone()
+    } else {
+        share.name.clone()
+    };
+    let recipient = share
+        .recipient
+        .clone()
+        .unwrap_or_else(|| "Unknown recipient".to_string());
+    let kind_label = if share.kind == "group" {
+        "Group"
+    } else {
+        "User"
+    };
+    let permission = share.permission.clone();
+    let next_permission = if permission == "write" {
+        "read"
+    } else {
+        "write"
+    };
+    let toggle_label = if permission == "write" {
+        "Make read-only"
+    } else {
+        "Allow edit"
+    };
+    let meta = format!(
+        "{recipient} · {kind_label} · {} · shared {}",
+        share_permission_label(&permission, false),
+        relative_time(Some(share.created_at))
+    );
+    let name_for_permission = name.clone();
+    let name_for_revoke = name.clone();
+    let missing = share.missing;
+    let encrypted = share.encrypted;
+    let disabled = move || shared_ui().with(|state| state.busy) || missing;
+    card()
+        .p(px(space::MD))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::MD))
+                .child(icon(Icon::Users, 18.0).text_color(MUTED))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(
+                                    text(name)
+                                        .text_size(px(type_size::BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(FG)
+                                        .number_of_lines(1),
+                                )
+                                .when(missing, |v| v.child(badge("Missing", Tone::Danger)))
+                                .when(encrypted, |v| v.child(badge("Encrypted", Tone::Accent))),
+                        )
+                        .child(
+                            text(format!("{} · {}", share.path, meta))
+                                .text_size(px(type_size::SMALL))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        ),
+                )
+                .child(button(
+                    toggle_label,
+                    ButtonKind::Secondary,
+                    disabled,
+                    move || {
+                        update_share_permission(
+                            share_id,
+                            next_permission.to_string(),
+                            name_for_permission.clone(),
+                        )
+                    },
+                ))
+                .child(button_icon(
+                    Icon::Trash,
+                    "Revoke",
+                    ButtonKind::Danger,
+                    disabled,
+                    move || revoke_owned_share(share_id, name_for_revoke.clone(), false),
+                )),
+        )
+        .into_element()
+}
+
+fn link_share_row(entry: ReadSignal<ShareEntry>) -> AnyElement {
+    let share = entry.get_untracked();
+    let share_id = share.id;
+    let name = if share.name.is_empty() {
+        share.path.clone()
+    } else {
+        share.name.clone()
+    };
+    let upload_only = share.upload_only;
+    let encrypted = share.encrypted;
+    let missing = share.missing;
+    let expired = share_is_expired(share.expires_at);
+    let mut meta_parts = vec![
+        share_permission_label(&share.permission, upload_only).to_string(),
+        share_expiry_label(share.expires_at),
+    ];
+    if upload_only {
+        meta_parts.push(format!(
+            "{} of {} files",
+            share.uploaded_files,
+            share.max_files.unwrap_or(20)
+        ));
+        if let Some(max_bytes) = share.max_bytes {
+            meta_parts.push(format!(
+                "{} of {}",
+                format_size(share.uploaded_bytes.max(0) as u64),
+                format_size(max_bytes.max(0) as u64)
+            ));
+        }
+    }
+    meta_parts.push(format!("created {}", relative_time(Some(share.created_at))));
+    let meta = meta_parts.join(" · ");
+    let name_for_revoke = name.clone();
+    let busy = move || shared_ui().with(|state| state.busy);
+    let copy_disabled = move || busy() || encrypted || missing || expired;
+    let revoke_disabled = move || busy();
+    card()
+        .p(px(space::MD))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::MD))
+                .child(icon(Icon::Share, 18.0).text_color(MUTED))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(
+                                    text(name)
+                                        .text_size(px(type_size::BODY))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(FG)
+                                        .number_of_lines(1),
+                                )
+                                .when(missing, |v| v.child(badge("Missing", Tone::Danger)))
+                                .when(expired, |v| v.child(badge("Expired", Tone::Danger)))
+                                .when(encrypted, |v| v.child(badge("Encrypted", Tone::Accent)))
+                                .when(upload_only, |v| v.child(badge("File request", Tone::Warn))),
+                        )
+                        .child(
+                            text(format!("{} · {}", share.path, meta))
+                                .text_size(px(type_size::SMALL))
+                                .text_color(MUTED)
+                                .number_of_lines(1),
+                        )
+                        .when(encrypted, |v| {
+                            v.child(
+                                text("Encrypted links need the E2EE unlock flow before their URL can be rebuilt.")
+                                    .text_size(px(type_size::MICRO))
+                                    .text_color(FAINT),
+                            )
+                        }),
+                )
+                .child(button_icon(
+                    Icon::Share,
+                    "Copy link",
+                    ButtonKind::Secondary,
+                    copy_disabled,
+                    move || copy_public_link(share_id),
+                ))
+                .child(button_icon(
+                    Icon::Trash,
+                    "Revoke",
+                    ButtonKind::Danger,
+                    revoke_disabled,
+                    move || revoke_owned_share(share_id, name_for_revoke.clone(), true),
+                )),
+        )
+        .into_element()
+}
+
+fn shared_list(
+    tab: &'static str,
+    owned: Vec<ShareEntry>,
+    received: Vec<ReceivedMount>,
+) -> AnyElement {
+    match tab {
+        "received" => {
+            if received.is_empty() {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p(px(space::XXL))
+                    .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                        Icon::Shared,
+                        "Nothing shared with you",
+                        "Shares others send to you will appear here, ready to open.",
+                        None::<AnyElement>,
+                    )))
+                    .into_element();
+            }
+            scroll()
+                .flex_1()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(880.0))
+                        .self_center()
+                        .px(px(space::XXL))
+                        .py(px(space::LG))
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(each(
+                            move || {
+                                shared_ui().with(|state| state.received.clone().unwrap_or_default())
+                            },
+                            |mount| mount.share_id,
+                            |mount, _| received_mount_row(mount),
+                        )),
+                )
+                .into_element()
+        }
+        "shared" => {
+            let shared: Vec<ShareEntry> =
+                owned.into_iter().filter(|share| !share.is_link()).collect();
+            if shared.is_empty() {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p(px(space::XXL))
+                    .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                        Icon::Shared,
+                        "No shared files or folders yet",
+                        "Share a file or folder with a person or group to see it here.",
+                        None::<AnyElement>,
+                    )))
+                    .into_element();
+            }
+            scroll()
+                .flex_1()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(880.0))
+                        .self_center()
+                        .px(px(space::XXL))
+                        .py(px(space::LG))
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(each(
+                            move || {
+                                shared_ui().with(|state| {
+                                    state
+                                        .owned
+                                        .clone()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|share| !share.is_link())
+                                        .collect::<Vec<ShareEntry>>()
+                                })
+                            },
+                            |share| (share.id, share.permission.clone()),
+                            |share, _| owned_share_row(share),
+                        )),
+                )
+                .into_element()
+        }
+        _ => {
+            let links: Vec<ShareEntry> = owned.into_iter().filter(ShareEntry::is_link).collect();
+            if links.is_empty() {
+                return view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p(px(space::XXL))
+                    .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                        Icon::Share,
+                        "No public links yet",
+                        "Create a link from a file or folder to share it outside your account.",
+                        None::<AnyElement>,
+                    )))
+                    .into_element();
+            }
+            scroll()
+                .flex_1()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(880.0))
+                        .self_center()
+                        .px(px(space::XXL))
+                        .py(px(space::LG))
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(each(
+                            move || {
+                                shared_ui().with(|state| {
+                                    state
+                                        .owned
+                                        .clone()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(ShareEntry::is_link)
+                                        .collect::<Vec<ShareEntry>>()
+                                })
+                            },
+                            |share| (share.id, share.uploaded_files, share.expires_at),
+                            |share, _| link_share_row(share),
+                        )),
+                )
+                .into_element()
+        }
+    }
+}
+
+fn shared_body(tab: Signal<&'static str>) -> AnyElement {
+    let snapshot = shared_ui().get();
+    if snapshot.loading && snapshot.owned.is_none() && snapshot.received.is_none() {
+        return view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(
+                view()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(skeleton(240.0, 14.0))
+                    .child(skeleton(320.0, 12.0))
+                    .child(
+                        text("Loading shares…")
+                            .text_size(px(type_size::SMALL))
+                            .text_color(MUTED),
+                    ),
+            )
+            .into_element();
+    }
+    if let Some(error) = snapshot.error.clone() {
+        return view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Alert,
+                "Could not load shares",
+                error,
+                Some(button_icon(
+                    Icon::Refresh,
+                    "Try again",
+                    ButtonKind::Primary,
+                    false,
+                    shared_reload,
+                )),
+            )))
+            .into_element();
+    }
+    let owned = snapshot.owned.unwrap_or_default();
+    let received = snapshot.received.unwrap_or_default();
+    shared_list(tab.get(), owned, received)
+}
+
+fn shared_workspace() -> impl IntoElement {
+    let tab = signal("received");
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(
+            view()
+                .h(px(46.0))
+                .px(px(space::LG))
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .border_b_1()
+                .border_b_color(BORDER)
+                .bg(BACKGROUND)
+                .child(icon(Icon::Shared, 16.0).text_color(MUTED))
+                .child(segmented(
+                    &[
+                        ("received", "Received"),
+                        ("shared", "Shared by me"),
+                        ("links", "Public links"),
+                    ],
+                    tab,
+                ))
+                .child(view().flex_1())
+                .child(
+                    text(move || share_counts_text(&shared_ui().get()))
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED)
+                        .number_of_lines(1),
+                )
+                .child(icon_button(
+                    Icon::Refresh,
+                    "Refresh shares",
+                    ButtonKind::Ghost,
+                    move || shared_ui().with(|state| state.loading),
+                    shared_reload,
+                )),
+        )
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(dynamic(move || shared_body(tab))),
+        )
+}
+
+fn shared_screen() -> AnyElement {
+    let state = shared_ui();
+    effect(move || match current_files_account() {
+        Some((server, username)) => {
+            let snapshot = state.get();
+            if snapshot.server != server || snapshot.username != username {
+                open_shared_account(server, username);
+            } else if !snapshot.loading
+                && snapshot.owned.is_none()
+                && snapshot.received.is_none()
+                && snapshot.error.is_none()
+            {
+                shared_reload();
+            }
+        }
+        None => {
+            if state.get_untracked() != SharedUiState::default() {
+                state.set(SharedUiState::default());
+            }
+        }
+    });
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(when(
+            move || store::settings().with(|settings| settings.accounts.is_empty()),
+            || {
+                view()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(space::XXL))
+                    .child(view().w_full().max_w(px(560.0)).child(empty_state(
+                        Icon::Shared,
+                        "Connect your Kolimi server",
+                        "Add an account in Accounts & Sync to view shares natively.",
+                        Some(button_icon(
+                            Icon::Key,
+                            "Open Accounts & Sync",
+                            ButtonKind::Primary,
+                            false,
+                            || navigate(Section::Settings),
+                        )),
+                    )))
+            },
+        ))
+        .child(when(
+            move || !store::settings().with(|settings| settings.accounts.is_empty()),
+            shared_workspace,
+        ))
+        .into_element()
+}
+
 fn search_ui() -> Signal<SearchUiState> {
     global::<SearchUiState>()
 }
@@ -3539,6 +4416,19 @@ mod tests {
     #[test]
     fn preview_images_encode_as_data_uris() {
         assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn share_labels_and_expiry_are_formatted() {
+        assert_eq!(share_permission_label("read", false), "Can view");
+        assert_eq!(share_permission_label("write", false), "Can edit");
+        assert_eq!(share_permission_label("write", true), "Upload only");
+        assert_eq!(share_expiry_label(None), "Never expires");
+        assert_eq!(share_expiry_label(Some(0)), "Expired");
+        assert!(share_is_expired(Some(0)));
+        assert!(!share_is_expired(None));
+        let future = config::now_ms() + 2 * 60 * 60 * 1000;
+        assert_eq!(share_expiry_label(Some(future)), "Expires in 2h");
     }
 
     #[test]

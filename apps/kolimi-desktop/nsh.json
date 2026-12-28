@@ -15,7 +15,8 @@
   "capabilities": {
     "windows": true,
     "notifications": true,
-    "application": true
+    "application": true,
+    "clipboard": true
   },
   "store": {
     "locales": {

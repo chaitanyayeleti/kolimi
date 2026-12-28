@@ -171,6 +171,98 @@ impl TrashEntry {
     }
 }
 
+/// Response from `GET /api/shares/owned`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct OwnedSharesResponse {
+    #[serde(default)]
+    pub shares: Vec<ShareEntry>,
+}
+
+/// Response from `GET /api/shares/received`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ReceivedSharesResponse {
+    #[serde(default)]
+    pub mounts: Vec<ReceivedMount>,
+}
+
+/// One share created by the signed-in user.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ShareEntry {
+    #[serde(default)]
+    pub id: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub permission: String,
+    #[serde(default)]
+    pub recipient: Option<String>,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub upload_only: bool,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub max_files: Option<i64>,
+    #[serde(default)]
+    pub max_bytes: Option<i64>,
+    #[serde(default)]
+    pub uploaded_files: i64,
+    #[serde(default)]
+    pub uploaded_bytes: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub missing: bool,
+}
+
+impl ShareEntry {
+    pub fn is_link(&self) -> bool {
+        self.kind == "link"
+    }
+}
+
+/// One share mounted into the signed-in user's tree.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ReceivedMount {
+    #[serde(default)]
+    pub share_id: i64,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mount: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub permission: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified_at: i64,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub wrapped_name: Option<String>,
+}
+
+impl ReceivedMount {
+    pub fn is_dir(&self) -> bool {
+        self.kind == "dir"
+    }
+}
+
 /// Response from `GET /api/search`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct SearchResponse {
@@ -486,6 +578,34 @@ impl ApiClient {
         Err(ApiError::from_response(status, &text))
     }
 
+    /// Lists shares the caller created through `GET /api/shares/owned`.
+    pub async fn owned_shares(&self) -> Result<Vec<ShareEntry>, ApiError> {
+        let response: OwnedSharesResponse = self.get_json("/api/shares/owned").await?;
+        Ok(response.shares)
+    }
+
+    /// Lists shares mounted for the caller through `GET /api/shares/received`.
+    pub async fn received_shares(&self) -> Result<Vec<ReceivedMount>, ApiError> {
+        let response: ReceivedSharesResponse = self.get_json("/api/shares/received").await?;
+        Ok(response.mounts)
+    }
+
+    /// Revokes a share or removes one received by the caller.
+    pub async fn revoke_share(&self, id: i64) -> Result<(), ApiError> {
+        self.delete(&format!("/api/shares/{id}")).await
+    }
+
+    /// Updates a user/group share permission through `PATCH /api/shares/{id}`.
+    pub async fn update_share_permission(&self, id: i64, permission: &str) -> Result<(), ApiError> {
+        let _: serde_json::Value = self
+            .patch_json(
+                &format!("/api/shares/{id}"),
+                &serde_json::json!({ "permission": permission }),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Searches the caller's indexed filenames and file contents through
     /// `GET /api/search`.
     pub async fn search(&self, query: &str, limit: u32) -> Result<SearchResponse, ApiError> {
@@ -670,6 +790,52 @@ mod tests {
         assert_eq!(join_remote_path("/", "Docs"), "/Docs");
         assert_eq!(join_remote_path("/Docs", "Notes.md"), "/Docs/Notes.md");
         assert_eq!(join_remote_path("/Docs/", "Sub"), "/Docs/Sub");
+    }
+
+    #[tokio::test]
+    async fn shares_decode_owned_and_received_entries() {
+        let owned = stub_server(
+            "200 OK",
+            r#"{"shares":[{"id":3,"kind":"link","permission":"read","recipient":null,"path":"/Docs/plan.pdf","name":"plan.pdf","is_dir":false,"encrypted":false,"upload_only":false,"token":"tok123","url":"/s/tok123","expires_at":1700000000000,"created_at":1700000000000,"missing":false},{"id":4,"kind":"user","permission":"write","recipient":"bob","path":"/Docs","name":"Docs","is_dir":true,"encrypted":true,"created_at":1700000000001,"missing":false}]}"#,
+        );
+        let client = ApiClient::new(&owned, "alice", "app-password").unwrap();
+        let shares = client.owned_shares().await.unwrap();
+        assert_eq!(shares.len(), 2);
+        assert!(shares[0].is_link());
+        assert_eq!(shares[0].url.as_deref(), Some("/s/tok123"));
+        assert!(!shares[1].is_link());
+        assert_eq!(shares[1].recipient.as_deref(), Some("bob"));
+        assert!(shares[1].encrypted);
+
+        let received = stub_server(
+            "200 OK",
+            r#"{"mounts":[{"share_id":9,"owner":"carol","name":"Photos","mount":"/Shared/Photos","kind":"dir","permission":"read","size":0,"modified_at":1700000000002,"encrypted":false}]}"#,
+        );
+        let client = ApiClient::new(&received, "alice", "app-password").unwrap();
+        let mounts = client.received_shares().await.unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].share_id, 9);
+        assert_eq!(mounts[0].owner, "carol");
+        assert_eq!(mounts[0].mount, "/Shared/Photos");
+        assert!(mounts[0].is_dir());
+    }
+
+    #[tokio::test]
+    async fn share_mutations_map_responses() {
+        let revoked = stub_server("204 No Content", "");
+        let client = ApiClient::new(&revoked, "alice", "app-password").unwrap();
+        client.revoke_share(3).await.unwrap();
+
+        let updated = stub_server("200 OK", r#"{"id":4,"kind":"user","permission":"read"}"#);
+        let client = ApiClient::new(&updated, "alice", "app-password").unwrap();
+        client.update_share_permission(4, "read").await.unwrap();
+
+        let forbidden = stub_server("403 Forbidden", r#"{"error":"only the owner"}"#);
+        let client = ApiClient::new(&forbidden, "alice", "app-password").unwrap();
+        assert_eq!(
+            client.revoke_share(1).await.unwrap_err(),
+            ApiError::Forbidden
+        );
     }
 
     #[tokio::test]
