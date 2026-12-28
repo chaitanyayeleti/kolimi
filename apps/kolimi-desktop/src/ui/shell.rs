@@ -474,7 +474,7 @@ fn start_upload(id: u64) {
                 let _ = progress_tx.send((sent, total));
             }
         };
-        let mut upload = Box::pin(async {
+        let mut upload = std::pin::pin!(async {
             let client = store::api_client_for(target.server.clone(), target.username.clone())
                 .await
                 .map_err(UploadFailure::Message)?;
