@@ -102,6 +102,8 @@ struct UploadEntry {
     name: String,
     detail: String,
     progress: f32,
+    path: Option<PathBuf>,
+    uploading: bool,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -230,18 +232,112 @@ fn next_upload_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn add_upload(name: String, detail: impl Into<String>) {
+fn add_upload_path(path: PathBuf) -> u64 {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let id = next_upload_id();
     let entry = UploadEntry {
-        id: next_upload_id(),
+        id,
         name,
-        detail: detail.into(),
+        detail: "Queued".to_string(),
         progress: 0.0,
+        path: Some(path),
+        uploading: false,
     };
     uploads().update(|state| state.0.push(entry));
+    id
 }
 
 fn remove_upload(id: u64) {
     uploads().update(|state| state.0.retain(|entry| entry.id != id));
+}
+
+fn update_upload(id: u64, f: impl FnOnce(&mut UploadEntry)) {
+    uploads().update(|state| {
+        if let Some(entry) = state.0.iter_mut().find(|entry| entry.id == id) {
+            f(entry);
+        }
+    });
+}
+
+fn start_upload(id: u64) {
+    let Some(entry) = uploads().with(|state| state.0.iter().find(|entry| entry.id == id).cloned())
+    else {
+        return;
+    };
+    if entry.uploading {
+        return;
+    }
+    let Some(path) = entry.path.clone() else {
+        update_upload(id, |entry| {
+            entry.detail = "Failed · no local file".to_string();
+        });
+        store::error("Could not upload: the dropped item had no local path");
+        return;
+    };
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        update_upload(id, |entry| {
+            entry.detail = "Failed · no account selected".to_string();
+        });
+        store::error("Sign in to an account before uploading");
+        return;
+    }
+    if files
+        .response
+        .as_ref()
+        .is_some_and(|response| response.encrypted)
+    {
+        update_upload(id, |entry| {
+            entry.detail = "Encrypted folder · unlock E2EE in settings first".to_string();
+        });
+        store::error("Encrypted folders need the E2EE unlock flow before uploading");
+        return;
+    }
+    let folder = if files.path.is_empty() {
+        "/".to_string()
+    } else {
+        files.path.clone()
+    };
+    let target = api::join_remote_path(&folder, &entry.name);
+    let name = entry.name.clone();
+    update_upload(id, |entry| {
+        entry.uploading = true;
+        entry.progress = 35.0;
+        entry.detail = "Uploading…".to_string();
+    });
+    spawn(async move {
+        let result = async {
+            let bytes = background(async move { std::fs::read(&path) })
+                .await
+                .map_err(|error| format!("could not read local file: {error}"))?
+                .map_err(|error| format!("could not read local file: {error}"))?;
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            client
+                .upload_file(&target, bytes)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                remove_upload(id);
+                store::okay(format!("Uploaded {name}"));
+                files_reload();
+            }
+            Err(error) => {
+                update_upload(id, |entry| {
+                    entry.uploading = false;
+                    entry.progress = 0.0;
+                    entry.detail = format!("Failed · {error}");
+                });
+                store::error(format!("Upload failed: {error}"));
+            }
+        }
+    });
 }
 
 /// Registers app-wide shortcuts for the main shell.
@@ -2273,14 +2369,11 @@ fn choose_files() {
             Ok(paths) if !paths.is_empty() => {
                 let count = paths.len();
                 for path in paths {
-                    let name = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "file".to_string());
-                    add_upload(name, "Queued · native picker");
+                    let id = add_upload_path(path);
+                    start_upload(id);
                 }
                 store::okay(format!(
-                    "Queued {count} file{} in the transfer tray",
+                    "Uploading {count} file{}",
                     if count == 1 { "" } else { "s" }
                 ));
             }
@@ -2293,22 +2386,20 @@ fn choose_files() {
 fn handle_file_drop(event: &FileDropEvent) {
     let mut count = 0_usize;
     for uri in &event.uris {
-        let name = url::Url::parse(uri)
+        let Some(path) = url::Url::parse(uri)
             .ok()
-            .and_then(|url| {
-                url.path_segments()
-                    .and_then(|mut segments| segments.next_back().map(str::to_owned))
-            })
-            .map(|name| name.replace("%20", " "))
-            .filter(|name| !name.is_empty());
-        if let Some(name) = name {
-            add_upload(name, "Queued · native drop");
-            count += 1;
-        }
+            .and_then(|url| url.to_file_path().ok())
+            .filter(|path| path.is_file())
+        else {
+            continue;
+        };
+        let id = add_upload_path(path);
+        start_upload(id);
+        count += 1;
     }
     if count > 0 {
         store::okay(format!(
-            "Queued {count} dropped file{} in the transfer tray",
+            "Uploading {count} dropped file{}",
             if count == 1 { "" } else { "s" }
         ));
     }
