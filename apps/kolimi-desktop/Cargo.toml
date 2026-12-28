@@ -1,28 +1,49 @@
 [package]
 name = "kolimi-desktop"
-description = "Kolimi desktop client: native window, background sync, first-run setup"
+description = "Kolimi desktop client: native window, tray, background sync and Accounts & Sync"
 version = "0.7.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/chaitanyayeleti/kolimi"
 rust-version = "1.96"
+publish = false
 
-# Deliberately its own workspace: the desktop client pulls the Tauri/webkit
-# stack, which the server workspace does not need to build or lint.
+# Deliberately its own workspace: the desktop client pulls the NSH/GTK stack,
+# which the server workspace does not need to build or lint.
 [workspace]
 
 [dependencies]
+env_logger = "0.11"
 keyring = { version = "4", features = ["apple-native-keyring-store"] }
 kolimi-sync = { version = "0.7.3", path = "../../crates/kolimi-sync", features = ["keystore"] }
-libc = "0.2"
-notify-rust = "4"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "http2"] }
+log = "0.4"
+nsh-base = "0.11.1"
+nsh-core = "0.11.1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "rustls-native-certs", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-single-instance = "2"
-tokio = { version = "1", features = ["time"] }
 url = "2"
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+nsh-platform-linux = { version = "0.11.1", default-features = false, features = ["svg", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.11.1", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["svg", "net"] }
+
+[dev-dependencies]
+nsh-engine = { version = "0.11.1", default-features = false }
+nsh-testing = { version = "0.11.1", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

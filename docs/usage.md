@@ -128,28 +128,27 @@ advances. Revoking a share cannot erase data a recipient already downloaded.
 
 ## Desktop app and sync
 
-The desktop app loads the server's web UI in a native window and adds the
-tray menu, background sync, and OS keychain storage. Create a local folder
-pair from **Accounts & Sync**. Full client setup, including passkey-only
-sign-in and keychain details, is in [clients.md](clients.md#desktop-app).
+The desktop app is a native Rust window with no WebView, plus the tray menu,
+background sync, and OS keychain storage. Create a local folder pair from
+**Accounts & Sync**. Full client setup, including passkey-only sign-in and
+keychain details, is in [clients.md](clients.md#desktop-app).
 
 Background sign-in is separate from the web app so sync can run with the
 window closed. Enter the account password plus the current TOTP code (or a
-recovery code); passkey-only accounts sign in to the main window first and
-then choose **Use current web session**. You can also paste an app password
-created under **Settings → Passkeys**. The client stores a revocable app
-password in the OS keychain rather than keeping your web session.
+recovery code); passkey-only accounts paste an app password created under
+**Settings → Passkeys**. The client stores a revocable app password in the
+OS keychain rather than keeping your web session.
 
 If the account has no encryption keyring yet, Accounts & Sync can create one
 with **Set up encryption** and shows the 24-word recovery phrase once; a
 locked keyring is unlocked there too.
 
-The sidebar **Sync** item and the tray show idle, syncing, paused, error,
-locked, and conflict states; click either to open Accounts & Sync. The status
-card shows the last sync for each folder, and **Pause** / **Resume** controls
-there match the tray item. If the server is unreachable, the main window
-shows an offline banner with a Retry action, and the Accounts & Sync status
-card keeps the last error and last successful sync visible.
+The desktop status bar, sidebar server card and tray show idle, syncing,
+paused, error, locked, and conflict states; click the Accounts & Sync control
+to open it. The status card shows the last sync for each folder, and
+**Pause** / **Resume** controls there match the tray item and status bar. The
+Accounts & Sync status card keeps the last error and last successful sync
+visible.
 
 Encrypted folders are normally relative paths inside the pair (for example
 `Private` means `<local>/Private` ↔ `<remote>/Private`). Enable **Encrypt the

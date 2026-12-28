@@ -12,8 +12,9 @@ separate workflows but should be tagged together when both changed.
   `.github/workflows/desktop-release.yml`.
 - For a paired release, both tags point at the same commit. Push both.
 - For a server/web-only release, push only `vX.Y.Z` and leave the desktop
-  version and tag on the previous release. The desktop loads the server's
-  web UI, so server-side UI changes still reach desktop users.
+  version and tag on the previous release. The desktop is a native Rust
+  client now, so server-side web UI changes only reach desktop users through
+  a new desktop release.
 - Never move or re-create a published tag; ship a new patch instead.
 
 ## Channels
@@ -25,7 +26,7 @@ separate workflows but should be tagged together when both changed.
 | Helm | chart tarball, `version`/`appVersion` set from the tag | `release.yml` |
 | AUR | `kolimi-server` source package (PKGBUILD + `.SRCINFO`) | `release.yml`, gated on `AUR_SSH_KEY` |
 | One-command installer | `scripts/install.sh` downloads the release tarball and verifies it | `install.sh` against the tag |
-| Desktop | Linux `.deb`/AppImage, Windows `.msi`/NSIS, macOS `.dmg`/`.app.tar.gz`, AUR `kolimi-desktop` | `desktop-release.yml` |
+| Desktop | Linux `.deb`/AppImage/tarball, Windows `.zip`/Inno Setup installer, macOS `.app` zip, AUR `kolimi-desktop` | `desktop-release.yml` |
 
 ## Server release pipeline (`v*`)
 
@@ -54,19 +55,20 @@ separate workflows but should be tagged together when both changed.
 ## Desktop release pipeline (`desktop-v*`)
 
 1. **build** — three platform jobs run in parallel; each checks the desktop
-   lockfile, runs the desktop tests, builds its bundles and uploads them as
-   workflow artifacts:
-   - Linux (Ubuntu 22.04): `.deb` and AppImage;
-   - Windows (`windows-latest`): `.msi` and NSIS `-setup.exe`;
-   - macOS (`macos-latest`): `.dmg` and `.app.tar.gz`.
+   lockfile, builds NSH packages and uploads them as workflow artifacts:
+   - Linux (Ubuntu 24.04): `.deb`, AppImage and tarball;
+   - Windows (`windows-latest`): portable `.zip` and Inno Setup `-setup.exe`;
+   - macOS (`macos-latest`): unsigned `.app` zip.
 2. **publish** — one job downloads all platform artifacts and creates or
    updates the GitHub release, avoiding concurrent release creation.
 3. **aur** — waits for publish, then updates the `kolimi-desktop` AUR
    package when `AUR_SSH_KEY` is present.
 
-Windows and macOS bundles are **unsigned** until signing certificates are
-configured; SmartScreen/Gatekeeper warnings are expected. The desktop client
-has its own workspace and lockfile; it is not built by the server workspace.
+Windows and macOS packages are **unsigned** until signing certificates are
+configured; SmartScreen/Gatekeeper warnings are expected. The NSH desktop
+client has its own workspace and lockfile; it is not built by the server
+workspace. The AUR recipe bundles the pinned NSH CLI source to build the
+package.
 
 ## Version bump checklist
 
@@ -80,8 +82,8 @@ Before tagging:
       `[workspace.dependencies]` are bumped in the root `Cargo.toml`
       (including `crates/kolimi-store`'s `kolimi-chunk`).
 - [ ] Root lockfile refreshed: `cargo update -w`.
-- [ ] Desktop bumped in `apps/kolimi-desktop/Cargo.toml` and
-      `tauri.conf.json`, then `cargo update -w` in that directory.
+- [ ] Desktop bumped in `apps/kolimi-desktop/Cargo.toml` and `nsh.json`,
+      then `cargo update -w` in that directory.
 - [ ] `fuzz/Cargo.lock` refreshed if workspace package versions changed.
 - [ ] `packaging/docker/compose.yaml`, `packaging/docker/.env.example` and
       `packaging/helm/kolimi/Chart.yaml` show the new version.
@@ -117,7 +119,8 @@ Then verify:
 - [ ] The Helm chart `appVersion` matches the image tag.
 - [ ] The AUR package points at the new tag and its checksum matches.
 - [ ] `install.sh --version vX.Y.Z` installs and starts a working server.
-- [ ] A desktop `.deb`/AppImage starts and can sign in.
+- [ ] A desktop `.deb`/AppImage starts and can sign in; Windows installer and
+      macOS app were produced on their runners.
 - [ ] If the release includes audit signing, seal a checkpoint and verify it
       with the published binary using an external `--trusted-key`.
 

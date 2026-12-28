@@ -189,9 +189,11 @@ Legacy per-file wraps remain readable. See
 ### Connect a desktop app
 
 1. Install the desktop app from [install.md](install.md#desktop-client).
-2. Open **Accounts & Sync** and add the server, username, and password.
-3. Enter the current TOTP code, or use **Use current web session** for a
-   passkey-only account.
+2. Open **Accounts & Sync** and add the server, username, and password or
+   app password.
+3. If TOTP is enrolled, enter the current six-digit or recovery code.
+   Passkey-only accounts paste a revocable app password created in the
+   browser app.
 4. Add a synced folder pair: local folder, remote folder, and optional
    encrypted subtrees or whole-folder encryption.
 5. Enable **MLS group shares** if this desktop should join encrypted group
@@ -200,14 +202,13 @@ Legacy per-file wraps remain readable. See
 Full details, including keychain behavior and passkey-only sign-in, are in
 [clients.md](clients.md#desktop-app).
 
-### Link a passkey-only desktop
+### Connect a passkey-only desktop
 
-1. Sign in to the main Kolimi window with the passkey.
-2. Open **Accounts & Sync**.
-3. Choose **Use current web session** for the account.
-
-The native client exchanges the webview session for a revocable app password
-and does not keep the session cookie.
+1. In the browser app, open **Settings → Passkeys** and create a revocable
+   app password for the desktop.
+2. Open **Accounts & Sync** in the desktop app and paste the app password.
+3. The desktop stores only that app password in the OS keychain; browser
+   session cookies are never shared with or kept by the desktop app.
 
 ### Fix a desktop that is missing from MLS devices
 

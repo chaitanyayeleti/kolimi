@@ -20,7 +20,7 @@ paths are in [install.md](install.md); day-to-day web UI use is in
 | Surface | URL | Credential |
 | --- | --- | --- |
 | Web app | `https://cloud.example.com/app/` | Account password or passkey, plus TOTP when enrolled |
-| Desktop app | `https://cloud.example.com/` | Account password + TOTP, or a linked web session / app password |
+| Desktop app | `https://cloud.example.com/` | Account password + TOTP, or an app password |
 | `kolimi-sync` | `https://cloud.example.com/` | App password (recommended) or account password |
 | WebDAV | `https://cloud.example.com/dav/` | Username + app password (HTTP Basic) |
 | CalDAV | `https://cloud.example.com/dav/calendars/<user>/` | Username + app password |
@@ -164,28 +164,28 @@ end-to-end encrypted.
 
 ## Desktop app
 
-The Tauri desktop app loads the server's `/app/` UI in a native window and
-adds a tray menu, background folder sync, and OS keychain storage. You can
-sign in to one or more accounts; each account has its own synced folders.
+The NSH (Native Shell) desktop app is a fully native Rust client with no
+WebView. It provides a modern shell (sidebar, command palette, file workspace
+and transfer tray, component gallery), native Accounts & Sync, a tray menu,
+background folder sync, and OS keychain storage. You can sign in to one or
+more accounts; each account has its own synced folders.
 Install it from [install.md](install.md#desktop-client); Linux, Windows, and
 macOS bundles are published with `desktop-v*` releases.
 
 ### Sign in
 
-Background sync needs credentials that work while the window is closed, so
-the desktop sign-in is separate from the webview session:
+Background sync needs credentials that work while the window is closed:
 
-1. Open **Accounts & Sync** from the tray.
+1. Open **Accounts & Sync** from the tray or the main window.
 2. Enter the server URL, username, and account password.
 3. If TOTP is enrolled, enter the current six-digit code or a recovery code.
 4. The client authenticates through `/api/session`, creates an app password,
    and stores it in the OS keychain. The web session token is not kept.
 
-Passkey-only accounts have no password to enter. Sign in to the main Kolimi
-window first, then choose **Use current web session** in Accounts & Sync;
-the native client reads the webview cookie locally and exchanges it for an
-app password. Alternatively, create an app password in **Settings →
-Passkeys** and paste it into the desktop sign-in form.
+Passkey-only accounts have no password to enter. Create an app password in
+the browser app under **Settings → Passkeys** and paste it into the desktop
+sign-in form. Browser-assisted passkey pairing for desktop is planned for a
+later native-desktop phase.
 
 ### Synced folders
 
@@ -241,8 +241,9 @@ server-side. Removing a pair stops syncing it but leaves both copies in
 place.
 
 Limitations: autostart uses XDG autostart on Linux only (use the OS login
-items on Windows/macOS); Windows and macOS bundles are unsigned; the macOS
-bundle is arm64-only. There is no mobile app yet.
+items on Windows/macOS); Windows and macOS packages are unsigned; the macOS
+package is arm64-only unless built with another `--arch`. There is no mobile
+app yet.
 
 ## `kolimi-sync` CLI
 

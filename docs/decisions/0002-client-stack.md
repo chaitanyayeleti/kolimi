@@ -1,8 +1,14 @@
 # Decision 0002: Desktop client stack and plan (phase 1)
 
-Status: **Approved** · Date: 2026-10-12 · Approved: 2026-10-13 ·
+Status: **Superseded for the desktop stack by
+[0003-desktop-nsh.md](0003-desktop-nsh.md)** (2026-12-28); kept as history ·
+Date: 2026-10-12 · Approved: 2026-10-13 ·
 Depends on: RFC 0006 (sync client), [plan-clients.md](../plans/clients.md),
 issue #12
+
+> **Historical record.** The Tauri stack described here was replaced by the
+> NSH client in [decision 0003](0003-desktop-nsh.md); the remote-webview
+> architecture (Option A) carries forward.
 
 ## Outcome (approved 2026-10-13)
 

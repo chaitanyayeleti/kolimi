@@ -2,8 +2,8 @@
 
 Kolimi ships **one server binary** on purpose — no PHP-FPM, nginx, Redis or
 MySQL chain. The workspace has **15 crates** with a strict dependency
-direction; `apps/kolimi-desktop` (Tauri) and `fuzz` are separate workspaces
-with their own lockfiles.
+direction; `apps/kolimi-desktop` (Native Shell / NSH) and `fuzz` are separate
+workspaces with their own lockfiles.
 
 ## Boundaries that matter
 
@@ -27,8 +27,9 @@ with their own lockfiles.
   enforces ordering/epoch rules.
 - **Third-party code never links into the server.** Previews decode in a
   re-executed worker sandboxed with landlock + seccomp + rlimits.
-- **The desktop client is a separate workspace.** The Tauri/WebKit
-  dependency tree never touches the server build.
+- **The desktop client is a separate workspace.** The Native Shell (NSH)/GTK
+  dependency tree never touches the server build. The desktop UI is native
+  Rust with no WebView.
 
 ## Crate map
 
@@ -49,7 +50,7 @@ with their own lockfiles.
 | `kolimi-sync` | Desktop sync core + `kolimi-sync` CLI | `chunk`, `crypto`, `mls` |
 | `kolimi-ffi` | UniFFI bindings for mobile shells | `crypto`, `sync` |
 | `kolimi-server` | HTTP routes, `AppState`, janitor, metrics, binary | all workspace crates |
-| `apps/kolimi-desktop` | Tauri desktop client (separate workspace) | `sync` + OS keychain |
+| `apps/kolimi-desktop` | NSH Rust desktop client (separate workspace) | `sync` + OS keychain |
 | `fuzz` | cargo-fuzz targets (separate nightly workspace) | selected crates |
 
 Dependency direction is acyclic and one-way: leaf utilities → domain →
