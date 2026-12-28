@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::{
     self, BrowseEntry, BrowseResponse, PreviewData, ReceivedMount, SearchHit, ShareEntry,
-    TrashEntry,
+    TrashEntry, UsageInfo, VersionEntry,
 };
 use crate::config::{self, relative_time};
 use crate::store;
@@ -301,6 +301,33 @@ struct SharedUiState {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct SharedJob(u64);
+
+#[derive(Clone, Default, PartialEq)]
+struct UsageUiState {
+    server: String,
+    username: String,
+    loading: bool,
+    info: Option<UsageInfo>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct UsageJob(u64);
+
+#[derive(Clone, Default, PartialEq)]
+struct VersionsDialogState {
+    open: bool,
+    server: String,
+    username: String,
+    path: String,
+    name: String,
+    loading: bool,
+    busy_id: Option<i64>,
+    error: Option<String>,
+    versions: Option<Vec<VersionEntry>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct VersionsJob(u64);
 
 #[derive(Clone, Default, PartialEq)]
 struct ShareDialogState {
@@ -663,6 +690,7 @@ fn start_upload_transfer(id: u64) {
                 remove_transfer(id);
                 store::okay(format!("Uploaded {name}"));
                 files_reload();
+                refresh_usage();
             }
             Err(UploadFailure::Cancelled) => {
                 update_transfer(id, |entry| {
@@ -703,6 +731,8 @@ pub fn install_shortcuts() {
             close_share_dialog();
         } else if link_dialog_is_open() {
             close_link_dialog();
+        } else if versions_dialog_is_open() {
+            close_versions_dialog();
         }
     });
     let down = on_key_with_handle(
@@ -807,6 +837,7 @@ pub fn screen() -> impl IntoElement {
         .child(when(prompt_is_open, prompt_overlay))
         .child(when(share_dialog_is_open, share_dialog_overlay))
         .child(when(link_dialog_is_open, link_dialog_overlay))
+        .child(when(versions_dialog_is_open, versions_dialog_overlay))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -837,7 +868,150 @@ pub fn screen() -> impl IntoElement {
         .child(toast::overlay())
 }
 
+fn usage_ui() -> Signal<UsageUiState> {
+    global::<UsageUiState>()
+}
+
+fn next_usage_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn fetch_usage() {
+    let state = usage_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_usage_job();
+    global::<UsageJob>().set(UsageJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    spawn(async move {
+        let result = async {
+            let client = store::api_client_for(server, username).await?;
+            client.usage().await.map_err(|error| error.to_string())
+        }
+        .await;
+        if global::<UsageJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        next.loading = false;
+        if let Ok(info) = result {
+            next.info = Some(info);
+        }
+        state.set(next);
+    });
+}
+
+fn refresh_usage() {
+    let state = usage_ui();
+    let current = state.get_untracked();
+    if current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    state.update(|state| state.loading = true);
+    fetch_usage();
+}
+
+fn usage_label(state: &UsageUiState) -> String {
+    if state.loading {
+        return "Loading…".to_string();
+    }
+    let Some(info) = &state.info else {
+        return "Unavailable".to_string();
+    };
+    if info.effective_quota_bytes == 0 {
+        format!("{} used", format_size(info.used_bytes))
+    } else {
+        format!(
+            "{} of {}",
+            format_size(info.used_bytes),
+            format_size(info.effective_quota_bytes)
+        )
+    }
+}
+
+fn usage_bar_value(info: &UsageInfo) -> Option<f32> {
+    (info.effective_quota_bytes > 0).then(|| info.used_percent.min(100) as f32)
+}
+
+fn usage_is_high(state: &UsageUiState) -> bool {
+    state
+        .info
+        .as_ref()
+        .is_some_and(|info| info.effective_quota_bytes > 0 && info.used_percent >= 90)
+}
+
+fn usage_section() -> impl IntoElement {
+    let state = usage_ui();
+    view().flex_col().gap(px(space::SM)).child(divider()).child(
+        view()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text("STORAGE")
+                            .text_size(px(type_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FAINT),
+                    )
+                    .child(
+                        text(move || usage_label(&state.get()))
+                            .text_size(px(type_size::MICRO))
+                            .text_color(move || {
+                                if usage_is_high(&state.get()) {
+                                    WARN
+                                } else {
+                                    MUTED
+                                }
+                            })
+                            .number_of_lines(1),
+                    ),
+            )
+            .child(when(
+                move || {
+                    state
+                        .with(|usage| usage.info.as_ref().and_then(usage_bar_value))
+                        .is_some()
+                },
+                move || {
+                    progress_bar(move || {
+                        state.with(|usage| {
+                            usage.info.as_ref().and_then(usage_bar_value).unwrap_or(0.0)
+                        })
+                    })
+                },
+            )),
+    )
+}
+
 fn sidebar() -> impl IntoElement {
+    let usage_state = usage_ui();
+    effect(move || match current_files_account() {
+        Some((server, username)) => {
+            let snapshot = usage_state.get();
+            if snapshot.server != server || snapshot.username != username {
+                usage_state.set(UsageUiState {
+                    server,
+                    username,
+                    loading: true,
+                    info: None,
+                });
+                fetch_usage();
+            }
+        }
+        None => {
+            if usage_state.get_untracked() != UsageUiState::default() {
+                usage_state.set(UsageUiState::default());
+            }
+        }
+    });
     view()
         .w(px(SIDEBAR_WIDTH))
         .flex_none()
@@ -906,7 +1080,11 @@ fn sidebar() -> impl IntoElement {
                                     .text_color(MUTED)
                                     .number_of_lines(1),
                             ),
-                    ),
+                    )
+                    .child(when(
+                        move || !store::settings().with(|settings| settings.accounts.is_empty()),
+                        usage_section,
+                    )),
             ),
         )
         .child(
@@ -2454,13 +2632,18 @@ fn inspector_pane() -> impl IntoElement {
                     let trash_entry = entry.clone();
                     let download_entry_value = entry.clone();
                     let share_entry = entry.clone();
+                    let versions_entry = entry.clone();
                     view()
                         .flex_col()
                         .gap(px(2.0))
                         .when(!entry.is_dir(), |actions| {
-                            actions.child(inspector_action(Icon::Download, "Download", move || {
-                                download_entry(download_entry_value.clone())
-                            }))
+                            actions
+                                .child(inspector_action(Icon::Download, "Download", move || {
+                                    download_entry(download_entry_value.clone())
+                                }))
+                                .child(inspector_action(Icon::Recent, "Versions", move || {
+                                    open_versions_dialog(&versions_entry)
+                                }))
                         })
                         .child(inspector_action(Icon::Share, "Share", move || {
                             open_share_dialog(&share_entry)
@@ -2635,6 +2818,7 @@ fn purge_trash_entry(id: i64, name: String) {
             Ok(()) => {
                 store::okay(format!("Deleted {name} forever"));
                 trash_reload();
+                refresh_usage();
             }
             Err(error) => store::error(error),
         }
@@ -5444,6 +5628,291 @@ fn link_dialog_overlay() -> impl IntoElement {
         )
 }
 
+fn versions_dialog() -> Signal<VersionsDialogState> {
+    global::<VersionsDialogState>()
+}
+
+fn versions_dialog_is_open() -> bool {
+    versions_dialog().get().open
+}
+
+fn next_versions_job() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn close_versions_dialog() {
+    global::<VersionsJob>().set(VersionsJob(next_versions_job()));
+    versions_dialog().set(VersionsDialogState::default());
+}
+
+fn open_versions_dialog(entry: &BrowseEntry) {
+    if entry.is_dir() {
+        return;
+    }
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        store::error("Sign in to an account before viewing versions");
+        return;
+    }
+    versions_dialog().set(VersionsDialogState {
+        open: true,
+        server: files.server,
+        username: files.username,
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        loading: true,
+        busy_id: None,
+        error: None,
+        versions: None,
+    });
+    fetch_versions();
+}
+
+fn fetch_versions() {
+    let state = versions_dialog();
+    let current = state.get_untracked();
+    if !current.open || current.server.is_empty() || current.username.is_empty() {
+        return;
+    }
+    let job = next_versions_job();
+    global::<VersionsJob>().set(VersionsJob(job));
+    let server = current.server.clone();
+    let username = current.username.clone();
+    let path = current.path.clone();
+    spawn(async move {
+        let result: Result<Vec<VersionEntry>, String> = async {
+            let client = store::api_client_for(server, username).await?;
+            client
+                .list_versions(&path)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        if global::<VersionsJob>().get_untracked().0 != job {
+            return;
+        }
+        let mut next = state.get_untracked();
+        if !next.open {
+            return;
+        }
+        next.loading = false;
+        match result {
+            Ok(versions) => {
+                next.versions = Some(versions);
+                next.error = None;
+            }
+            Err(error) => {
+                next.error = Some(error);
+            }
+        }
+        state.set(next);
+    });
+}
+
+fn retry_versions() {
+    versions_dialog().update(|dialog| {
+        dialog.loading = true;
+        dialog.error = None;
+    });
+    fetch_versions();
+}
+
+fn restore_version_entry(version_id: i64) {
+    let current = versions_dialog().get_untracked();
+    if !current.open || current.busy_id.is_some() {
+        return;
+    }
+    let name = current.name.clone();
+    let answer = alert_dialog()
+        .title(format!("Restore an older version of “{name}”?"))
+        .description(
+            "It will become the current file again; the current content is kept as a version.",
+        )
+        .cancel("cancel", "Cancel")
+        .action("restore", "Restore")
+        .show();
+    spawn(async move {
+        if !answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("restore"))
+        {
+            return;
+        }
+        let snapshot = versions_dialog().get_untracked();
+        if !snapshot.open {
+            return;
+        }
+        versions_dialog().update(|dialog| {
+            dialog.busy_id = Some(version_id);
+            dialog.error = None;
+        });
+        let result = async {
+            let client = store::api_client_for(snapshot.server, snapshot.username).await?;
+            client
+                .restore_version(version_id, &snapshot.path)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        versions_dialog().update(|dialog| dialog.busy_id = None);
+        match result {
+            Ok(()) => {
+                store::okay(format!("Restored an older version of {name}"));
+                files_reload();
+                fetch_versions();
+            }
+            Err(error) => {
+                versions_dialog().update(|dialog| dialog.error = Some(error));
+            }
+        }
+    });
+}
+
+fn version_row(entry: ReadSignal<VersionEntry>) -> AnyElement {
+    let version = entry.get_untracked();
+    let version_id = version.id;
+    let meta = format!(
+        "{} · {}",
+        format_size(version.size),
+        relative_time(Some(version.created_at))
+    );
+    let busy = move || versions_dialog().with(|dialog| dialog.busy_id.is_some());
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(space::MD))
+        .p(px(space::MD))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .child(icon(Icon::Recent, 16.0).text_color(MUTED))
+        .child(
+            text(meta)
+                .flex_1()
+                .text_size(px(type_size::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(FG),
+        )
+        .child(button_icon(
+            Icon::Refresh,
+            "Restore",
+            ButtonKind::Secondary,
+            busy,
+            move || restore_version_entry(version_id),
+        ))
+        .into_element()
+}
+
+fn versions_dialog_body(snapshot: VersionsDialogState) -> AnyElement {
+    if snapshot.loading && snapshot.versions.is_none() {
+        return view()
+            .flex_col()
+            .items_center()
+            .gap(px(space::SM))
+            .p(px(space::XL))
+            .child(skeleton(220.0, 14.0))
+            .child(
+                text("Loading versions…")
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED),
+            )
+            .into_element();
+    }
+    if let Some(error) = snapshot.error.clone()
+        && snapshot.versions.is_none()
+    {
+        return view()
+            .flex_col()
+            .gap(px(space::SM))
+            .child(notice(Tone::Danger, error))
+            .child(button(
+                "Try again",
+                ButtonKind::Secondary,
+                false,
+                retry_versions,
+            ))
+            .into_element();
+    }
+    let Some(versions) = snapshot.versions else {
+        return view().into_element();
+    };
+    let mut body = view().flex_col().gap(px(space::SM));
+    if let Some(error) = snapshot.error {
+        body = body.child(notice(Tone::Danger, error));
+    }
+    if versions.is_empty() {
+        body = body.child(
+            text(
+                "No older versions yet. Saving the file again will keep the previous content here.",
+            )
+            .text_size(px(type_size::SMALL))
+            .text_color(MUTED),
+        );
+    } else {
+        body = body.child(
+            text("Restoring a version makes it current; the replaced content is kept as a version too.")
+                .text_size(px(type_size::MICRO))
+                .text_color(FAINT),
+        );
+        body = body.child(scroll().max_h(px(320.0)).child(
+            view().flex_col().gap(px(space::SM)).child(each(
+                move || {
+                    versions_dialog().with(|dialog| dialog.versions.clone().unwrap_or_default())
+                },
+                |version| version.id,
+                |version, _| version_row(version),
+            )),
+        ));
+    }
+    body.into_element()
+}
+
+fn versions_dialog_overlay() -> impl IntoElement {
+    let state = versions_dialog();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1155)
+        .bg(BACKDROP)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(470.0))
+                .max_w(relative(0.92))
+                .flex_col()
+                .gap(px(space::MD))
+                .p(px(space::LG))
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(
+                    text(move || state.with(|dialog| format!("Versions of “{}”", dialog.name)))
+                        .text_size(px(type_size::HEADING))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FG)
+                        .number_of_lines(2),
+                )
+                .child(
+                    text(move || state.with(|dialog| dialog.path.clone()))
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED)
+                        .number_of_lines(1),
+                )
+                .child(dynamic(move || versions_dialog_body(state.get())))
+                .child(view().flex_row().justify_end().child(button(
+                    "Close",
+                    ButtonKind::Secondary,
+                    false,
+                    close_versions_dialog,
+                ))),
+        )
+}
+
 fn prompt_overlay() -> impl IntoElement {
     let state = prompt();
     view()
@@ -5690,6 +6159,43 @@ mod tests {
     #[test]
     fn preview_images_encode_as_data_uris() {
         assert_eq!(preview_image_uri(&[1, 2, 3]), "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn usage_labels_and_bar_values_handle_quotas() {
+        let mut state = UsageUiState {
+            server: "https://cloud.example.com".to_string(),
+            username: "alice".to_string(),
+            loading: true,
+            info: None,
+        };
+        assert_eq!(usage_label(&state), "Loading…");
+        state.loading = false;
+        assert_eq!(usage_label(&state), "Unavailable");
+        state.info = Some(UsageInfo {
+            used_bytes: 1024,
+            quota_bytes: Some(0),
+            effective_quota_bytes: 0,
+            used_percent: 0,
+        });
+        assert_eq!(usage_label(&state), "1.0 KB used");
+        assert_eq!(state.info.as_ref().and_then(usage_bar_value), None);
+        state.info = Some(UsageInfo {
+            used_bytes: 1024,
+            quota_bytes: None,
+            effective_quota_bytes: 2048,
+            used_percent: 50,
+        });
+        assert_eq!(usage_label(&state), "1.0 KB of 2.0 KB");
+        assert_eq!(state.info.as_ref().and_then(usage_bar_value), Some(50.0));
+        assert!(!usage_is_high(&state));
+        state.info = Some(UsageInfo {
+            used_bytes: 1900,
+            quota_bytes: None,
+            effective_quota_bytes: 2048,
+            used_percent: 93,
+        });
+        assert!(usage_is_high(&state));
     }
 
     #[test]
