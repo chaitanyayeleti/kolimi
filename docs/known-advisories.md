@@ -1,10 +1,11 @@
 # Known dependency advisories (accepted)
 
 The entries below are accepted, upstream-blocked risks. Most are RustSec
-**warnings** (unmaintained / unsound); one (`RUSTSEC-2026-0459`) is a
-local-only vulnerability with no in-range fix. The explicitly ignored
-ones are listed in `.cargo/audit.toml` and `deny.toml` so the acceptance
-is intentional and `cargo deny` stays green.
+**warnings** (unmaintained / unsound); `RUSTSEC-2026-0459` is a local-only
+vulnerability with no in-range fix, and `RUSTSEC-2026-0620` only affects an
+inactive AVX-512 backend. The explicitly ignored ones are listed in
+`.cargo/audit.toml` and `deny.toml` so the acceptance is intentional and
+`cargo deny` stays green.
 
 ## Unmaintained warnings reported by cargo-audit
 
@@ -46,6 +47,23 @@ them visible and revisit when the upstream dependency moves.
   unsound path is not reachable here.
 - **Revisit when:** `tantivy` moves to `lru >= 0.18`, then remove the
   ignore.
+
+## RUSTSEC-2026-0620 — `curve25519-dalek` AVX-512 backend arithmetic bug
+
+- **Crate:** `curve25519-dalek` 4.1.3 · **Via:** `ed25519-dalek` 2.2 and
+  `x25519-dalek` 2.0 (MLS / E2EE). `curve25519-dalek` 5.0.0 was upgraded
+  to the fixed 5.1.1; 4.1.3 remains pinned by those crates.
+- **What it is:** incorrect scalar multiplication results on the
+  **AVX-512 backend**, which is only enabled on nightly with the unstable
+  AVX-512 cfg/target features or `-C target-cpu=native`. Fixed in
+  `curve25519-dalek >= 5.1.0`; the serial, fiat and AVX2 SIMD backends
+  are unaffected.
+- **Why accepted:** Kolimi builds on stable Rust without AVX-512 cfg or
+  `target-cpu` flags, so the affected backend is not compiled in. The
+  remaining 4.1.3 is semver-pinned by `ed25519-dalek 2.2` and
+  `x25519-dalek 2.0`.
+- **Revisit when:** `openmls`/`hpke-rs` moves to `ed25519-dalek` and
+  `x25519-dalek` 3, or any build enables AVX-512 backends.
 
 ## RUSTSEC-2026-0459 — bundled SQLite uninitialized page-cache memory
 
