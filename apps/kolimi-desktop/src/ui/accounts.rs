@@ -33,6 +33,7 @@ pub fn body() -> impl IntoElement {
             .gap(px(16.0))
             .flex_col()
             .child(hero())
+            .child(summary_strip())
             .child(sync_card())
             .child(account_list())
             .child(when(
@@ -164,6 +165,45 @@ fn hero() -> impl IntoElement {
                     .text_color(ACCENT),
                 ),
         )
+}
+
+fn summary_strip() -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(space::SM))
+        .flex_wrap()
+        .child(stat_chip(
+            "Accounts",
+            move || {
+                let n = store::settings().with(|s| s.accounts.len());
+                n.to_string()
+            },
+            Tone::Accent,
+        ))
+        .child(stat_chip(
+            "Synced folders",
+            move || {
+                let n: usize = store::settings()
+                    .with(|s| s.accounts.iter().map(|account| account.pairs.len()).sum());
+                n.to_string()
+            },
+            Tone::Neutral,
+        ))
+        .child(stat_chip(
+            "Encrypted folders",
+            move || {
+                let n: usize = store::settings().with(|s| {
+                    s.accounts
+                        .iter()
+                        .flat_map(|account| account.pairs.iter())
+                        .map(|pair| pair.encrypted_roots.len())
+                        .sum()
+                });
+                n.to_string()
+            },
+            Tone::Ok,
+        ))
 }
 
 fn status_detail_display(status: &SyncStatus) -> String {

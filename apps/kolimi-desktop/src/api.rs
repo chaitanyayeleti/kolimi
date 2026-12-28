@@ -72,7 +72,9 @@ impl fmt::Display for ApiError {
             ApiError::NotFound => f.write_str("not found"),
             ApiError::Conflict => f.write_str("that item already exists"),
             ApiError::RateLimited => f.write_str("too many attempts — wait a minute and try again"),
-            ApiError::Http { status, message } => write!(f, "server returned HTTP {status}: {message}"),
+            ApiError::Http { status, message } => {
+                write!(f, "server returned HTTP {status}: {message}")
+            }
             ApiError::Network(message) => write!(f, "cannot reach server: {message}"),
             ApiError::Decode(message) => write!(f, "unexpected server response: {message}"),
         }
