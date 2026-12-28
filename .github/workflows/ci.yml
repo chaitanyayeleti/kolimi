@@ -23,6 +23,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       desktop_app: ${{ steps.filter.outputs.desktop_app }}
       desktop_deps: ${{ steps.filter.outputs.desktop_deps }}
+      desktop_nsh: ${{ steps.filter.outputs.desktop_nsh }}
       browser: ${{ steps.filter.outputs.browser }}
       ui: ${{ steps.filter.outputs.ui }}
       packaging: ${{ steps.filter.outputs.packaging }}
@@ -52,6 +53,12 @@ jobs:
               - 'apps/kolimi-desktop/**'
               - '.github/workflows/desktop-release.yml'
             desktop_deps:
+              - 'crates/kolimi-sync/**'
+              - 'crates/kolimi-crypto/**'
+              - 'crates/kolimi-mls/**'
+              - 'crates/kolimi-chunk/**'
+            desktop_nsh:
+              - 'apps/kolimi-desktop-nsh/**'
               - 'crates/kolimi-sync/**'
               - 'crates/kolimi-crypto/**'
               - 'crates/kolimi-mls/**'
@@ -343,6 +350,132 @@ jobs:
       - name: Packaging check (${{ matrix.bundles }})
         working-directory: apps/kolimi-desktop
         run: cargo tauri build --bundles ${{ matrix.bundles }}
+
+  desktop-nsh:
+    name: desktop (NSH)
+    needs: changes
+    if: needs.changes.outputs.desktop_nsh == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/kolimi-desktop-nsh
+          key: desktop-nsh
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.1"
+      - name: Install Linux NSH dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev clang xvfb xauth desktop-file-utils appstream dbus x11-utils
+      - name: Check the desktop lockfile is current
+        run: cargo metadata --locked --manifest-path apps/kolimi-desktop-nsh/Cargo.toml > /dev/null
+      - name: Format and lint
+        working-directory: apps/kolimi-desktop-nsh
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Check and test (cargo + NSH headless)
+        working-directory: apps/kolimi-desktop-nsh
+        run: |
+          nsh check
+          nsh test
+      - name: Install appimagetool
+        run: |
+          mkdir -p "$RUNNER_TEMP/appimagetool"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/appimagetool/appimagetool" \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool/appimagetool" \
+            | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/appimagetool/appimagetool"
+          echo "NSH_APPIMAGETOOL=$RUNNER_TEMP/appimagetool/appimagetool" >> "$GITHUB_ENV"
+      - name: Package Linux (.deb and AppImage)
+        working-directory: apps/kolimi-desktop-nsh
+        run: |
+          set -euo pipefail
+          nsh package --target linux --format deb
+          nsh package --target linux --format appimage
+          ls -lh .nsh/out
+          test -x .nsh/out/Kolimi/Kolimi
+          test -f .nsh/out/Kolimi.tar.gz
+          test -x .nsh/out/Kolimi-x86_64.AppImage
+          shopt -s nullglob
+          debs=(.nsh/out/kolimi_*_amd64.deb)
+          test "${#debs[@]}" -eq 1
+          dpkg-deb --info "${debs[0]}"
+          dpkg-deb --contents "${debs[0]}" > /dev/null
+          depends="$(dpkg-deb --field "${debs[0]}" Depends)"
+          echo "$depends" | grep -q 'libgtk-4-1'
+          echo "$depends" | grep -q 'libwebkitgtk-6.0-4'
+          desktop-file-validate .nsh/out/Kolimi/dev.kolimi.desktop.nsh.desktop
+          appstreamcli validate --no-net .nsh/out/Kolimi/dev.kolimi.desktop.nsh.metainfo.xml
+      - name: Smoke-test packaged binary and AppImage
+        working-directory: apps/kolimi-desktop-nsh
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/kolimi-nsh-smoke"
+          mkdir -p "$smoke"
+          run_one() {
+            label="$1"
+            shift
+            set +e
+            APPIMAGE_EXTRACT_AND_RUN=1 \
+            DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/kolimi-no-session-bus \
+            KOLIMI_DESKTOP_CONFIG="$smoke/desktop.json" \
+            XDG_CONFIG_HOME="$smoke/config" \
+            xvfb-run -a timeout --signal=TERM 12s "$@" --settings > "$smoke/$label.log" 2>&1
+            status=$?
+            set -e
+            cat "$smoke/$label.log"
+            if [ "$status" -ne 124 ] && [ "$status" -ne 143 ]; then
+              echo "packaged Kolimi ($label) exited early with status $status" >&2
+              exit 1
+            fi
+          }
+          run_one app .nsh/out/Kolimi/Kolimi
+          run_one appimage .nsh/out/Kolimi-x86_64.AppImage
+      - name: Smoke-test single-instance second launch
+        working-directory: apps/kolimi-desktop-nsh
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/kolimi-nsh-single"
+          mkdir -p "$smoke"
+          cat > "$smoke/desktop.json" <<'JSON'
+          {"version":2,"accounts":[{"server":"https://kolimi.invalid","username":"smoke","pairs":[],"auto_approve_devices":true}],"autostart":false}
+          JSON
+          xvfb-run -a dbus-run-session -- bash -c '
+            set -euo pipefail
+            export GDK_BACKEND=x11 NO_AT_BRIDGE=1
+            export KOLIMI_DESKTOP_CONFIG="$1/desktop.json"
+            export XDG_CONFIG_HOME="$1/config"
+            .nsh/out/Kolimi/Kolimi --hidden > "$1/first.log" 2>&1 &
+            pid=$!
+            sleep 3
+            if xwininfo -root -tree | grep -q "\"Kolimi\":"; then
+              echo "hidden launch opened the main window" >&2
+              kill -KILL "$pid" 2>/dev/null || true
+              exit 1
+            fi
+            timeout 5s .nsh/out/Kolimi/Kolimi > "$1/second.log" 2>&1
+            ok=0
+            for _ in $(seq 1 25); do
+              if xwininfo -root -tree | grep -q "\"Kolimi\":"; then
+                ok=1
+                break
+              fi
+              sleep 0.2
+            done
+            if [ "$ok" -ne 1 ]; then
+              cat "$1/first.log" "$1/second.log" >&2
+            fi
+            kill -KILL "$pid" 2>/dev/null || true
+            test "$ok" -eq 1
+          ' _ "$smoke"
 
   packaging:
     name: packaging (deb, helm, install smoke)
