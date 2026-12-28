@@ -204,6 +204,28 @@ impl SessionClient {
         self.get("/api/me").await
     }
 
+    /// Updates display name/email; empty values clear that field.
+    pub async fn update_me(
+        &self,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<ProfileUpdate, ApiError> {
+        let clean = |value: Option<&str>| {
+            value
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        self.patch(
+            "/api/me",
+            &json!({
+                "display_name": clean(display_name),
+                "email": clean(email),
+            }),
+        )
+        .await
+    }
+
     /// Proves presence and returns a single-use re-auth token.
     pub async fn reauth(&self, password: &str, code: &str) -> Result<String, ApiError> {
         let mut body = json!({ "password": password });
@@ -467,6 +489,14 @@ pub struct MeInfo {
     pub must_change_password: bool,
     #[serde(default)]
     pub must_setup_mfa: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ProfileUpdate {
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

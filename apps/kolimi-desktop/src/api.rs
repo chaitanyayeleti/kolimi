@@ -4,15 +4,19 @@
 //! CSRF rules intact, and maps HTTP failures into stable app errors for the
 //! native screens.
 
+use std::collections::HashSet;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use fastcdc::v2020::StreamCDC;
 use futures_util::StreamExt;
+use kolimi_chunk::{AVG_CHUNK_SIZE, ChunkRef, Hash, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, Manifest};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// A stable error surface for native API calls.
@@ -752,6 +756,163 @@ impl ApiClient {
         Err(ApiError::from_response(status, &text))
     }
 
+    /// Uploads a local file through the content-addressed chunk API:
+    /// FastCDC chunk scan, `/api/chunks/exist` preflight, missing chunk PUTs
+    /// and an atomic manifest commit at `path`. Re-uploading/retrying reuses
+    /// chunks the server already has.
+    pub async fn upload_file_chunked<F>(
+        &self,
+        path: &str,
+        local: &Path,
+        cancel: CancellationToken,
+        on_progress: F,
+    ) -> Result<(), ApiError>
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        if cancel.is_cancelled() {
+            return Err(ApiError::Cancelled);
+        }
+        let metadata = tokio::fs::metadata(local).await.map_err(|error| {
+            ApiError::Io(format!(
+                "could not read local file {}: {error}",
+                local.display()
+            ))
+        })?;
+        let initial_total = metadata.len();
+        on_progress(0, initial_total);
+
+        let manifest = scan_manifest(local.to_path_buf(), cancel.clone()).await?;
+        let total = manifest.size;
+        on_progress(0, total);
+
+        let hashes: Vec<String> = manifest
+            .chunks
+            .iter()
+            .map(|chunk| chunk.hash.to_hex())
+            .collect();
+        let mut exist_body = serde_json::json!({ "hashes": hashes });
+        if !path.is_empty() {
+            exist_body["path"] = serde_json::json!(path);
+        }
+        let exist: ChunkExistResponse = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            result = self.post_json("/api/chunks/exist", &exist_body) => result?,
+        };
+        let mut missing: HashSet<Hash> = exist
+            .missing
+            .iter()
+            .filter_map(|hex| hex.parse::<Hash>().ok())
+            .collect();
+
+        if !missing.is_empty() {
+            let (tx, mut rx) = mpsc::unbounded_channel::<(Hash, Vec<u8>)>();
+            let scan_local = local.to_path_buf();
+            let scan_cancel = cancel.clone();
+            let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+                let file = std::fs::File::open(&scan_local).map_err(|error| {
+                    ApiError::Io(format!(
+                        "could not open local file {}: {error}",
+                        scan_local.display()
+                    ))
+                })?;
+                let stream = StreamCDC::new(file, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE, MAX_CHUNK_SIZE);
+                for result in stream {
+                    if scan_cancel.is_cancelled() {
+                        return Err(ApiError::Cancelled);
+                    }
+                    let chunk = result.map_err(|error| {
+                        ApiError::Io(format!(
+                            "could not read local file {}: {error}",
+                            scan_local.display()
+                        ))
+                    })?;
+                    let hash = Hash::of(&chunk.data);
+                    if tx.send((hash, chunk.data)).is_err() {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+            let mut completed = 0_u64;
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+                    next = rx.recv() => next,
+                };
+                let Some((hash, data)) = next else {
+                    break;
+                };
+                let len = data.len() as u64;
+                if missing.contains(&hash) {
+                    let chunk_path = chunk_url(path, &hash);
+                    let upload = self
+                        .http
+                        .put(self.url(&chunk_path))
+                        .basic_auth(&self.username, Some(&self.token))
+                        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                        .body(data);
+                    let response = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+                        result = upload.send() => result.map_err(|error| {
+                            if cancel.is_cancelled() {
+                                ApiError::Cancelled
+                            } else {
+                                ApiError::Network(error.to_string())
+                            }
+                        })?,
+                    };
+                    let status = response.status();
+                    if !status.is_success() {
+                        let text = response.text().await.unwrap_or_default();
+                        return Err(ApiError::from_response(status, &text));
+                    }
+                    missing.remove(&hash);
+                }
+                completed = completed.saturating_add(len);
+                on_progress(completed.min(total), total);
+            }
+            let scan_result = scan_handle
+                .await
+                .map_err(|error| ApiError::Io(format!("chunking task failed: {error}")))?;
+            scan_result?;
+        }
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", path)
+            .finish();
+        let body =
+            serde_json::to_vec(&manifest).map_err(|error| ApiError::Decode(error.to_string()))?;
+        let commit = self
+            .http
+            .put(self.url(&format!("/api/files?{query}")))
+            .basic_auth(&self.username, Some(&self.token))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(60 * 60))
+            .body(body);
+        let response = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::Cancelled),
+            result = commit.send() => result.map_err(|error| {
+                if cancel.is_cancelled() {
+                    ApiError::Cancelled
+                } else {
+                    ApiError::Network(error.to_string())
+                }
+            })?,
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ApiError::from_response(status, &text));
+        }
+        on_progress(total, total);
+        Ok(())
+    }
+
     /// Creates a user, group, or public link share through `POST /api/shares`.
     pub async fn create_share(&self, request: &NewShare) -> Result<ShareEntry, ApiError> {
         self.post_json("/api/shares", request).await
@@ -894,6 +1055,66 @@ impl ApiClient {
     /// Permanently deletes one trashed item.
     pub async fn purge_trash(&self, id: i64) -> Result<(), ApiError> {
         self.delete(&format!("/api/trash/{id}")).await
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChunkExistResponse {
+    #[serde(default)]
+    missing: Vec<String>,
+}
+
+fn chunk_url(path: &str, hash: &Hash) -> String {
+    if path.is_empty() {
+        return format!("/api/chunks/{}", hash.to_hex());
+    }
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("path", path)
+        .finish();
+    format!("/api/chunks/{}?{query}", hash.to_hex())
+}
+
+async fn scan_manifest(local: PathBuf, cancel: CancellationToken) -> Result<Manifest, ApiError> {
+    let scan_cancel = cancel.clone();
+    let handle = tokio::task::spawn_blocking(move || -> Result<Manifest, ApiError> {
+        let file = std::fs::File::open(&local).map_err(|error| {
+            ApiError::Io(format!(
+                "could not open local file {}: {error}",
+                local.display()
+            ))
+        })?;
+        let stream = StreamCDC::new(file, MIN_CHUNK_SIZE, AVG_CHUNK_SIZE, MAX_CHUNK_SIZE);
+        let mut chunks = Vec::new();
+        let mut size = 0_u64;
+        for result in stream {
+            if scan_cancel.is_cancelled() {
+                return Err(ApiError::Cancelled);
+            }
+            let chunk = result.map_err(|error| {
+                ApiError::Io(format!(
+                    "could not read local file {}: {error}",
+                    local.display()
+                ))
+            })?;
+            let len = u32::try_from(chunk.data.len())
+                .map_err(|_| ApiError::Io("chunk is too large".to_string()))?;
+            chunks.push(ChunkRef {
+                hash: Hash::of(&chunk.data),
+                len,
+            });
+            size = size.saturating_add(u64::from(len));
+        }
+        Ok(Manifest {
+            version: Manifest::VERSION,
+            size,
+            chunks,
+        })
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ApiError::Cancelled),
+        joined = handle => joined
+            .map_err(|error| ApiError::Io(format!("chunking task failed: {error}")))?,
     }
 }
 
@@ -1517,5 +1738,159 @@ mod tests {
             .unwrap();
         assert_eq!(result, Err(ApiError::Cancelled));
         server.join().unwrap();
+    }
+
+    type ChunkedStubResult = (
+        std::collections::HashMap<String, Vec<u8>>,
+        serde_json::Value,
+        String,
+    );
+
+    fn chunked_upload_stub_server() -> (String, std::thread::JoinHandle<ChunkedStubResult>) {
+        use std::collections::HashMap;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut chunks: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut manifest = serde_json::Value::Null;
+            let mut commit_target = String::new();
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let mut request = Vec::new();
+                let header_end;
+                loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        return (chunks, manifest, commit_target);
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_string();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let lower = line.to_ascii_lowercase();
+                        lower
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                let mut body = request[header_end + 4..].to_vec();
+                while body.len() < content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&buffer[..read]);
+                }
+                let first_line = headers.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let path_only = target.split('?').next().unwrap_or("");
+                let (status, content_type, response_body) =
+                    if method == "POST" && path_only == "/api/chunks/exist" {
+                        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        (
+                            "200 OK",
+                            "application/json",
+                            serde_json::json!({ "missing": value["hashes"] }).to_string(),
+                        )
+                    } else if method == "PUT" && path_only.starts_with("/api/chunks/") {
+                        let hash = path_only.trim_start_matches("/api/chunks/").to_string();
+                        chunks.insert(hash, body);
+                        ("201 Created", "application/json", String::new())
+                    } else if method == "PUT" && path_only == "/api/files" {
+                        manifest = serde_json::from_slice(&body).unwrap();
+                        commit_target = target.to_string();
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"content_id":"abc","size":1,"etag":"\"x\""}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            "404 Not Found",
+                            "application/json",
+                            r#"{"error":"unexpected"}"#.to_string(),
+                        )
+                    };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                if method == "PUT" && path_only == "/api/files" {
+                    break;
+                }
+            }
+            (chunks, manifest, commit_target)
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_uses_manifest_chunks_and_commits_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunked.bin");
+        let mut state = 0x1234_5678_u64;
+        let data: Vec<u8> = (0..1_200_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        let (server, handle) = chunked_upload_stub_server();
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let reports = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+        let sink = reports.clone();
+        client
+            .upload_file_chunked(
+                "/Docs/chunked.bin",
+                &path,
+                CancellationToken::new(),
+                move |sent, total| sink.lock().unwrap().push((sent, total)),
+            )
+            .await
+            .unwrap();
+        let (chunks, manifest, target) = handle.join().unwrap();
+        assert_eq!(manifest["size"], serde_json::json!(data.len() as u64));
+        let manifest_chunks = manifest["chunks"].as_array().unwrap();
+        assert!(!manifest_chunks.is_empty());
+        assert_eq!(chunks.len(), manifest_chunks.len());
+        for chunk in manifest_chunks {
+            let hash = chunk["hash"].as_str().unwrap();
+            let bytes = chunks.get(hash).unwrap();
+            assert_eq!(Hash::of(bytes).to_hex(), hash);
+            assert_eq!(chunk["len"], serde_json::json!(bytes.len() as u32));
+        }
+        assert!(target.contains("path=%2FDocs%2Fchunked.bin"));
+        let reports = reports.lock().unwrap().clone();
+        assert_eq!(
+            reports.last(),
+            Some(&(data.len() as u64, data.len() as u64))
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_returns_cancelled_before_scanning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        std::fs::write(&path, b"hello").unwrap();
+        let client = ApiClient::new("http://127.0.0.1:9", "alice", "app-password").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = client
+            .upload_file_chunked("/Docs/data.bin", &path, cancel, |_, _| {})
+            .await;
+        assert_eq!(result, Err(ApiError::Cancelled));
     }
 }
