@@ -9,11 +9,11 @@ use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 
 use crate::store;
-use crate::ui::gallery;
 use crate::ui::kit::file::{inspector_action, inspector_field, upload_item};
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
+use crate::ui::{accounts, gallery};
 
 /// Main navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -877,140 +877,12 @@ fn inspector_pane() -> impl IntoElement {
 }
 
 fn settings_screen() -> AnyElement {
-    let autostart = signal(store::settings().with_untracked(|s| s.autostart));
-    effect(move || {
-        let current = store::settings().with(|s| s.autostart);
-        if autostart.get_untracked() != current {
-            autostart.set(current);
-        }
-    });
     view()
         .flex_col()
         .flex_1()
         .h_full()
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .w_full()
-                    .max_w(px(780.0))
-                    .self_center()
-                    .px(px(space::XXL))
-                    .py(px(space::XL))
-                    .flex_col()
-                    .gap(px(space::LG))
-                    .child(card().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::MD))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(space::XS))
-                                    .child(
-                                        text("Accounts & Sync")
-                                            .text_size(px(type_size::HEADING))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG),
-                                    )
-                                    .child(
-                                        text("Sign in, choose synced folders and manage encryption in the native Accounts & Sync window.")
-                                            .text_size(px(type_size::SMALL))
-                                            .text_color(MUTED),
-                                    ),
-                            )
-                            .child(button_icon(
-                                Icon::Users,
-                                "Open Accounts & Sync",
-                                ButtonKind::Primary,
-                                false,
-                                store::open_settings_window,
-                            )),
-                    ))
-                    .child(card().child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::MD))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(space::XS))
-                                    .child(
-                                        text("Start Kolimi on login")
-                                            .text_size(px(type_size::BODY))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(FG),
-                                    )
-                                    .child(
-                                        text("Keeps synced folders current in the background after you sign in.")
-                                            .text_size(px(type_size::SMALL))
-                                            .text_color(MUTED),
-                                    ),
-                            )
-                            .child(toggle(
-                                autostart,
-                                "Start Kolimi on login",
-                                move |enabled| match store::set_autostart_enabled(enabled) {
-                                    Ok(()) => store::okay(if enabled {
-                                        "Kolimi will start on login"
-                                    } else {
-                                        "Kolimi will not start on login"
-                                    }),
-                                    Err(err) => {
-                                        autostart.set(!enabled);
-                                        store::error(err);
-                                    }
-                                },
-                            )),
-                    ))
-                    .child(card().child(
-                        view()
-                            .flex_col()
-                            .gap(px(space::SM))
-                            .child(
-                                text("Appearance")
-                                    .text_size(px(type_size::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG),
-                            )
-                            .child(
-                                text("Kolimi follows the system light or dark appearance with adaptive native design tokens.")
-                                    .text_size(px(type_size::SMALL))
-                                    .text_color(MUTED),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .gap(px(space::SM))
-                                    .child(badge("Adaptive", Tone::Accent))
-                                    .child(badge("Native Rust UI", Tone::Ok))
-                                    .child(badge("Fully native", Tone::Neutral)),
-                            ),
-                    ))
-                    .child(card().child(
-                        view()
-                            .flex_col()
-                            .gap(px(space::XS))
-                            .child(
-                                text("About")
-                                    .text_size(px(type_size::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(FG),
-                            )
-                            .child(
-                                text(format!(
-                                    "Kolimi Desktop {} · dev.kolimi.desktop · Native Shell (NSH)",
-                                    env!("CARGO_PKG_VERSION")
-                                ))
-                                .text_size(px(type_size::SMALL))
-                                .text_color(MUTED),
-                            ),
-                    )),
-            ),
-        )
+        .min_h(px(0.0))
+        .child(accounts::body())
         .into_element()
 }
 

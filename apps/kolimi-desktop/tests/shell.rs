@@ -50,7 +50,8 @@ fn native_shell_navigation_gallery_and_palette_work() -> Result<(), String> {
     app.press("label:Trash")?;
     app.wait_for("Restore deleted files or remove them permanently from your server.")?;
     app.press("label:Settings")?;
-    app.wait_for("Open Accounts & Sync")?;
+    app.wait_for("Sign in to servers and choose which local folders stay in sync.")?;
+    app.wait_for("Start Kolimi on login")?;
 
     // Component gallery renders the native kit and the virtualized list demo.
     app.press("label:Component gallery")?;
