@@ -1,15 +1,16 @@
 //! The main native Kolimi shell: sidebar navigation, header, screen
 //! placeholders, inspector, command palette, transfer tray and status bar.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use nsh_base::button as base_button;
+use nsh_base::{alert_dialog, button as base_button, input as base_input};
 use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 
-use crate::api::{BrowseEntry, BrowseResponse};
-use crate::config::relative_time;
+use crate::api::{self, BrowseEntry, BrowseResponse};
+use crate::config::{self, relative_time};
 use crate::store;
 use crate::ui::kit::file::{file_row, file_tile, inspector_action, inspector_field, upload_item};
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
@@ -119,6 +120,24 @@ struct FilesUiState {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct FilesJob(u64);
 
+#[derive(Clone, PartialEq)]
+enum PromptAction {
+    NewFolder,
+    Rename { path: String },
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct PromptState {
+    action: Option<PromptAction>,
+    title: String,
+    description: String,
+    placeholder: String,
+    value: String,
+    confirm: String,
+    busy: bool,
+    error: Option<String>,
+}
+
 /// The active main-window section.
 pub fn section() -> Section {
     global::<ActiveSection>().get().0
@@ -226,6 +245,8 @@ pub fn install_shortcuts() {
     let escape = on_key_with_handle("escape", always, |_| {
         if palette_is_open() {
             close_palette();
+        } else if prompt_is_open() {
+            close_prompt();
         }
     });
     let down = on_key_with_handle(
@@ -258,8 +279,9 @@ pub fn install_shortcuts() {
         }
     });
     effect(move || {
-        let pass_through = !palette_is_open();
-        escape.set_pass_through(pass_through);
+        let palette_open = palette_is_open();
+        let pass_through = !palette_open;
+        escape.set_pass_through(!(palette_open || prompt_is_open()));
         down.set_pass_through(pass_through);
         up.set_pass_through(pass_through);
         enter.set_pass_through(pass_through);
@@ -326,6 +348,7 @@ pub fn screen() -> impl IntoElement {
                 .child(status_bar()),
         )
         .child(when(palette_is_open, palette_overlay))
+        .child(when(prompt_is_open, prompt_overlay))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -691,6 +714,146 @@ fn files_ui() -> Signal<FilesUiState> {
     global::<FilesUiState>()
 }
 
+fn prompt() -> Signal<PromptState> {
+    global::<PromptState>()
+}
+
+fn prompt_is_open() -> bool {
+    prompt().with(|state| state.action.is_some())
+}
+
+fn close_prompt() {
+    prompt().set(PromptState::default());
+}
+
+fn open_prompt(
+    action: PromptAction,
+    title: impl Into<String>,
+    description: impl Into<String>,
+    placeholder: impl Into<String>,
+    value: impl Into<String>,
+    confirm: impl Into<String>,
+) {
+    prompt().set(PromptState {
+        action: Some(action),
+        title: title.into(),
+        description: description.into(),
+        placeholder: placeholder.into(),
+        value: value.into(),
+        confirm: confirm.into(),
+        busy: false,
+        error: None,
+    });
+}
+
+fn open_new_folder_prompt() {
+    open_prompt(
+        PromptAction::NewFolder,
+        "New folder",
+        "Create a folder in the current location.",
+        "Folder name",
+        "",
+        "Create",
+    );
+}
+
+fn open_rename_prompt(entry: &BrowseEntry) {
+    open_prompt(
+        PromptAction::Rename {
+            path: entry.path.clone(),
+        },
+        "Rename item",
+        format!("Rename “{}”.", entry.name),
+        "New name",
+        entry.name.clone(),
+        "Rename",
+    );
+}
+
+fn valid_entry_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("enter a name".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("that name is not allowed".to_string());
+    }
+    if name.chars().count() > 255 {
+        return Err("name is too long".to_string());
+    }
+    if name
+        .chars()
+        .any(|ch| ch == '/' || ch == '\\' || ch.is_control())
+    {
+        return Err("name cannot contain slashes or control characters".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn submit_prompt() {
+    let state = prompt().get_untracked();
+    let Some(action) = state.action.clone() else {
+        return;
+    };
+    if state.busy {
+        return;
+    }
+    let name = match valid_entry_name(&state.value) {
+        Ok(name) => name,
+        Err(error) => {
+            prompt().update(|state| state.error = Some(error));
+            return;
+        }
+    };
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        prompt().update(|state| state.error = Some("no account selected".to_string()));
+        return;
+    }
+    prompt().update(|state| {
+        state.busy = true;
+        state.error = None;
+    });
+    spawn(async move {
+        let result = async {
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            match &action {
+                PromptAction::NewFolder => {
+                    client
+                        .create_folder(&files.path, &name)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok::<String, String>(format!("Created {name}"))
+                }
+                PromptAction::Rename { path } => {
+                    let target = api::join_remote_path(&parent_path(path), &name);
+                    client
+                        .move_node(path, &target)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(format!("Renamed to {name}"))
+                }
+            }
+        }
+        .await;
+        match result {
+            Ok(message) => {
+                close_prompt();
+                files_ui().update(|state| state.selected = None);
+                store::okay(message);
+                files_reload();
+            }
+            Err(error) => {
+                prompt().update(|state| {
+                    state.busy = false;
+                    state.error = Some(error);
+                });
+            }
+        }
+    });
+}
+
 fn next_files_job() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -744,6 +907,120 @@ fn fetch_files() {
             }
         }
         state.set(next);
+    });
+}
+
+fn sanitize_download_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | '\0' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "download".to_string()
+    } else {
+        trimmed.chars().take(180).collect()
+    }
+}
+
+fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let base = sanitize_download_name(filename);
+    let candidate = dir.join(&base);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (base.clone(), String::new()),
+    };
+    for index in 1..1000 {
+        let path = dir.join(format!("{stem} ({index}){ext}"));
+        if !path.exists() {
+            return path;
+        }
+    }
+    candidate
+}
+
+fn move_entry_to_trash(entry: BrowseEntry) {
+    let name = entry.name.clone();
+    let path = entry.path.clone();
+    let answer = alert_dialog()
+        .title(format!("Move “{name}” to trash?"))
+        .description("You can restore it from Trash later.")
+        .cancel("cancel", "Cancel")
+        .destructive("trash", "Move to trash")
+        .show();
+    spawn(async move {
+        if !answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("trash"))
+        {
+            return;
+        }
+        let files = files_ui().get_untracked();
+        let result = async {
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            client
+                .trash_path(&path)
+                .await
+                .map_err(|error| error.to_string())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                files_ui().update(|state| state.selected = None);
+                store::okay(format!("Moved {name} to trash"));
+                files_reload();
+            }
+            Err(error) => store::error(error),
+        }
+    });
+}
+
+fn download_entry(entry: BrowseEntry) {
+    if entry.encrypted {
+        store::error("Encrypted files download after the E2EE unlock flow is added");
+        return;
+    }
+    let name = entry.name.clone();
+    let path = entry.path.clone();
+    spawn(async move {
+        let files = files_ui().get_untracked();
+        let result = async {
+            let client =
+                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            let bytes = client
+                .download(&path)
+                .await
+                .map_err(|error| error.to_string())?;
+            let dir = PathBuf::from(config::home_dir()).join("Downloads");
+            background(async move {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|error| format!("could not create Downloads: {error}"))?;
+                let destination = unique_download_path(&dir, &name);
+                std::fs::write(&destination, bytes)
+                    .map_err(|error| format!("could not save file: {error}"))?;
+                Ok::<String, String>(
+                    destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or(name),
+                )
+            })
+            .await
+            .map_err(|error| format!("download task failed: {error}"))?
+        }
+        .await;
+        match result {
+            Ok(file_name) => store::okay(format!("Downloaded {file_name}")),
+            Err(error) => store::error(error),
+        }
     });
 }
 
@@ -1180,8 +1457,11 @@ fn files_workspace() -> impl IntoElement {
                             Icon::Plus,
                             "New folder",
                             ButtonKind::Secondary,
-                            true,
-                            || {},
+                            move || {
+                                let state = files_ui().get();
+                                state.loading || state.response.is_none() || state.server.is_empty()
+                            },
+                            open_new_folder_prompt,
                         )),
                 )
                 .child(
@@ -1301,28 +1581,52 @@ fn inspector_pane() -> impl IntoElement {
                     .into_element(),
             }
         })))
+        .child(dynamic(move || {
+            let _ = files_ui().get();
+            match inspector_selection() {
+                Some(entry) => {
+                    let rename_entry = entry.clone();
+                    let trash_entry = entry.clone();
+                    let download_entry_value = entry.clone();
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .when(!entry.is_dir(), |actions| {
+                            actions.child(inspector_action(Icon::Download, "Download", move || {
+                                download_entry(download_entry_value.clone())
+                            }))
+                        })
+                        .child(inspector_action(Icon::Plus, "Rename", move || {
+                            open_rename_prompt(&rename_entry)
+                        }))
+                        .child(inspector_action(Icon::Trash, "Move to trash", move || {
+                            move_entry_to_trash(trash_entry.clone())
+                        }))
+                        .into_element()
+                }
+                None => view()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(inspector_action(Icon::Lock, "Accounts & Sync", || {
+                        navigate(Section::Settings)
+                    }))
+                    .child(inspector_action(Icon::Refresh, "Sync now", || {
+                        store::run_sync();
+                        store::okay("Sync started — see status");
+                    }))
+                    .child(inspector_action(
+                        Icon::Folder,
+                        "Open synced folder",
+                        store::open_first_folder,
+                    ))
+                    .child(inspector_action(Icon::Gallery, "Component gallery", || {
+                        navigate(Section::Gallery)
+                    }))
+                    .into_element(),
+            }
+        }))
         .child(
-            view()
-                .flex_col()
-                .gap(px(2.0))
-                .child(inspector_action(Icon::Lock, "Accounts & Sync", || {
-                    navigate(Section::Settings)
-                }))
-                .child(inspector_action(Icon::Refresh, "Sync now", || {
-                    store::run_sync();
-                    store::okay("Sync started — see status");
-                }))
-                .child(inspector_action(
-                    Icon::Folder,
-                    "Open synced folder",
-                    store::open_first_folder,
-                ))
-                .child(inspector_action(Icon::Gallery, "Component gallery", || {
-                    navigate(Section::Gallery)
-                })),
-        )
-        .child(
-            text("Folder and file actions will be wired next.")
+            text("Select a file or folder for quick actions.")
                 .text_size(px(type_size::MICRO))
                 .text_color(FAINT),
         )
@@ -1450,6 +1754,90 @@ fn status_tone(status: &crate::config::SyncStatus) -> Tone {
     }
 }
 
+fn prompt_overlay() -> impl IntoElement {
+    let state = prompt();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1100)
+        .bg(BACKDROP)
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .w(px(420.0))
+                .max_w(relative(0.9))
+                .flex_col()
+                .gap(px(space::MD))
+                .p(px(space::LG))
+                .rounded(px(radius::CARD))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(
+                    text(move || state.with(|prompt| prompt.title.clone()))
+                        .text_size(px(type_size::HEADING))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FG),
+                )
+                .child(
+                    text(move || state.with(|prompt| prompt.description.clone()))
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                )
+                .child(
+                    base_input()
+                        .value(move || state.with(|prompt| prompt.value.clone()))
+                        .on_change(move |text: &str| {
+                            state.update(|prompt| prompt.value = text.to_owned());
+                        })
+                        .on_submit(move |_: &str| submit_prompt())
+                        .placeholder(move || state.with(|prompt| prompt.placeholder.clone()))
+                        .placeholder_color(move || color(FAINT))
+                        .caret_color(move || color(ACCENT))
+                        .selection_color(move || color(ACCENT).opacity(0.28))
+                        .auto_focus(true)
+                        .select_text_on_focus(true)
+                        .h(px(36.0))
+                        .px(px(11.0))
+                        .text_size(px(type_size::BODY))
+                        .text_color(FG)
+                        .bg(SURFACE)
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(BORDER_STRONG)
+                        .focus(|s| {
+                            s.border_color(ACCENT)
+                                .outline(px(2.0))
+                                .outline_color(ACCENT.opacity(0.35))
+                                .outline_offset(px(1.0))
+                        }),
+                )
+                .child(when(
+                    move || state.with(|prompt| prompt.error.is_some()),
+                    move || {
+                        notice(Tone::Danger, move || {
+                            state.with(|prompt| prompt.error.clone().unwrap_or_default())
+                        })
+                    },
+                ))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(space::SM))
+                        .child(button("Cancel", ButtonKind::Ghost, false, close_prompt))
+                        .child(button(
+                            move || state.with(|prompt| prompt.confirm.clone()),
+                            ButtonKind::Primary,
+                            move || state.with(|prompt| prompt.busy),
+                            submit_prompt,
+                        )),
+                ),
+        )
+}
+
 fn palette_overlay() -> impl IntoElement {
     command_palette(
         palette_query_get,
@@ -1563,5 +1951,29 @@ fn handle_file_drop(event: &FileDropEvent) {
             "Queued {count} dropped file{} in the transfer tray",
             if count == 1 { "" } else { "s" }
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_names_are_validated() {
+        assert_eq!(valid_entry_name(" Docs ").unwrap(), "Docs");
+        assert!(valid_entry_name("").is_err());
+        assert!(valid_entry_name("..").is_err());
+        assert!(valid_entry_name("a/b").is_err());
+        assert!(valid_entry_name("a\\b").is_err());
+    }
+
+    #[test]
+    fn download_names_are_sanitized() {
+        assert_eq!(sanitize_download_name(""), "download");
+        let escaped = sanitize_download_name("../../etc/passwd");
+        assert!(!escaped.contains('/'));
+        assert!(!escaped.contains('\\'));
+        assert!(!escaped.starts_with('.'));
+        assert_eq!(sanitize_download_name("report.pdf"), "report.pdf");
     }
 }

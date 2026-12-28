@@ -253,6 +253,85 @@ impl ApiClient {
             .finish();
         self.get_json(&format!("/api/browse?{query}")).await
     }
+
+    fn dav_url(&self, path: &str) -> String {
+        let mut out = format!("{}/dav", self.base);
+        for segment in path
+            .trim_matches('/')
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+        {
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(segment.as_bytes()).collect();
+            out.push('/');
+            out.push_str(&encoded.replace('+', "%20"));
+        }
+        if path.is_empty() || path == "/" {
+            out.push('/');
+        }
+        out
+    }
+
+    async fn dav_request(&self, method: Method, path: &str) -> Result<reqwest::Response, ApiError> {
+        let response = self
+            .http
+            .request(method, self.dav_url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let text = response.text().await.unwrap_or_default();
+        if status == StatusCode::METHOD_NOT_ALLOWED && text.trim().is_empty() {
+            return Err(ApiError::Conflict);
+        }
+        Err(ApiError::from_response(status, &text))
+    }
+
+    /// Creates one folder under `parent` through WebDAV MKCOL.
+    pub async fn create_folder(&self, parent: &str, name: &str) -> Result<(), ApiError> {
+        let target = join_remote_path(parent, name);
+        let method =
+            Method::from_bytes(b"MKCOL").map_err(|error| ApiError::Decode(error.to_string()))?;
+        self.dav_request(method, &target).await?;
+        Ok(())
+    }
+
+    /// Renames or moves one node (metadata-only, works for encrypted nodes).
+    pub async fn move_node(&self, from: &str, to: &str) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "from": from, "to": to });
+        let _: serde_json::Value = self.post_json("/api/files/move", &body).await?;
+        Ok(())
+    }
+
+    /// Moves one node to the server trash through WebDAV DELETE.
+    pub async fn trash_path(&self, path: &str) -> Result<(), ApiError> {
+        self.dav_request(Method::DELETE, path).await?;
+        Ok(())
+    }
+
+    /// Downloads the raw bytes of a plaintext file through WebDAV GET.
+    pub async fn download(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let response = self.dav_request(Method::GET, path).await?;
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| ApiError::Network(error.to_string()))
+    }
+}
+
+/// Joins a server folder path and one file/folder name.
+pub fn join_remote_path(parent: &str, name: &str) -> String {
+    let parent = parent.trim_end_matches('/');
+    if parent.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +414,13 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, ApiError::NotFound);
+    }
+
+    #[test]
+    fn join_remote_path_normalizes_root() {
+        assert_eq!(join_remote_path("/", "Docs"), "/Docs");
+        assert_eq!(join_remote_path("/Docs", "Notes.md"), "/Docs/Notes.md");
+        assert_eq!(join_remote_path("/Docs/", "Sub"), "/Docs/Sub");
     }
 
     #[tokio::test]
