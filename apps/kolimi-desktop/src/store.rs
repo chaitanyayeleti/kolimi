@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use base64::Engine as _;
 use nsh_core::desktop::QuitMode;
 use nsh_core::element::desktop::{WindowRef, current_window, set_quit_mode};
 use nsh_core::notifications::Notification;
@@ -932,6 +933,139 @@ pub async fn api_client_for(server: String, username: String) -> Result<ApiClien
     })
     .await
     .map_err(|error| format!("account credentials task failed: {error}"))?
+}
+
+/// Downloads and decrypts an own encrypted file to `destination` using the
+/// unlocked E2EE passphrase from the keychain. Writes only plaintext to the
+/// caller-provided private temp path; returns the decoded display file name.
+pub async fn download_encrypted_file<F>(
+    server: String,
+    username: String,
+    path: String,
+    destination: PathBuf,
+    cancel: tokio_util::sync::CancellationToken,
+    on_progress: F,
+) -> Result<String, String>
+where
+    F: Fn(u64, Option<u64>) + Send + Sync + 'static,
+{
+    background(async move {
+        if cancel.is_cancelled() {
+            return Err("download cancelled".to_string());
+        }
+        let key = account_key(&server, &username);
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "Sign in to download files for this account".to_string())?;
+        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
+            "Encrypted files need E2EE unlocked in Accounts & Sync first".to_string()
+        })?;
+        let client = ApiClient::new(&server, &username, secrets.sync_password())
+            .map_err(|error| format!("account credentials task failed: {error}"))?;
+        let keyring_response: serde_json::Value = client
+            .get_json("/api/e2ee/keyring")
+            .await
+            .map_err(|error| format!("could not load E2EE keyring: {error}"))?;
+        let keyring_json = keyring_response["keyring"]
+            .as_str()
+            .ok_or_else(|| "server returned no E2EE keyring".to_string())?;
+        let keyring = kolimi_crypto::Keyring::from_json(keyring_json)
+            .map_err(|_| "Malformed E2EE keyring".to_string())?;
+        let (salt, params) = keyring
+            .passphrase_params()
+            .ok_or_else(|| "This keyring has no passphrase wrap".to_string())?;
+        let passphrase_for_kdf = passphrase.clone();
+        let kek = tokio::task::spawn_blocking(move || {
+            kolimi_crypto::kek_from_passphrase(&passphrase_for_kdf, &salt, &params)
+        })
+        .await
+        .map_err(|error| format!("key derivation task failed: {error}"))?
+        .map_err(|_| "Wrong E2EE passphrase".to_string())?;
+        let master = keyring
+            .unlock_with_kek(&kek)
+            .map_err(|_| "Wrong E2EE passphrase".to_string())?;
+
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &path)
+            .finish();
+        let key_response: serde_json::Value = client
+            .get_json(&format!("/api/files/key?{query}"))
+            .await
+            .map_err(|error| format!("could not load wrapped file key: {error}"))?;
+        let wrapped = base64::engine::general_purpose::STANDARD
+            .decode(key_response["wrapped_key"].as_str().unwrap_or_default())
+            .map_err(|_| "Malformed wrapped file key".to_string())?;
+        let file_key = master
+            .unwrap_file_key(&wrapped)
+            .map_err(|_| "Could not unwrap the file key".to_string())?;
+        let manifest: serde_json::Value = client
+            .get_json(&format!("/api/files/manifest?{query}"))
+            .await
+            .map_err(|error| format!("could not load file manifest: {error}"))?;
+        let chunks = manifest["chunks"].as_array().cloned().unwrap_or_default();
+        let total = manifest["size"]
+            .as_u64()
+            .or_else(|| {
+                Some(
+                    chunks
+                        .iter()
+                        .map(|chunk| chunk["len"].as_u64().unwrap_or(0))
+                        .sum(),
+                )
+            })
+            .unwrap_or(0);
+        on_progress(0, (total > 0).then_some(total));
+        let mut ciphertext = Vec::new();
+        let mut written = 0_u64;
+        for chunk in &chunks {
+            if cancel.is_cancelled() {
+                return Err("download cancelled".to_string());
+            }
+            let hash = chunk["hash"]
+                .as_str()
+                .ok_or_else(|| "Malformed chunk hash".to_string())?;
+            let bytes = client
+                .get_bytes(&format!("/api/chunks/{hash}?{query}"))
+                .await
+                .map_err(|error| format!("could not download encrypted chunk: {error}"))?;
+            written = written.saturating_add(bytes.len() as u64);
+            ciphertext.extend_from_slice(&bytes);
+            on_progress(written.min(total), (total > 0).then_some(total));
+        }
+        if cancel.is_cancelled() {
+            return Err("download cancelled".to_string());
+        }
+        // Rebuild from per-chunk ciphertext lengths using the manifest sizes.
+        let mut decrypted = Vec::new();
+        let mut offset = 0_usize;
+        for chunk in &chunks {
+            let len = chunk["len"].as_u64().unwrap_or(0) as usize;
+            let end = offset.saturating_add(len);
+            if end > ciphertext.len() {
+                return Err("Truncated encrypted file".to_string());
+            }
+            let part = file_key
+                .decrypt_chunk(&ciphertext[offset..end])
+                .map_err(|_| "Decryption failed (wrong key or corrupt data)".to_string())?;
+            decrypted.extend_from_slice(&part);
+            offset = end;
+        }
+        let plaintext = kolimi_crypto::unpad_file(&decrypted)
+            .map_err(|_| "Decryption failed (corrupt padding)".to_string())?;
+        tokio::fs::write(&destination, &plaintext)
+            .await
+            .map_err(|error| format!("could not write decrypted file: {error}"))?;
+        let decoded_path = kolimi_crypto::decode_name_path(&master, &path);
+        let name = decoded_path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("download")
+            .to_string();
+        Ok(name)
+    })
+    .await
+    .map_err(|error| format!("decrypt task failed: {error}"))?
 }
 
 // ---------------------------------------------------------------------------

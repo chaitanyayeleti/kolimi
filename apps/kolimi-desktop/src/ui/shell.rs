@@ -153,6 +153,7 @@ struct TransferTarget {
     server: String,
     username: String,
     path: String,
+    encrypted: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -700,6 +701,7 @@ fn start_upload_transfer(id: u64) {
             server: files.server.clone(),
             username: files.username.clone(),
             path: api::join_remote_path(&folder, &entry.name),
+            encrypted: false,
         };
         update_transfer(id, |entry| entry.target = Some(target.clone()));
         target
@@ -1693,30 +1695,37 @@ fn move_entry_to_trash(entry: BrowseEntry) {
 }
 
 fn download_entry(entry: BrowseEntry) {
-    if entry.encrypted
-        || files_ui().with(|state| {
-            state
-                .response
-                .as_ref()
-                .is_some_and(|response| response.encrypted)
-        })
-    {
-        store::error("Encrypted files download after the E2EE unlock flow is added");
-        return;
-    }
     let files = files_ui().get_untracked();
     if files.server.is_empty() || files.username.is_empty() {
         store::error("Sign in to an account before downloading");
         return;
     }
+    let encrypted = entry.encrypted
+        || files
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted);
     let target = TransferTarget {
         server: files.server,
         username: files.username,
         path: entry.path.clone(),
+        encrypted,
     };
     let id = add_download_transfer(&entry, target);
     start_download_transfer(id);
-    store::okay(format!("Downloading {}", entry.name));
+    store::okay(format!(
+        "Downloading {}{}",
+        entry.name,
+        if encrypted { " (decrypting)" } else { "" }
+    ));
+}
+
+fn total_to_unit(total: u64, percent: u32, sent: u64) -> u64 {
+    if total > 0 {
+        u64::from(percent)
+    } else {
+        sent / (64 * 1024)
+    }
 }
 
 fn start_download_transfer(id: u64) {
@@ -1766,9 +1775,6 @@ fn start_download_transfer(id: u64) {
             .await
             .map_err(|error| DownloadFailure::Message(format!("download task failed: {error}")))?
             .map_err(DownloadFailure::Message)?;
-            let client = store::api_client_for(target.server.clone(), target.username.clone())
-                .await
-                .map_err(DownloadFailure::Message)?;
             let last_percent = Arc::new(AtomicU64::new(u64::MAX));
             let progress_id = id;
             let on_progress = move |sent: u64, total: Option<u64>| {
@@ -1778,11 +1784,7 @@ fn start_download_transfer(id: u64) {
                 } else {
                     0
                 };
-                let unit = if total > 0 {
-                    u64::from(percent)
-                } else {
-                    sent / (64 * 1024)
-                };
+                let unit = total_to_unit(total, percent, sent);
                 if last_percent.swap(unit, Ordering::Relaxed) == unit {
                     return;
                 }
@@ -1799,17 +1801,40 @@ fn start_download_transfer(id: u64) {
                     }
                 });
             };
-            client
-                .download_file_stream(&target.path, &temp, cancel, on_progress)
+            let download_name = if target.encrypted {
+                store::download_encrypted_file(
+                    target.server.clone(),
+                    target.username.clone(),
+                    target.path.clone(),
+                    temp.clone(),
+                    cancel.clone(),
+                    on_progress,
+                )
                 .await
-                .map_err(|error| match error {
-                    api::ApiError::Cancelled => DownloadFailure::Cancelled,
-                    other => DownloadFailure::Message(other.to_string()),
-                })?;
+                .map_err(|error| {
+                    if cancel.is_cancelled() {
+                        DownloadFailure::Cancelled
+                    } else {
+                        DownloadFailure::Message(error)
+                    }
+                })?
+            } else {
+                let client = store::api_client_for(target.server.clone(), target.username.clone())
+                    .await
+                    .map_err(DownloadFailure::Message)?;
+                client
+                    .download_file_stream(&target.path, &temp, cancel.clone(), on_progress)
+                    .await
+                    .map_err(|error| match error {
+                        api::ApiError::Cancelled => DownloadFailure::Cancelled,
+                        other => DownloadFailure::Message(other.to_string()),
+                    })?;
+                name.clone()
+            };
             let saved_name = background({
                 let dir = dir.clone();
                 let temp = temp.clone();
-                let name = name.clone();
+                let name = download_name;
                 async move {
                     let destination = unique_download_path(&dir, &name);
                     if let Err(error) = std::fs::rename(&temp, &destination) {
@@ -1841,7 +1866,7 @@ fn start_download_transfer(id: u64) {
                 });
                 store::record_activity(
                     ActivityKind::Downloaded,
-                    &name,
+                    &file_name,
                     &target.path,
                     format!("Saved to Downloads/{file_name}"),
                     false,

@@ -461,6 +461,26 @@ impl ApiClient {
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         self.send(Method::GET, path, None).await
     }
+    /// Fetches raw bytes (chunk downloads) with the app-password credential.
+    pub async fn get_bytes(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let response = self
+            .http
+            .get(self.url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ApiError::from_response(status, &text));
+        }
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| ApiError::Network(error.to_string()))
+    }
 
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
