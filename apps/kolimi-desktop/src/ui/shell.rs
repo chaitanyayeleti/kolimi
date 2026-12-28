@@ -2102,10 +2102,6 @@ fn bulk_move_copy_selected(operation: MoveCopyOp) {
     if entries.is_empty() {
         return;
     }
-    if operation == MoveCopyOp::Copy && entries.iter().any(|entry| entry.encrypted) {
-        store::error("Encrypted items cannot be copied yet; download and upload instead");
-        return;
-    }
     let sources: Vec<DestinationSource> = entries
         .into_iter()
         .map(|entry| {
@@ -2817,6 +2813,22 @@ fn clear_preview() {
     }
 }
 
+fn preview_image_data_uri(bytes: &[u8], name: &str) -> Option<String> {
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return None;
+    };
+    let _ = name;
+    Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+}
+
 fn start_preview_fetch(key: PreviewKey) {
     let job = next_preview_job();
     global::<PreviewJob>().set(PreviewJob(job));
@@ -2826,27 +2838,47 @@ fn start_preview_fetch(key: PreviewKey) {
         outcome: None,
     });
     spawn(async move {
-        let result: Result<PreviewData, PreviewFailure> = async {
+        let result: Result<PreviewOutcome, PreviewFailure> = async {
+            if key.encrypted {
+                let (name, bytes) = store::decrypt_encrypted_file_bytes(
+                    key.server.clone(),
+                    key.username.clone(),
+                    key.path.clone(),
+                )
+                .await
+                .map_err(PreviewFailure::Error)?;
+                if let Some(uri) = preview_image_data_uri(&bytes, &name) {
+                    return Ok(PreviewOutcome::Image(uri));
+                }
+                if !bytes.iter().take(8192).any(|byte| *byte == 0) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    return Ok(PreviewOutcome::Text(preview_excerpt(&text)));
+                }
+                return Err(PreviewFailure::Unavailable(
+                    "No preview is available for this encrypted file type. Use Download to open."
+                        .to_string(),
+                ));
+            }
             let client = store::api_client_for(key.server.clone(), key.username.clone())
                 .await
                 .map_err(PreviewFailure::Error)?;
-            client
-                .preview(&key.path, 512)
-                .await
-                .map_err(|error| match error {
-                    api::ApiError::Unsupported => PreviewFailure::Unavailable(
-                        "No preview is available for this file type.".to_string(),
-                    ),
-                    other => PreviewFailure::Error(other.to_string()),
-                })
+            match client.preview(&key.path, 512).await {
+                Ok(PreviewData::Text(text)) => Ok(PreviewOutcome::Text(preview_excerpt(&text))),
+                Ok(PreviewData::Image(bytes)) => {
+                    Ok(PreviewOutcome::Image(preview_image_uri(&bytes)))
+                }
+                Err(api::ApiError::Unsupported) => Err(PreviewFailure::Unavailable(
+                    "No preview is available for this file type.".to_string(),
+                )),
+                Err(other) => Err(PreviewFailure::Error(other.to_string())),
+            }
         }
         .await;
         if global::<PreviewJob>().get_untracked().0 != job {
             return;
         }
         let outcome = match result {
-            Ok(PreviewData::Text(text)) => PreviewOutcome::Text(preview_excerpt(&text)),
-            Ok(PreviewData::Image(bytes)) => PreviewOutcome::Image(preview_image_uri(&bytes)),
+            Ok(outcome) => outcome,
             Err(PreviewFailure::Unavailable(message)) => PreviewOutcome::Unavailable(message),
             Err(PreviewFailure::Error(error)) => PreviewOutcome::Error(error),
         };
@@ -2862,16 +2894,6 @@ fn retry_preview() {
     let Some(key) = preview_ui().with(|state| state.key.clone()) else {
         return;
     };
-    if key.encrypted {
-        preview_ui().set(PreviewUiState {
-            key: Some(key),
-            loading: false,
-            outcome: Some(PreviewOutcome::Unavailable(
-                "Encrypted files can be previewed after the E2EE unlock flow arrives.".to_string(),
-            )),
-        });
-        return;
-    }
     start_preview_fetch(key);
 }
 
@@ -2884,17 +2906,6 @@ fn sync_preview() {
     };
     let current = preview_ui().get_untracked();
     if current.key.as_ref() == Some(&key) {
-        return;
-    }
-    if key.encrypted {
-        global::<PreviewJob>().set(PreviewJob(next_preview_job()));
-        preview_ui().set(PreviewUiState {
-            key: Some(key),
-            loading: false,
-            outcome: Some(PreviewOutcome::Unavailable(
-                "Encrypted files can be previewed after the E2EE unlock flow arrives.".to_string(),
-            )),
-        });
         return;
     }
     start_preview_fetch(key);
@@ -6911,13 +6922,12 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
         return;
     }
     if operation == MoveCopyOp::Copy
-        && (sources.iter().any(|source| source.encrypted)
-            || files
-                .response
-                .as_ref()
-                .is_some_and(|response| response.encrypted))
+        && files
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted)
     {
-        store::error("Encrypted items cannot be copied yet; download and upload instead");
+        store::error("Copies into encrypted folders are not supported yet");
         return;
     }
     let start = if files.path.is_empty() {

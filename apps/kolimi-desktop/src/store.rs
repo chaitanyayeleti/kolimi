@@ -1068,6 +1068,82 @@ where
     .map_err(|error| format!("decrypt task failed: {error}"))?
 }
 
+/// Decrypts an own encrypted file into memory and returns its decoded name
+/// and plaintext bytes (used by native previews).
+pub async fn decrypt_encrypted_file_bytes(
+    server: String,
+    username: String,
+    path: String,
+) -> Result<(String, Vec<u8>), String> {
+    background(async move {
+        let key = account_key(&server, &username);
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "Sign in to preview files for this account".to_string())?;
+        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
+            "Encrypted files need E2EE unlocked in Accounts & Sync first".to_string()
+        })?;
+        let client = ApiClient::new(&server, &username, secrets.sync_password())
+            .map_err(|error| format!("account credentials task failed: {error}"))?;
+        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &path)
+            .finish();
+        let key_response: serde_json::Value = client
+            .get_json(&format!("/api/files/key?{query}"))
+            .await
+            .map_err(|error| format!("could not load wrapped file key: {error}"))?;
+        let wrapped = base64::engine::general_purpose::STANDARD
+            .decode(key_response["wrapped_key"].as_str().unwrap_or_default())
+            .map_err(|_| "Malformed wrapped file key".to_string())?;
+        let file_key = master
+            .unwrap_file_key(&wrapped)
+            .map_err(|_| "Could not unwrap the file key".to_string())?;
+        let manifest: serde_json::Value = client
+            .get_json(&format!("/api/files/manifest?{query}"))
+            .await
+            .map_err(|error| format!("could not load file manifest: {error}"))?;
+        let chunks = manifest["chunks"].as_array().cloned().unwrap_or_default();
+        let mut ciphertext = Vec::new();
+        for chunk in &chunks {
+            let hash = chunk["hash"]
+                .as_str()
+                .ok_or_else(|| "Malformed chunk hash".to_string())?;
+            let bytes = client
+                .get_bytes(&format!("/api/chunks/{hash}?{query}"))
+                .await
+                .map_err(|error| format!("could not download encrypted chunk: {error}"))?;
+            ciphertext.extend_from_slice(&bytes);
+        }
+        let mut decrypted = Vec::new();
+        let mut offset = 0_usize;
+        for chunk in &chunks {
+            let len = chunk["len"].as_u64().unwrap_or(0) as usize;
+            let end = offset.saturating_add(len);
+            if end > ciphertext.len() {
+                return Err("Truncated encrypted file".to_string());
+            }
+            let part = file_key
+                .decrypt_chunk(&ciphertext[offset..end])
+                .map_err(|_| "Decryption failed (wrong key or corrupt data)".to_string())?;
+            decrypted.extend_from_slice(&part);
+            offset = end;
+        }
+        let plaintext = kolimi_crypto::unpad_file(&decrypted)
+            .map_err(|_| "Decryption failed (corrupt padding)".to_string())?;
+        let decoded_path = kolimi_crypto::decode_name_path(&master, &path);
+        let name = decoded_path
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("preview")
+            .to_string();
+        Ok((name, plaintext))
+    })
+    .await
+    .map_err(|error| format!("decrypt task failed: {error}"))?
+}
+
 async fn unlock_e2ee_master(
     client: &ApiClient,
     passphrase: &str,
