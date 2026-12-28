@@ -10,15 +10,48 @@ use crate::ui::kit::button::{ButtonKind, icon_button};
 use crate::ui::kit::feedback::progress_bar;
 use crate::ui::kit::icon::{Icon, icon};
 
+fn selection_box(checked: impl IntoReactive<bool>) -> impl IntoElement {
+    let checked = checked.into_reactive();
+    let checked_bg = checked.clone();
+    let checked_border = checked.clone();
+    let checked_tick = checked.clone();
+    let checked_color = checked;
+    view()
+        .size(px(18.0))
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(move || {
+            if checked_border.get() {
+                ACCENT
+            } else {
+                BORDER_STRONG
+            }
+        })
+        .bg(move || if checked_bg.get() { ACCENT } else { SURFACE })
+        .child(
+            text(move || if checked_tick.get() { "✓" } else { "" })
+                .text_size(px(11.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(move || if checked_color.get() { ACCENT_FG } else { FG }),
+        )
+}
+
 /// A file row in the list view.
 pub fn file_row(
     glyph: Icon,
     name: impl IntoReactive<SharedString>,
     meta: impl IntoReactive<SharedString>,
     selected: impl IntoReactive<bool>,
+    select_mode: impl IntoReactive<bool>,
+    checked: impl IntoReactive<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let selected = selected.into_reactive();
+    let select_mode = select_mode.into_reactive();
+    let checked = checked.into_reactive();
     let selected_state = selected.clone();
     let selected_bg = selected.clone();
     let selected_tile = selected.clone();
@@ -46,6 +79,10 @@ pub fn file_row(
                 .outline_color(ACCENT)
                 .outline_offset(px(-2.0))
         })
+        .child(when(
+            move || select_mode.get(),
+            move || selection_box(checked.clone()),
+        ))
         .child(
             view()
                 .size(px(28.0))
@@ -90,9 +127,13 @@ pub fn file_tile(
     name: impl IntoReactive<SharedString>,
     meta: impl IntoReactive<SharedString>,
     selected: impl IntoReactive<bool>,
+    select_mode: impl IntoReactive<bool>,
+    checked: impl IntoReactive<bool>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let selected = selected.into_reactive();
+    let select_mode = select_mode.into_reactive();
+    let checked = checked.into_reactive();
     let selected_state = selected.clone();
     let selected_border = selected.clone();
     let selected_bg = selected.clone();
@@ -126,6 +167,10 @@ pub fn file_tile(
                 .outline_color(ACCENT)
                 .outline_offset(px(2.0))
         })
+        .child(when(
+            move || select_mode.get(),
+            move || selection_box(checked.clone()),
+        ))
         .child(
             view()
                 .size(px(52.0))

@@ -310,6 +310,8 @@ fn files_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl 
                                 name,
                                 meta,
                                 move || selected.get() == index,
+                                false,
+                                false,
                                 move || selected.set(index),
                             )
                         })),
@@ -347,6 +349,8 @@ fn files_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl 
                         name,
                         meta,
                         move || selected.get() == index,
+                        false,
+                        false,
                         move || selected.set(index),
                     )
                 })),
