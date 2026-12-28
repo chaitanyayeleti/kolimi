@@ -995,7 +995,7 @@ fn sidebar() -> impl IntoElement {
     let usage_state = usage_ui();
     effect(move || match current_files_account() {
         Some((server, username)) => {
-            let snapshot = usage_state.get();
+            let snapshot = usage_state.get_untracked();
             if snapshot.server != server || snapshot.username != username {
                 usage_state.set(UsageUiState {
                     server,
@@ -2131,7 +2131,7 @@ fn files_workspace() -> impl IntoElement {
     let state = files_ui();
     effect(move || match current_files_account() {
         Some((server, username)) => {
-            let snapshot = state.get();
+            let snapshot = state.get_untracked();
             if snapshot.server != server || snapshot.username != username {
                 open_files_account(server, username);
             } else if !snapshot.loading && snapshot.response.is_none() && snapshot.error.is_none() {
@@ -2978,7 +2978,7 @@ fn trash_screen() -> AnyElement {
     let state = trash_ui();
     effect(move || match current_files_account() {
         Some((server, username)) => {
-            let snapshot = state.get();
+            let snapshot = state.get_untracked();
             if snapshot.server != server || snapshot.username != username {
                 open_trash_account(server, username);
             } else if !snapshot.loading && snapshot.entries.is_none() && snapshot.error.is_none() {
@@ -3873,7 +3873,7 @@ fn shared_screen() -> AnyElement {
     let state = shared_ui();
     effect(move || match current_files_account() {
         Some((server, username)) => {
-            let snapshot = state.get();
+            let snapshot = state.get_untracked();
             if snapshot.server != server || snapshot.username != username {
                 open_shared_account(server, username);
             } else if !snapshot.loading
@@ -4409,7 +4409,7 @@ fn search_screen() -> AnyElement {
     let state = search_ui();
     effect(move || match current_files_account() {
         Some((server, username)) => {
-            let snapshot = state.get();
+            let snapshot = state.get_untracked();
             if snapshot.server != server || snapshot.username != username {
                 state.set(SearchUiState {
                     server,
