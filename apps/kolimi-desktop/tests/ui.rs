@@ -23,7 +23,6 @@ fn empty_state_and_add_account_form_render() -> Result<(), String> {
     app.wait_for("No accounts yet")?;
     app.wait_for("Add account")?;
     app.wait_for("Connect another Kolimi server")?;
-    app.wait_for("Use current web session")?;
     app.wait_for("Start Kolimi on login")?;
     app.wait_for("Keys stay on this device. The server never receives your passphrase.")?;
 
@@ -33,6 +32,7 @@ fn empty_state_and_add_account_form_render() -> Result<(), String> {
 
     // The autostart switch writes the same XDG entry the tray menu uses and
     // persists the setting shared with the tray's checkbox (Linux only).
+    #[cfg(target_os = "linux")]
     let autostart = dir.path().join("autostart").join("kolimi-desktop.desktop");
     app.press("label:Start Kolimi on login")?;
     #[cfg(target_os = "linux")]

@@ -4,43 +4,48 @@ The Kolimi desktop client, written in pure Rust with
 [Native Shell](https://github.com/longbridge/nsh). It is a separate Cargo
 workspace and keeps the application id `dev.kolimi.desktop`.
 
-- **No TSX, no QuickJS, no dynamic UI packages.** UI, state, sync, keychain and
-  auth are Rust.
+- **No WebView, no TSX, no QuickJS, no dynamic UI packages.** The window,
+  components, state, sync, keychain and auth are all native Rust.
 - Shares `~/.config/kolimi/desktop.json`, the `kolimi-desktop` keychain
   service and the `kolimi-sync` crate with existing installations, so
   accounts and synced folders carry over without re-entering anything.
-- Main window: the server's `/app/` UI in an NSH `WebView` with the injected
-  Sync sidebar item/offline banner and a same-origin web-session linking flow
-  (the page creates the app password via `/api/me/app-passwords` and posts it
-  back over `window.nsh.postMessage`).
-- Native **Accounts & Sync** window: accounts, sign-in/out, TOTP re-auth,
-  web-session linking, sync folders (add/edit/remove, encrypted roots, MLS),
-  E2EE setup/unlock/forget, auto-approve devices, device enrollment/approval,
-  pinned recipient keys and MLS sharing actions.
-- Tray: live sync status, Open Kolimi, Open folder, Sync now, Pause/Resume,
-  Start on login (XDG autostart with `--hidden`), Accounts & Sync…, Quit.
-  Tray actions and a second launch (`singleInstance`, `reopen`) focus an
-  already-open window instead of opening a duplicate, and trigger a sync.
-- Background sync uses `kolimi_sync::sync_once_rooted` and handles
+- **Native main window shell:** sidebar sections (Files, Shared, Recent,
+  Trash, Settings, Admin and the component gallery), toolbar, command
+  palette (`Ctrl/⌘ K`), inspector pane, file drop/picker transfer tray,
+  status bar and adaptive light/dark design tokens.
+- **Native component kit:** buttons, fields, search, toggles, badges,
+  progress, notices, segmented controls, nav rows, breadcrumbs, file rows/
+  tiles, upload items, inspector rows and a native vector icon set in
+  `src/ui/kit/`.
+- **Native Accounts & Sync window:** accounts, sign-in/out, TOTP re-auth,
+  sync folders (add/edit/remove, encrypted roots, MLS), E2EE setup/unlock/
+  forget, auto-approve devices, device enrollment/approval, pinned
+  recipient keys and MLS sharing actions.
+- **Tray:** live sync status, Open Kolimi, Open folder, Sync now, Pause/
+  Resume, Start on login (XDG autostart with `--hidden`), Accounts & Sync…,
+  Quit. Tray actions and a second launch (`singleInstance`, `reopen`) focus
+  an already-open window instead of opening a duplicate, and trigger a sync.
+- **Background sync:** uses `kolimi_sync::sync_once_rooted` and handles
   auto-approve, account-state propagation, conflicts, locked encryption,
-  offline mode and notifications. Downloads go to `~/Downloads`.
-- E2EE passphrases and app passwords stay in the OS keychain (with the
-  session-keyring / `0600` fallback on Linux). Startup does not block on the
-  keychain: account status probes run in the background. The remote server
-  origin never receives local folder paths: the injected status object strips
-  `pairs`.
-- `nsh.json` declares the minimum capabilities the app uses (`windows`,
-  `notifications`, `application`) and restricts the main web view to the
-  configured server's exact origin via `webview.runtimeOrigin` +
-  `allowOrigin`, blocking top-level navigation to any other origin.
+  offline mode and notifications.
+- **Credentials:** E2EE passphrases and app passwords stay in the OS keychain
+  (with the session-keyring / `0600` fallback on Linux). Startup does not
+  block on the keychain: account status probes run in the background.
+- `nsh.json` declares the minimum capabilities (`windows`, `notifications`,
+  `application`); there is no `webview` capability.
+
+The current native shell is the Phase 1 foundation of the full-native rework
+in [`docs/plans/native-desktop.md`](../../docs/plans/native-desktop.md).
+File, sharing, preview and admin workflows from the server APIs are being
+connected natively in the next phases; the browser Leptos UI remains the
+browser client.
 
 ## Platforms and requirements
 
-- **Linux:** GTK 4.14+ and WebKitGTK 6.0 at runtime. Build/test needs
-  `libgtk-4-dev`, `libwebkitgtk-6.0-dev`, `clang` and `pkgconf` (Debian/Ubuntu
-  names). AppImage uses the system GTK/WebKitGTK rather than bundling them.
-- **Windows:** Windows 10 1809+ with the WebView2 Runtime. Build needs Visual
-  Studio Build Tools and LLVM/libclang.
+- **Linux:** GTK 4.14+ at runtime. Build/test needs `libgtk-4-dev`, `clang`
+  and `pkgconf` (Debian/Ubuntu names). No WebKitGTK dependency.
+- **Windows:** Windows 10+ build needs Visual Studio Build Tools and
+  LLVM/libclang. No WebView2 Runtime requirement.
 - **macOS:** macOS 14+, built with Xcode Command Line Tools. NSH 0.11.1
   deploys the Mac app arm64 by default unless `--arch` is set.
 - Packaging/development needs the `nsh` CLI matching the `nsh-*` crates
@@ -105,8 +110,7 @@ Outputs under `.nsh/out/`:
 
 - Linux: `Kolimi/`, `Kolimi.tar.gz`, `kolimi_<version>_amd64.deb`,
   `Kolimi-x86_64.AppImage`; the `.deb` installs under
-  `/usr/lib/dev.kolimi.desktop` with `/usr/bin/Kolimi` and depends on
-  `libgtk-4-1` and `libwebkitgtk-6.0-4`.
+  `/usr/lib/dev.kolimi.desktop` with `/usr/bin/Kolimi`.
 - Windows: `Kolimi\`, `Kolimi.zip`, `Kolimi.iss` and, with Inno Setup 6,
   `Kolimi-setup.exe` (per-user installer).
 - macOS: `Kolimi.app`.
@@ -121,20 +125,23 @@ and builds the Windows zip/installer and macOS app.
 ```
 src/
   main.rs           nsh_platform_* run_app entry
-  lib.rs            App root: windows, tray effect, status push
+  lib.rs            App root: native windows, tray, shortcuts
   config.rs         desktop.json, v1 migration, paths, autostart, status model
   secrets.rs        keychain / session keyring / fallback, v1 secret migration
   auth.rs           /api/session login, Basic validation, app passwords
   store.rs          reactive state + commands (sync, accounts, E2EE, MLS, devices)
   ui/
-    theme.rs        Kolimi palette as adaptive colors
-    controls.rs     styled buttons, buttons with states, fields, badges, switch
+    design.rs       adaptive design tokens: colors, spacing, radii, type, motion
+    kit/            native Rust component kit (buttons, fields, icons, files…)
+    shell.rs        main native shell: sidebar, header, palette, tray, status
+    gallery.rs      component gallery screen
     accounts.rs     native Accounts & Sync window
-    main_window.rs  main WebView window + injected script + downloads
-tests/ui.rs         headless UI smoke test
-tests/account.rs    headless Accounts & Sync tests
+    toast.rs        shared toast overlay
+tests/ui.rs         headless Accounts & Sync smoke test
+tests/account.rs    headless account-card tests
+tests/shell.rs      headless shell/navigation/gallery/palette tests
 tests/reopen.rs     headless second-launch/reopen window tests
 tests/live.rs       ignored real-server end-to-end test
-theme.json          shadcn cssVars tokens for NSH components/dialogs
+theme.json          adaptive CSS tokens for NSH-native dialogs/components
 nsh.json            app metadata, capabilities and store/package metadata
 ```

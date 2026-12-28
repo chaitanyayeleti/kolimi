@@ -93,15 +93,17 @@ cargo vet --locked
   `cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml`.
   Build/test/lint from that directory with `nsh check`, `nsh test`,
   `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` using
-  `nsh` 0.11.1. The main WebView loads the server's `/app/` UI; Accounts &
-  Sync is native Rust in `src/ui/accounts.rs`, not HTML/JS. Package with
+  `nsh` 0.11.1. The app is fully native Rust with no WebView: design tokens
+  live in `src/ui/design.rs`, the component kit in `src/ui/kit/`, the main
+  shell in `src/ui/shell.rs`, the component gallery in `src/ui/gallery.rs`
+  and Accounts & Sync in `src/ui/accounts.rs`. Package with
   `nsh package --target linux --format deb` / `appimage`,
   `nsh package --target windows`, or `nsh package --target macos`.
-  Linux needs `libgtk-4-dev`, `libwebkitgtk-6.0-dev`, `clang` and `pkgconf`
-  (GTK 4.14+, WebKitGTK 6.0); Windows needs VS Build Tools + LLVM/WebView2;
-  macOS needs macOS 14+ and Xcode CLT. Windows/macOS artifacts are unsigned
-  until signing certificates are configured; macOS defaults to arm64.
-  Windows/macOS native autostart is not wired (Linux uses XDG autostart).
+  Linux needs `libgtk-4-dev`, `clang` and `pkgconf` (GTK 4.14+); Windows
+  needs VS Build Tools + LLVM; macOS needs macOS 14+ and Xcode CLT.
+  Windows/macOS artifacts are unsigned until signing certificates are
+  configured; macOS defaults to arm64. Windows/macOS native autostart is not
+  wired (Linux uses XDG autostart).
 - Fuzz: nightly, from `fuzz/` (`cd fuzz && cargo fuzz run <target>`). Targets
   are `chunk_roundtrip`, `preview_image`, `e2ee_decrypt` and `mls_keyring`;
   CI only runs the first three, so run `mls_keyring` yourself for keyring work.

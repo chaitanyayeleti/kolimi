@@ -60,9 +60,6 @@ struct CloseTipShown(bool);
 struct LockedTipShown(bool);
 
 #[derive(Clone, Default)]
-struct ActiveMainWeb(Option<ElementRef>);
-
-#[derive(Clone, Default)]
 struct WindowRefs(std::rc::Rc<std::cell::RefCell<WindowRefsInner>>);
 
 #[derive(Default)]
@@ -224,31 +221,6 @@ pub fn init() {
             timer(SYNC_INTERVAL).await;
         }
     });
-}
-
-pub fn set_main_web(web: Option<ElementRef>) {
-    global::<ActiveMainWeb>().set(ActiveMainWeb(web));
-}
-
-pub fn main_web() -> Option<ElementRef> {
-    global::<ActiveMainWeb>().with_untracked(|w| w.0)
-}
-
-/// Asks the page in the main window to create an app password from its web
-/// session and post it back.
-pub fn request_web_session_link() -> Result<(), String> {
-    if !main_open().get_untracked() {
-        return Err("open the Kolimi window and sign in first".to_string());
-    }
-    let Some(web) = main_web() else {
-        return Err("open the Kolimi window and sign in first".to_string());
-    };
-    let message = serde_json::json!({
-        "type": "kolimi-link-session",
-        "device": config::device_label(),
-    });
-    web.post_message(message.to_string());
-    Ok(())
 }
 
 pub fn toast(text: impl Into<String>, error: bool) {
@@ -1188,62 +1160,6 @@ pub async fn remove_account(server: String, username: String) -> Result<(), Stri
         settings
             .accounts
             .retain(|account| !(account.server == server && account.username == username));
-        Ok(())
-    })?;
-    refresh_account_meta();
-    run_sync();
-    Ok(())
-}
-
-/// Adds the account linked from the main window's web session.
-pub async fn complete_web_session(
-    server: String,
-    username: String,
-    app_password: String,
-) -> Result<(), String> {
-    let server = config::normalize_server(&server);
-    if config::validate_server_url(&server).is_err() {
-        return Err("the web session is not on a valid server URL".to_string());
-    }
-    let server_clone = server.clone();
-    let username_clone = username.clone();
-    background(async move {
-        let key = account_key(&server_clone, &username_clone);
-        let previous = secrets::keyring_get(&key);
-        if let Some(old) = previous
-            .as_ref()
-            .and_then(|secrets| secrets.app_password.as_deref())
-        {
-            auth::revoke_app_password(&server_clone, &username_clone, old).await;
-        }
-        let e2ee_passphrase = previous
-            .as_ref()
-            .and_then(|secrets| secrets.e2ee_passphrase.clone());
-        let password = previous.map(|secrets| secrets.password).unwrap_or_default();
-        secrets::store_secrets(
-            &key,
-            &Secrets {
-                password,
-                e2ee_passphrase,
-                app_password: Some(app_password),
-            },
-        );
-    })
-    .await
-    .map_err(|error| format!("link session task failed: {error}"))?;
-    mutate_settings(|settings| {
-        if !settings
-            .accounts
-            .iter()
-            .any(|account| account.server == server && account.username == username)
-        {
-            settings.accounts.push(Account {
-                server: server.clone(),
-                username: username.clone(),
-                pairs: Vec::new(),
-                auto_approve_devices: true,
-            });
-        }
         Ok(())
     })?;
     refresh_account_meta();

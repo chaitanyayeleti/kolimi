@@ -1,6 +1,9 @@
-//! The desktop UI modules.
+//! The desktop UI modules: design tokens, native component kit, shell,
+//! Accounts & Sync, gallery and shared overlays.
 
 pub mod accounts;
-pub mod controls;
-pub mod main_window;
-pub mod theme;
+pub mod design;
+pub mod gallery;
+pub mod kit;
+pub mod shell;
+pub mod toast;

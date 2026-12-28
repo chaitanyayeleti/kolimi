@@ -240,10 +240,11 @@ Configure `/etc/kolimi/kolimi.env`, then enable `kolimi.service`.
 ## Desktop client
 
 The native desktop client lives in `apps/kolimi-desktop` and is built with
-Native Shell (NSH) and Rust. It loads the server's `/app/` UI, adds native
-Accounts & Sync, a tray and background sync, and keeps credentials in the
-OS keychain. Desktop releases attach Linux `.deb`, AppImage and tarball;
-Windows `.zip` and Inno Setup installer; and macOS `.app` zip.
+Native Shell (NSH) and Rust. It has a fully native Rust UI with no WebView:
+a modern shell and component kit, native Accounts & Sync, a tray and
+background sync, with credentials in the OS keychain. Desktop releases attach
+Linux `.deb`, AppImage and tarball; Windows `.zip` and Inno Setup installer;
+and macOS `.app` zip.
 
 **Linux:**
 
@@ -255,8 +256,8 @@ sudo dpkg -i kolimi_*.deb
 chmod +x Kolimi-*.AppImage && ./Kolimi-*.AppImage
 ```
 
-Linux needs GTK 4.14+ and WebKitGTK 6.0 (`libgtk-4-1`,
-`libwebkitgtk-6.0-4` on Ubuntu 24.04).
+Linux needs GTK 4.14+ (`libgtk-4-1` on Ubuntu 24.04); no WebView runtime is
+required.
 
 **Windows:** download `Kolimi.zip` or `Kolimi-setup.exe` from the Desktop
 Release and run it. The build is currently unsigned, so SmartScreen may warn.
@@ -281,8 +282,8 @@ config directory (non-secret fields only); the account password (for E2EE
 re-authentication), sync app password, and E2EE passphrase go to the system
 keychain. Linux has a session-keyring and warned file fallback; autostart is
 currently XDG-only on Linux. See [clients.md](clients.md#desktop-app) for
-sign-in, passkey-only linking, folder pairing, encryption/MLS options, and
-troubleshooting.
+sign-in, passkey-only app-password sign-in, folder pairing, encryption/MLS
+options, and troubleshooting.
 
 ## Manual / from source
 

@@ -6,11 +6,8 @@ use nsh_core::prelude::*;
 
 use crate::config::{Account, SyncPair, SyncStatus, account_key, relative_time};
 use crate::store::{self, EnrollmentView, RecipientView};
-use crate::ui::controls::{
-    ButtonKind, Tone, badge, brand_mark, button, card, checkbox_row, divider, dot, field,
-    muted_text, text_input, toggle,
-};
-use crate::ui::theme::*;
+use crate::ui::kit::prelude::*;
+use crate::ui::toast;
 
 /// The Accounts & Sync window content.
 pub fn screen() -> impl IntoElement {
@@ -58,7 +55,7 @@ pub fn screen() -> impl IntoElement {
                     ),
                 ),
         )
-        .child(toast_overlay())
+        .child(toast::overlay())
 }
 
 fn topbar() -> impl IntoElement {
@@ -638,7 +635,7 @@ fn signed_out_section(server: String, username: String) -> AnyElement {
         .rounded(px(radius::INSET))
         .bg(BG_SOFT)
         .child(
-            text("Sign in again to resume background sync and manage encryption. This is separate from the web app so sync works while the window is closed.")
+            text("Sign in again to resume background sync and manage encryption. Sync keeps working while the window is closed.")
                 .text_size(px(12.0))
                 .text_color(MUTED),
         )
@@ -656,14 +653,6 @@ fn signed_out_section(server: String, username: String) -> AnyElement {
                     text_input(code, "Code"),
                 ))
                 .child(button("Sign in", ButtonKind::Primary, busy, submit)),
-        )
-        .child(
-            button("Use current web session", ButtonKind::Ghost, busy, move || {
-                match store::request_web_session_link() {
-                    Ok(()) => store::okay("Linking the current web session…"),
-                    Err(err) => store::error(err),
-                }
-            }),
         )
         .into_element()
 }
@@ -1788,27 +1777,6 @@ fn add_account_card() -> impl IntoElement {
         .child(
             view()
                 .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(button(
-                    "Use current web session",
-                    ButtonKind::Secondary,
-                    false,
-                    || match store::request_web_session_link() {
-                        Ok(()) => store::okay("Linking the current web session…"),
-                        Err(err) => store::error(err),
-                    },
-                ))
-                .child(
-                    text("Already signed in in the Kolimi window? Link it here — useful for passkey-only accounts. This creates a revocable app password for sync.")
-                        .flex_1()
-                        .text_size(px(12.0))
-                        .text_color(MUTED),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
                 .items_end()
                 .gap(px(8.0))
                 .child(field(
@@ -1836,7 +1804,7 @@ fn add_account_card() -> impl IntoElement {
                 .child(button("Sign in", ButtonKind::Primary, busy, submit)),
         )
         .child(
-            text("Background sync signs in separately from the web app so it can keep running when the window is closed. Enter a current code if your account has two-factor authentication.")
+            text("Background sync keeps running when the window is closed. Enter a current code if your account has two-factor authentication.")
                 .text_size(px(12.0))
                 .text_color(MUTED),
         )
@@ -1887,33 +1855,6 @@ fn settings_card() -> impl IntoElement {
                 }
             })),
     )
-}
-
-fn toast_overlay() -> impl IntoElement {
-    view()
-        .absolute()
-        .bottom(px(18.0))
-        .left(px(0.0))
-        .right(px(0.0))
-        .pointer_events(PointerEvents::None)
-        .flex_row()
-        .justify_center()
-        .child(dynamic(move || match store::toast_state().get() {
-            None => view().into_element(),
-            Some(toast) => view()
-                .px(px(14.0))
-                .py(px(9.0))
-                .rounded(px(radius::PILL))
-                .bg(if toast.error { DANGER } else { ACCENT })
-                .shadow_lg()
-                .child(
-                    text(toast.text)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ACCENT_FG),
-                )
-                .into_element(),
-        }))
 }
 
 /// The Accounts & Sync window, declared by the app root.

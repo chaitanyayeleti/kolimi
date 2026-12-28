@@ -22,9 +22,10 @@ manageable, and make the common file operations usable with a keyboard and on
 a phone — without changing the E2EE boundary, the single-binary packaging, or
 the existing JSON API shapes.
 
-The desktop app loads the server's `/app/` UI, so every web improvement ships
-to desktop users without a desktop release. The bundled desktop UI remains
-the Accounts & Sync window only.
+The desktop app is a separate native Rust NSH client (no WebView), so web
+improvements ship to browser users without a desktop release. The browser
+Leptos UI and the desktop native shell evolve separately, sharing the server
+API and core Rust crates.
 
 ## 2. Non-goals
 

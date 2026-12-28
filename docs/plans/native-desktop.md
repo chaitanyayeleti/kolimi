@@ -1,7 +1,8 @@
 # Full-native NSH desktop app — rework plan
 
-Status: **planned** · Date: 2026-12-28 · Supersedes the WebView main-window
-and UI portion of [decision 0003](../decisions/0003-desktop-nsh.md)
+Status: **in progress (Phase 1)** · Date: 2026-12-28 · Supersedes the
+WebView main-window and UI portion of
+[decision 0003](../decisions/0003-desktop-nsh.md)
 
 ## Goal
 
@@ -27,10 +28,11 @@ This is a complete desktop rework, not a port of the old browser layout:
 - The browser UI (`crates/kolimi-ui`, Leptos/WASM) remains the browser client
   and is not shipped in the desktop app.
 
-The current NSH cutover is only **Phase 0 foundation** (Tauri removal, NSH
-packaging/CI, native tray/sync/keychain, and the first native Accounts &
-Sync logic). Its WebView main window is transitional scaffolding and is not a
-public release target; Phase 6 removes all WebView code and capabilities.
+The NSH cutover was **Phase 0 foundation** (Tauri removal, NSH packaging/CI,
+native tray/sync/keychain, and the first native Accounts & Sync logic).
+**Phase 1** is now replacing its transitional WebView main window with the
+modern native Rust shell and component kit; all WebView code, capability and
+compile features are removed in Phase 1 rather than waiting for release.
 
 ## Feasibility in NSH 0.11.1
 
@@ -247,18 +249,17 @@ Rules:
 
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
-| **0 — NSH foundation (in progress)** | Remove Tauri; NSH app in `apps/kolimi-desktop`; tray/sync/keychain; packaging/CI matrix; native Accounts & Sync logic; temporary WebView main window only as scaffolding. | Foundation builds/tests across Linux/Windows/macOS; no more work invested in the old WebView UI. |
-| **1 — Design system + native shell** | Design tokens, component library, main window shell (sidebar, header, content, inspector, status/upload tray), navigation/command palette, theme/appearance, responsive layouts, placeholder screen states. | Native app opens with no WebView; design tokens/components used consistently; keyboard/accessibility smoke tests; visual review on Linux Xvfb; component headless tests. |
+| **0 — NSH foundation (done)** | Remove Tauri; NSH app in `apps/kolimi-desktop`; tray/sync/keychain; packaging/CI matrix; native Accounts & Sync logic; temporary WebView main window only as scaffolding. | Foundation builds/tests across Linux/Windows/macOS; no more work invested in the old WebView UI. |
+| **1 — Design system + native shell (in progress)** | Design tokens, component library, main window shell (sidebar, header, content, inspector, status/upload tray), navigation/command palette, theme/appearance, responsive layouts, placeholder screen states; remove the WebView window, injected JS/bridge, capability and WebView compile features. | Native app opens with no WebView; design tokens/components used consistently; keyboard/accessibility smoke tests; visual review on Linux Xvfb; component headless tests; no WebView references or capability remain. |
 | **2 — Onboarding, auth, accounts & sync** | Modern onboarding/server setup, password+TOTP sign-in with app-password creation, App Password paste flow, redesigned Accounts & Sync (account switcher, folder pairs, sync states, devices, E2EE status, enrollment), tray/window integration. | Sign-in and account lifecycle work against a real server without WebView; existing config/keychain/autostart works; live test covers sign-in through remove account. |
 | **3 — Native file workspace** | Files root/folder navigation, breadcrumbs/back-forward, list/grid, sort/filter, selection, folder create, rename, move/copy, trash/restore/delete, uploads (picker/chunked/progress/cancel/retry), downloads/open, versions, quota, native previews/OS open-with. | Core file workflows pass headless and live-server tests; large transfer/temp cleanup tests; keyboard/multi-select/drag-drop reviewed. |
 | **4 — Search, sharing and collaboration** | Global/folder search, search results with highlight, shared page, owned/received shares, user/group share dialog with permissions/expiry, public links (create/copy/revoke/password), shared-root browsing. | Share/search flows match server authorization outcomes including 403/404; link lifecycle tested; auth matrix documented. |
 | **5 — Encryption, MLS, settings and admin** | Native E2EE/keyring setup/unlock/recovery/forget, remote encrypted folder browse/decrypt/preview/upload, MLS devices/groups/sharing/migration, Settings (account/password/sessions/app passwords/passkeys/TOTP/encryption/devices), Admin (users/invites/groups/audit) with re-auth, browser-assisted pairing, native passkeys where supported. | Locked/unlocked encrypted flows work natively; no plaintext/key leaks in temp/logs; admin mutations gated by re-auth; rework complete for all desktop features. |
-| **6 — WebView removal, polish and release** | Remove WebView main window, injected JS, sentinel/origin/link-session plumbing, `webview` capability, WebKit/WebView2/WKWebView compile features and runtime requirements; visual/accessibility/performance polish; package smoke tests all OSes; docs/changelog. | No WebView/JS bridge references remain in desktop source; `nsh.json` has no `webview` capability; Linux builds without WebKitGTK runtime/dev packages; Windows/macOS packages smoke-tested; CI matrix green. |
+| **6 — Polish and release** | Visual/accessibility/performance polish, final native previews, package smoke tests all OSes, docs/changelog. (WebView removal now lands in Phase 1.) | No WebView/JS bridge references remain in desktop source; `nsh.json` has no `webview` capability; Linux builds without WebKitGTK packages; Windows/macOS packages smoke-tested; CI matrix green. |
 
 The work should be reviewed in small increments behind internal/native screens,
-but there is no long-lived dual UI: the WebView path is scaffolding only and
-must be removed in Phase 6. Do not add new features to the old WebView path
-after Phase 1 starts.
+but there is no long-lived dual UI: the WebView path was scaffolding only and
+is removed in Phase 1. Do not reintroduce a WebView or JS bridge.
 
 ## Testing and verification
 
@@ -285,12 +286,12 @@ after Phase 1 starts.
 | Risk | Mitigation |
 | --- | --- |
 | Scope: modern redesign can sprawl across every feature | Lock the component library and information architecture in Phase 1; build screens from one token/component set; phase exit criteria gate progress. |
-| Native UI missing server permission/auth edge cases | Build an API/auth/feature matrix from `crates/kolimi-ui` before deleting WebView; server contract tests; keep CSRF/vfs authz intact. |
+| Native UI missing server permission/auth edge cases | Build an API/auth/feature matrix from `crates/kolimi-ui` and server routes; server contract tests; keep CSRF/vfs authz intact. |
 | Passkey-only accounts cannot use native WebAuthn everywhere | Password/TOTP + pasted app password from day one; browser-assisted pairing in Phase 5. |
 | E2EE plaintext spill in native previews/temp files | Memory/private temp only, lock clears keys, cleanup tests, no logging of sensitive names/bytes. |
 | Upload/download duplication of sync logic | Reuse `kolimi-sync`/chunk helpers; extract shared client module if needed. |
 | Cross-platform NSH UI/input differences | Shared Rust screens + NSH primitives; CI all OS; platform abstraction for pickers/drop/menus; Linux visual/keyboard tests. |
-| Temptation to keep improving the WebView interim UI | Treat WebView as scaffold only; no new WebView features after Phase 1; remove in Phase 6. |
+| Temptation to reintroduce a WebView for a complex screen | Keep the native component-kit rule; use NSH native views or small platform-native components behind Rust APIs; the Phase 6/CI check fails if WebView capability/code returns. |
 
 ## Success criteria
 
@@ -303,4 +304,4 @@ after Phase 1 starts.
 3. Existing accounts/config/keychain and background sync continue working
    without migration; the browser UI stays available for browser users.
 4. Full CI matrix, visual/keyboard review, and real-server live E2E pass
-   before the WebView path is removed.
+   before the native rework ships as the desktop client.

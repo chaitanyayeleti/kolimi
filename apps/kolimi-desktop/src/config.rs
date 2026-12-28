@@ -415,7 +415,7 @@ pub fn device_label() -> String {
         .unwrap_or_else(|| "this device".to_string())
 }
 
-/// Per-folder sync state shown in Accounts & Sync and the injected web chip.
+/// Per-folder sync state shown in Accounts & Sync and the desktop status bar.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PairSyncInfo {
     pub server: String,
@@ -426,7 +426,7 @@ pub struct PairSyncInfo {
 }
 
 /// Current sync state, shared by the tray, the Accounts & Sync window and the
-/// status chip injected into the remote web UI.
+/// status shown by the desktop shell and tray.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SyncStatus {
     pub state: String,

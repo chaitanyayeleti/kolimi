@@ -2,11 +2,11 @@
 pkgname=kolimi-desktop
 pkgver=0.7.0
 pkgrel=1
-pkgdesc="Kolimi desktop client: browse, share, and keep a local folder in sync"
+pkgdesc="Kolimi desktop client: modern native Rust UI for self-hosted files and sync"
 arch=('x86_64' 'aarch64')
 url="https://github.com/chaitanyayeleti/kolimi"
 license=('AGPL-3.0-or-later')
-depends=('gtk4>=4.14' 'webkitgtk-6.0')
+depends=('gtk4>=4.14')
 makedepends=('rust' 'clang' 'pkgconf')
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::https://github.com/chaitanyayeleti/kolimi/archive/refs/tags/desktop-v$pkgver.tar.gz")

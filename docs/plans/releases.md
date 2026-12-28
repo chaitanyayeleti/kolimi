@@ -12,8 +12,9 @@ separate workflows but should be tagged together when both changed.
   `.github/workflows/desktop-release.yml`.
 - For a paired release, both tags point at the same commit. Push both.
 - For a server/web-only release, push only `vX.Y.Z` and leave the desktop
-  version and tag on the previous release. The desktop loads the server's
-  web UI, so server-side UI changes still reach desktop users.
+  version and tag on the previous release. The desktop is a native Rust
+  client now, so server-side web UI changes only reach desktop users through
+  a new desktop release.
 - Never move or re-create a published tag; ship a new patch instead.
 
 ## Channels

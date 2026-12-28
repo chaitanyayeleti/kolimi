@@ -27,8 +27,9 @@ workspaces with their own lockfiles.
   enforces ordering/epoch rules.
 - **Third-party code never links into the server.** Previews decode in a
   re-executed worker sandboxed with landlock + seccomp + rlimits.
-- **The desktop client is a separate workspace.** The NSH/GTK/WebKit
-  dependency tree never touches the server build.
+- **The desktop client is a separate workspace.** The Native Shell (NSH)/GTK
+  dependency tree never touches the server build. The desktop UI is native
+  Rust with no WebView.
 
 ## Crate map
 

@@ -1,8 +1,7 @@
 //! Kolimi desktop client (Native Shell / NSH).
 //!
-//! Pure Rust (no TSX, no QuickJS): native tray, background sync, keychain,
-//! Accounts & Sync window, and the main window's remote web UI in an NSH
-//! WebView.
+//! Pure Rust (no TSX, no QuickJS): native modern UI, tray, background sync,
+//! keychain, and Accounts & Sync.
 
 pub mod assets;
 pub mod auth;
@@ -15,7 +14,7 @@ use nsh_core::element::desktop::{MenuItem, on_reopen, quit, set_tray, tray};
 use nsh_core::prelude::*;
 
 use crate::assets::{TRAY_ERROR, TRAY_IDLE, TRAY_SYNCING};
-use crate::ui::{accounts, main_window, theme};
+use crate::ui::{accounts, design, shell};
 
 /// The app's UI set (`nsh.json` `"rust"`): the shipped assets and the root.
 #[native_module("kolimi/native")]
@@ -24,13 +23,11 @@ fn native(registry: &mut Registry) {
     registry.register::<App>();
 }
 
-/// The app root: declares both windows, installs the tray, and keeps the
-/// injected sync status in the main window current.
+/// The app root: declares both native windows, installs the tray and
+/// app-wide shortcuts.
 #[component]
 pub fn App() -> impl IntoElement {
-    let web_ref = element_ref();
     spawn(async move {
-        store::set_main_web(Some(web_ref));
         store::init();
     });
 
@@ -38,19 +35,14 @@ pub fn App() -> impl IntoElement {
     // With `singleInstance`, a second launch delivers `reopen` here (and
     // macOS's Dock reopen does too). Bring the appropriate window forward.
     on_reopen(store::reopen_app);
-
-    // Push sync status changes into the main window page.
-    effect(move || {
-        let _ = store::current_status();
-        main_window::push_status(web_ref);
-    });
+    shell::install_shortcuts();
 
     view()
         .flex_1()
-        .bg(theme::BACKGROUND)
-        .text_color(theme::FG)
+        .bg(design::BACKGROUND)
+        .text_color(design::FG)
         .child(accounts::window())
-        .child(main_window::window(web_ref))
+        .child(shell::window())
 }
 
 fn install_tray() {

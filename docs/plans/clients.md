@@ -15,13 +15,12 @@ emits Kotlin/Swift/Python bindings.
 - **Core (Rust, shared):** `kolimi-sync` (delta sync, conflicts) and
   `kolimi-crypto` (E2EE, keyring, sharing) behind the existing UniFFI
   boundary in `kolimi-ffi`. No OS dependencies, so every client reuses it.
-- **Desktop:** a pure-Rust app built with **Native Shell (NSH)** that embeds
-  the existing Leptos UI (`kolimi-ui`) in its main WebView and adds native
-  Accounts & Sync, tray, background sync via `kolimi-sync`, and OS keychain
-  storage. `apps/kolimi-desktop` is a separate workspace. The earlier Tauri
-  shell was replaced by [decision 0003](../decisions/0003-desktop-nsh.md);
-  the current WebView main window is transitional — the full-native modern
-  NSH rework is planned in [native-desktop.md](native-desktop.md).
+- **Desktop:** a pure-Rust app built with **Native Shell (NSH)** with a fully
+  native modern UI (no WebView), plus tray, background sync via `kolimi-sync`,
+  durable-account keychain storage and native Accounts & Sync.
+  `apps/kolimi-desktop` is a separate workspace. The earlier Tauri shell was
+  replaced by [decision 0003](../decisions/0003-desktop-nsh.md); the full-native
+  modern rework is in progress in [native-desktop.md](native-desktop.md).
 - **Mobile:** Kotlin + Jetpack Compose (Android) / SwiftUI (iOS) shells
   over the same UniFFI core; `WorkManager` / `BGTaskScheduler` for
   background sync. No Google Play Services, no Firebase.
@@ -41,11 +40,12 @@ Windows/macOS follow once Linux is solid (mainly packaging, signing, and
 platform glue for the secret store and tray).
 
 **Status (as of 2026-12-28): phase 1 complete and ported to NSH across
-Linux, Windows and macOS; phase 2 is planned but not started.** The original
-phase-1 shell shipped on Tauri through the `desktop-v*` workflow; the NSH
-cutover keeps the remote `/app/` WebView, native Accounts & Sync, tray,
-background sync, keychain fallback and XDG autostart, with native Rust UI and
-NSH packaging (`.deb`/AppImage/tarball, Windows zip/installer, macOS app).
+Linux, Windows and macOS; the full-native modern UI rework is in progress
+(Phase 1 design system/shell); mobile phase 2 is planned but not started.**
+The NSH cutover keeps native Accounts & Sync, tray, background sync, keychain
+fallback and XDG autostart, with native Rust UI and NSH packaging
+(`.deb`/AppImage/tarball, Windows zip/installer, macOS app). The transitional
+WebView main window was removed; see [native-desktop.md](native-desktop.md).
 Windows/macOS artifacts remain unsigned. Phase 2 (mobile) is planned but not
 started; see [android.md](android.md).
 
@@ -84,8 +84,9 @@ UniFFI core; `WorkManager` background sync.
 
 ## Decisions
 
-- Desktop stack: **NSH (pure Rust) embedding the Leptos UI** in its main
-  WebView, replacing the earlier Tauri shell (decision 0003).
+- Desktop stack: **NSH (pure Rust) with a fully native modern UI**, replacing
+  the earlier Tauri shell and the transitional WebView (decisions 0003 and
+  [native-desktop.md](native-desktop.md)).
 - Desktop OS order: **Linux first**, then Windows/macOS. All three are
   packaged; Windows/macOS bundles remain unsigned.
 - Mobile: app id, SDK levels, ABIs, storage, and the no-passkeys-v1 decision

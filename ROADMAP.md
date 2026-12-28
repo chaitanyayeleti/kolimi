@@ -141,11 +141,11 @@ describe MLS as audited before this completes.
 
 ### 3. Clients
 
-- **Full-native modern NSH desktop rework** is planned: see
-  [docs/plans/native-desktop.md](docs/plans/native-desktop.md). The current
-  NSH cutover replaces Tauri and makes Accounts & Sync native; the file
-  browser's WebView is transitional and will be replaced by native modern
-  screens, then removed from packaging.
+- **Full-native modern NSH desktop rework** is in progress: see
+  [docs/plans/native-desktop.md](docs/plans/native-desktop.md). The NSH
+  cutover replaced Tauri, made Accounts & Sync native, and Phase 1 replaced
+  the transitional WebView with a native modern Rust shell and component kit;
+  file, sharing and admin workflows are being connected in later phases.
 - **Android / F-Droid is planned but not started**: the refreshed plan is
   [docs/plans/android.md](docs/plans/android.md). The FFI core already
   exposes token auth, enrollment, E2EE options and `Locked`; the
