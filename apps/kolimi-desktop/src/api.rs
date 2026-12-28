@@ -171,6 +171,34 @@ impl TrashEntry {
     }
 }
 
+/// Response from `GET /api/search`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SearchResponse {
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub results: Vec<SearchHit>,
+}
+
+/// One search result across the caller's files.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SearchHit {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub modified_at: i64,
+    #[serde(default)]
+    pub score: f32,
+    #[serde(default)]
+    pub snippet: String,
+}
+
 /// A native preview returned by `GET /api/preview`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewData {
@@ -458,6 +486,16 @@ impl ApiClient {
         Err(ApiError::from_response(status, &text))
     }
 
+    /// Searches the caller's indexed filenames and file contents through
+    /// `GET /api/search`.
+    pub async fn search(&self, query: &str, limit: u32) -> Result<SearchResponse, ApiError> {
+        let params = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("q", query)
+            .append_pair("limit", &limit.to_string())
+            .finish();
+        self.get_json(&format!("/api/search?{params}")).await
+    }
+
     /// Fetches a native preview (thumbnail or text head) for one plaintext
     /// file through `GET /api/preview`.
     pub async fn preview(&self, path: &str, size: u32) -> Result<PreviewData, ApiError> {
@@ -632,6 +670,29 @@ mod tests {
         assert_eq!(join_remote_path("/", "Docs"), "/Docs");
         assert_eq!(join_remote_path("/Docs", "Notes.md"), "/Docs/Notes.md");
         assert_eq!(join_remote_path("/Docs/", "Sub"), "/Docs/Sub");
+    }
+
+    #[tokio::test]
+    async fn search_decodes_hits_and_snippets() {
+        let body = r#"{"query":"notes","results":[{"path":"/Docs/Notes.md","name":"Notes.md","is_dir":false,"size":120,"modified_at":1700000000000,"score":1.5,"snippet":"…weekly notes…"},{"path":"/Docs/Notes","name":"Notes","is_dir":true,"size":0,"modified_at":1700000000001,"score":0.8,"snippet":""}]}"#;
+        let server = stub_server("200 OK", body);
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let response = client.search("notes", 50).await.unwrap();
+        assert_eq!(response.query, "notes");
+        assert_eq!(response.results.len(), 2);
+        assert_eq!(response.results[0].name, "Notes.md");
+        assert_eq!(response.results[0].path, "/Docs/Notes.md");
+        assert_eq!(response.results[0].snippet, "…weekly notes…");
+        assert!(!response.results[0].is_dir);
+        assert!(response.results[1].is_dir);
+    }
+
+    #[tokio::test]
+    async fn search_maps_invalid_query_errors() {
+        let server = stub_server("400 Bad Request", r#"{"error":"invalid query: bad ("}"#);
+        let client = ApiClient::new(&server, "alice", "app-password").unwrap();
+        let error = client.search("bad (", 50).await.unwrap_err();
+        assert!(error.to_string().contains("invalid query"));
     }
 
     #[tokio::test]
