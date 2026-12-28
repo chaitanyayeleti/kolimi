@@ -3,6 +3,7 @@
 //! Pure Rust (no TSX, no QuickJS): native modern UI, tray, background sync,
 //! keychain, and Accounts & Sync.
 
+pub mod activity;
 pub mod api;
 pub mod assets;
 pub mod auth;

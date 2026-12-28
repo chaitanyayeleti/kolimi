@@ -15,6 +15,7 @@ use nsh_core::element::on_key_with_handle;
 use nsh_core::prelude::*;
 use tokio_util::sync::CancellationToken;
 
+use crate::activity::{ActivityEntry, ActivityKind};
 use crate::api::{
     self, BrowseEntry, BrowseResponse, PreviewData, ReceivedMount, SearchHit, ShareEntry,
     TrashEntry, UsageInfo, VersionEntry,
@@ -411,6 +412,7 @@ struct LinkDialogState {
     link_id: i64,
     name: String,
     path: String,
+    is_dir: bool,
     expiry: String,
     password: String,
     remove_password: bool,
@@ -439,7 +441,11 @@ struct TrashJob(u64);
 #[derive(Clone, PartialEq)]
 enum PromptAction {
     NewFolder,
-    Rename { path: String },
+    Rename {
+        path: String,
+        name: String,
+        is_dir: bool,
+    },
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -745,6 +751,15 @@ fn start_upload_transfer(id: u64) {
         match result {
             Ok(()) => {
                 remove_transfer(id);
+                store::record_activity(
+                    ActivityKind::Uploaded,
+                    &name,
+                    &target.path,
+                    format!("to {}", parent_path(&target.path)),
+                    false,
+                    &target.server,
+                    &target.username,
+                );
                 store::okay(format!("Uploaded {name}"));
                 files_reload();
                 refresh_usage();
@@ -1339,12 +1354,7 @@ fn section_screen(current: Section) -> AnyElement {
         Section::Files => files_screen(),
         Section::Search => search_screen(),
         Section::Shared => shared_screen(),
-        Section::Recent => placeholder_screen(
-            Icon::Recent,
-            "Recent activity",
-            "A lightweight activity view for recent uploads, downloads, shares and sync events.",
-            "This view will be filled from real server activity once file operations land.",
-        ),
+        Section::Recent => recent_screen(),
         Section::Trash => trash_screen(),
         Section::Settings => settings_screen(),
         Section::Admin => placeholder_screen(
@@ -1449,6 +1459,8 @@ fn open_rename_prompt(entry: &BrowseEntry) {
     open_prompt(
         PromptAction::Rename {
             path: entry.path.clone(),
+            name: entry.name.clone(),
+            is_dir: entry.is_dir(),
         },
         "Rename item",
         format!("Rename “{}”.", entry.name),
@@ -1498,37 +1510,64 @@ fn submit_prompt() {
         prompt().update(|state| state.error = Some("no account selected".to_string()));
         return;
     }
+    let server = files.server.clone();
+    let username = files.username.clone();
+    let folder = files.path.clone();
     prompt().update(|state| {
         state.busy = true;
         state.error = None;
     });
     spawn(async move {
-        let result = async {
-            let client =
-                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+        let result: Result<(String, ActivityKind, String, String, bool), String> = async {
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             match &action {
                 PromptAction::NewFolder => {
                     client
-                        .create_folder(&files.path, &name)
+                        .create_folder(&folder, &name)
                         .await
                         .map_err(|error| error.to_string())?;
-                    Ok::<String, String>(format!("Created {name}"))
+                    Ok((
+                        format!("Created {name}"),
+                        ActivityKind::FolderCreated,
+                        api::join_remote_path(&folder, &name),
+                        format!("in {folder}"),
+                        true,
+                    ))
                 }
-                PromptAction::Rename { path } => {
+                PromptAction::Rename {
+                    path,
+                    name: old_name,
+                    is_dir,
+                } => {
                     let target = api::join_remote_path(&parent_path(path), &name);
                     client
                         .move_node(path, &target)
                         .await
                         .map_err(|error| error.to_string())?;
-                    Ok(format!("Renamed to {name}"))
+                    Ok((
+                        format!("Renamed to {name}"),
+                        ActivityKind::Renamed,
+                        target,
+                        format!("from {old_name}"),
+                        *is_dir,
+                    ))
                 }
             }
         }
         .await;
         match result {
-            Ok(message) => {
+            Ok((message, kind, activity_path, detail, is_dir)) => {
                 close_prompt();
                 files_ui().update(|state| state.selected = None);
+                store::record_activity(
+                    kind,
+                    &name,
+                    activity_path,
+                    detail,
+                    is_dir,
+                    &server,
+                    &username,
+                );
                 store::okay(message);
                 files_reload();
             }
@@ -1644,6 +1683,7 @@ fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
 fn move_entry_to_trash(entry: BrowseEntry) {
     let name = entry.name.clone();
     let path = entry.path.clone();
+    let is_dir = entry.is_dir();
     let answer = alert_dialog()
         .title(format!("Move “{name}” to trash?"))
         .description("You can restore it from Trash later.")
@@ -1658,9 +1698,10 @@ fn move_entry_to_trash(entry: BrowseEntry) {
             return;
         }
         let files = files_ui().get_untracked();
+        let server = files.server.clone();
+        let username = files.username.clone();
         let result = async {
-            let client =
-                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
                 .trash_path(&path)
                 .await
@@ -1670,6 +1711,15 @@ fn move_entry_to_trash(entry: BrowseEntry) {
         match result {
             Ok(()) => {
                 files_ui().update(|state| state.selected = None);
+                store::record_activity(
+                    ActivityKind::Trashed,
+                    &name,
+                    &path,
+                    "",
+                    is_dir,
+                    &server,
+                    &username,
+                );
                 store::okay(format!("Moved {name} to trash"));
                 files_reload();
             }
@@ -1818,6 +1868,15 @@ fn start_download_transfer(id: u64) {
         match result {
             Ok(file_name) => {
                 remove_transfer(id);
+                store::record_activity(
+                    ActivityKind::Downloaded,
+                    &name,
+                    &target.path,
+                    format!("Saved to Downloads/{file_name}"),
+                    false,
+                    &target.server,
+                    &target.username,
+                );
                 store::okay(format!("Downloaded {file_name}"));
             }
             Err(DownloadFailure::Cancelled) => {
@@ -2060,6 +2119,8 @@ fn bulk_trash_selected() {
         return;
     }
     let files = files_ui().get_untracked();
+    let server = files.server.clone();
+    let username = files.username.clone();
     let count = entries.len();
     let answer = alert_dialog()
         .title(format!(
@@ -2078,12 +2139,20 @@ fn bulk_trash_selected() {
             return;
         }
         let result: Result<(), String> = async {
-            let client =
-                store::api_client_for(files.server.clone(), files.username.clone()).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             let mut failures = Vec::new();
             for entry in &entries {
-                if let Err(error) = client.trash_path(&entry.path).await {
-                    failures.push(format!("{}: {error}", entry.name));
+                match client.trash_path(&entry.path).await {
+                    Ok(()) => store::record_activity(
+                        ActivityKind::Trashed,
+                        &entry.name,
+                        &entry.path,
+                        "",
+                        entry.is_dir(),
+                        &server,
+                        &username,
+                    ),
+                    Err(error) => failures.push(format!("{}: {error}", entry.name)),
                 }
             }
             if failures.is_empty() {
@@ -3178,7 +3247,7 @@ fn open_trash_account(server: String, username: String) {
     fetch_trash();
 }
 
-fn restore_trash_entry(id: i64, name: String) {
+fn restore_trash_entry(id: i64, name: String, original_path: String, is_dir: bool) {
     let state = trash_ui();
     let current = state.get_untracked();
     if current.server.is_empty() || current.username.is_empty() || current.busy_id.is_some() {
@@ -3189,7 +3258,7 @@ fn restore_trash_entry(id: i64, name: String) {
     let username = current.username.clone();
     spawn(async move {
         let result = async {
-            let client = store::api_client_for(server, username).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
                 .restore_trash(id)
                 .await
@@ -3199,6 +3268,15 @@ fn restore_trash_entry(id: i64, name: String) {
         trash_ui().update(|state| state.busy_id = None);
         match result {
             Ok(()) => {
+                store::record_activity(
+                    ActivityKind::Restored,
+                    &name,
+                    &original_path,
+                    "from trash",
+                    is_dir,
+                    &server,
+                    &username,
+                );
                 store::okay(format!("Restored {name}"));
                 trash_reload();
             }
@@ -3207,7 +3285,7 @@ fn restore_trash_entry(id: i64, name: String) {
     });
 }
 
-fn purge_trash_entry(id: i64, name: String) {
+fn purge_trash_entry(id: i64, name: String, original_path: String, is_dir: bool) {
     let state = trash_ui();
     let current = state.get_untracked();
     if current.server.is_empty() || current.username.is_empty() || current.busy_id.is_some() {
@@ -3230,7 +3308,7 @@ fn purge_trash_entry(id: i64, name: String) {
         }
         trash_ui().update(|state| state.busy_id = Some(id));
         let result = async {
-            let client = store::api_client_for(server, username).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
                 .purge_trash(id)
                 .await
@@ -3240,6 +3318,15 @@ fn purge_trash_entry(id: i64, name: String) {
         trash_ui().update(|state| state.busy_id = None);
         match result {
             Ok(()) => {
+                store::record_activity(
+                    ActivityKind::Deleted,
+                    &name,
+                    &original_path,
+                    "",
+                    is_dir,
+                    &server,
+                    &username,
+                );
                 store::okay(format!("Deleted {name} forever"));
                 trash_reload();
                 refresh_usage();
@@ -3255,6 +3342,9 @@ fn trash_row(entry: ReadSignal<TrashEntry>) -> AnyElement {
     let name = item.name.clone();
     let restore_name = name.clone();
     let purge_name = name.clone();
+    let original_path = item.original_path.clone().unwrap_or_default();
+    let restore_path = original_path.clone();
+    let purge_path = original_path;
     let is_dir = item.is_dir();
     let glyph = if is_dir { Icon::Folder } else { Icon::File };
     let meta = if is_dir {
@@ -3303,14 +3393,16 @@ fn trash_row(entry: ReadSignal<TrashEntry>) -> AnyElement {
                     "Restore",
                     ButtonKind::Secondary,
                     busy,
-                    move || restore_trash_entry(id, restore_name.clone()),
+                    move || {
+                        restore_trash_entry(id, restore_name.clone(), restore_path.clone(), is_dir)
+                    },
                 ))
                 .child(button_icon(
                     Icon::Trash,
                     "Delete forever",
                     ButtonKind::Danger,
                     busy,
-                    move || purge_trash_entry(id, purge_name.clone()),
+                    move || purge_trash_entry(id, purge_name.clone(), purge_path.clone(), is_dir),
                 )),
         )
         .into_element()
@@ -4883,6 +4975,309 @@ fn search_screen() -> AnyElement {
         .into_element()
 }
 
+fn recent_screen() -> AnyElement {
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(when(
+            move || store::settings().with(|settings| settings.accounts.is_empty()),
+            || {
+                view()
+                    .flex_1()
+                    .h_full()
+                    .items_center()
+                    .justify_center()
+                    .p(px(space::XXL))
+                    .child(view().w_full().max_w(px(560.0)).child(empty_state(
+                        Icon::Recent,
+                        "Connect your Kolimi server",
+                        "Add an account in Accounts & Sync to track uploads, downloads and file changes here.",
+                        Some(button_icon(
+                            Icon::Key,
+                            "Open Accounts & Sync",
+                            ButtonKind::Primary,
+                            false,
+                            || navigate(Section::Settings),
+                        )),
+                    )))
+            },
+        ))
+        .child(when(
+            move || !store::settings().with(|settings| settings.accounts.is_empty()),
+            recent_workspace,
+        ))
+        .into_element()
+}
+
+fn recent_workspace() -> impl IntoElement {
+    view()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_h(px(0.0))
+        .child(
+            view()
+                .h(px(46.0))
+                .px(px(space::LG))
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .border_b_1()
+                .border_b_color(BORDER)
+                .bg(BACKGROUND)
+                .child(icon(Icon::Recent, 16.0).text_color(MUTED))
+                .child(
+                    text(move || {
+                        let count = store::activity_log().with(|log| log.entries.len());
+                        format!("{count} event{}", if count == 1 { "" } else { "s" })
+                    })
+                    .text_size(px(type_size::SMALL))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(FG),
+                )
+                .child(
+                    text("Stored locally on this device")
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED),
+                )
+                .child(view().flex_1())
+                .child(button_icon(
+                    Icon::Trash,
+                    "Clear activity",
+                    ButtonKind::Ghost,
+                    move || store::activity_log().with(|log| log.entries.is_empty()),
+                    clear_recent_activity,
+                )),
+        )
+        .child(dynamic(recent_content))
+        .into_element()
+}
+
+fn clear_recent_activity() {
+    if store::activity_log().with(|log| log.entries.is_empty()) {
+        return;
+    }
+    let answer = alert_dialog()
+        .title("Clear recent activity?")
+        .description(
+            "This only clears the local history on this device. Your files and shares are unchanged.",
+        )
+        .cancel("cancel", "Cancel")
+        .destructive("clear", "Clear")
+        .show();
+    spawn(async move {
+        if answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("clear"))
+        {
+            store::clear_activity();
+            store::okay("Activity cleared");
+        }
+    });
+}
+
+fn activity_glyph(kind: ActivityKind) -> Icon {
+    match kind {
+        ActivityKind::Uploaded => Icon::Upload,
+        ActivityKind::Downloaded => Icon::Download,
+        ActivityKind::FolderCreated => Icon::Folder,
+        ActivityKind::Renamed => Icon::File,
+        ActivityKind::Moved => Icon::Move,
+        ActivityKind::Copied => Icon::Copy,
+        ActivityKind::Trashed | ActivityKind::Deleted => Icon::Trash,
+        ActivityKind::Restored => Icon::Refresh,
+        ActivityKind::Shared | ActivityKind::LinkCreated | ActivityKind::LinkUpdated => Icon::Share,
+        ActivityKind::VersionRestored => Icon::Recent,
+    }
+}
+
+fn activity_tone(kind: ActivityKind) -> Tone {
+    match kind {
+        ActivityKind::Uploaded
+        | ActivityKind::Downloaded
+        | ActivityKind::FolderCreated
+        | ActivityKind::Renamed
+        | ActivityKind::Moved
+        | ActivityKind::Copied => Tone::Accent,
+        ActivityKind::Trashed | ActivityKind::Deleted => Tone::Danger,
+        ActivityKind::Restored
+        | ActivityKind::Shared
+        | ActivityKind::LinkCreated
+        | ActivityKind::LinkUpdated => Tone::Ok,
+        ActivityKind::VersionRestored => Tone::Warn,
+    }
+}
+
+fn activity_detail_line(entry: &ActivityEntry) -> String {
+    let mut parts = vec![entry.kind.label().to_string()];
+    if !entry.detail.is_empty() {
+        parts.push(entry.detail.clone());
+    }
+    if !entry.path.is_empty() {
+        parts.push(entry.path.clone());
+    }
+    parts.join(" · ")
+}
+
+fn open_activity_entry(entry: &ActivityEntry) {
+    let account_exists = store::settings().with(|settings| {
+        settings
+            .accounts
+            .iter()
+            .any(|account| account.server == entry.server && account.username == entry.username)
+    });
+    if !account_exists {
+        store::error("This account is no longer connected");
+        return;
+    }
+    if entry.path.is_empty() {
+        store::error("No file path was recorded for this activity");
+        return;
+    }
+    let same_account =
+        files_ui().with(|files| files.server == entry.server && files.username == entry.username);
+    navigate(Section::Files);
+    if !same_account {
+        open_files_account(entry.server.clone(), entry.username.clone());
+    }
+    if entry.kind.opens_parent() {
+        global::<PendingSelection>().set(PendingSelection(None));
+        load_files_path(parent_path(&entry.path), true);
+    } else if entry.is_dir {
+        global::<PendingSelection>().set(PendingSelection(None));
+        load_files_path(entry.path.clone(), true);
+    } else {
+        global::<PendingSelection>().set(PendingSelection(Some(entry.path.clone())));
+        load_files_path(parent_path(&entry.path), true);
+    }
+}
+
+fn activity_row(entry: ReadSignal<ActivityEntry>) -> AnyElement {
+    let initial = entry.get_untracked();
+    let open_entry = initial.clone();
+    let glyph = activity_glyph(initial.kind);
+    let tone = activity_tone(initial.kind);
+    let account = if initial.username.is_empty() {
+        initial.server.clone()
+    } else if initial.server.is_empty() {
+        initial.username.clone()
+    } else {
+        format!("{} @ {}", initial.username, initial.server)
+    };
+    base_button()
+        .on_press(move || open_activity_entry(&open_entry))
+        .w_full()
+        .px(px(space::MD))
+        .py(px(space::MD))
+        .flex_row()
+        .items_center()
+        .gap(px(space::MD))
+        .rounded(px(radius::CONTROL))
+        .border_1()
+        .border_color(BORDER)
+        .bg(SURFACE)
+        .hover(|s| s.bg(SURFACE_2))
+        .focus_visible(|s| {
+            s.outline(px(2.0))
+                .outline_color(ACCENT)
+                .outline_offset(px(-2.0))
+        })
+        .child(
+            view()
+                .size(px(32.0))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(radius::SMALL))
+                .bg(tone.tint())
+                .child(icon(glyph, 16.0).text_color(tone.color())),
+        )
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text(move || entry.get().name)
+                        .text_size(px(type_size::BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(FG)
+                        .number_of_lines(1),
+                )
+                .child(
+                    text(activity_detail_line(&initial))
+                        .text_size(px(type_size::SMALL))
+                        .text_color(MUTED)
+                        .number_of_lines(1),
+                )
+                .child(
+                    text(account)
+                        .text_size(px(type_size::MICRO))
+                        .text_color(FAINT)
+                        .number_of_lines(1),
+                ),
+        )
+        .child(
+            view()
+                .flex_none()
+                .items_end()
+                .gap(px(2.0))
+                .child(
+                    text(relative_time(Some(initial.at)))
+                        .text_size(px(type_size::MICRO))
+                        .text_color(MUTED),
+                )
+                .child(icon(Icon::ChevronRight, 14.0).text_color(FAINT)),
+        )
+        .into_element()
+}
+
+fn recent_content() -> AnyElement {
+    let entries = store::activity_log().with(|log| log.entries.clone());
+    if entries.is_empty() {
+        return view()
+            .flex_1()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .p(px(space::XXL))
+            .child(view().w_full().max_w(px(620.0)).child(empty_state(
+                Icon::Recent,
+                "No recent activity yet",
+                "Uploads, downloads, shares and file changes will appear here as you work. Activity stays on this device.",
+                Some(button_icon(
+                    Icon::Files,
+                    "Open Files",
+                    ButtonKind::Primary,
+                    false,
+                    || navigate(Section::Files),
+                )),
+            )))
+            .into_element();
+    }
+    scroll()
+        .flex_1()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(860.0))
+                .self_center()
+                .px(px(space::XXL))
+                .py(px(space::XL))
+                .flex_col()
+                .gap(px(space::SM))
+                .child(each(
+                    move || store::activity_log().with(|log| log.entries.clone()),
+                    |entry| entry.id,
+                    |entry, _| activity_row(entry),
+                )),
+        )
+        .into_element()
+}
+
 fn settings_screen() -> AnyElement {
     view()
         .flex_col()
@@ -5118,6 +5513,14 @@ fn submit_share_dialog() {
     } else {
         None
     };
+    let share_name = state.name.clone();
+    let share_path = state.path.clone();
+    let share_is_dir = state.is_dir;
+    let share_detail = if kind == "link" {
+        String::new()
+    } else {
+        format!("with {}", recipient.trim())
+    };
     let request = api::NewShare {
         path: state.path.clone(),
         kind: kind.clone(),
@@ -5139,7 +5542,7 @@ fn submit_share_dialog() {
     let is_link = kind == "link";
     spawn(async move {
         let result = async {
-            let client = store::api_client_for(server, username).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
                 .create_share(&request)
                 .await
@@ -5152,6 +5555,19 @@ fn submit_share_dialog() {
                     dialog.busy = false;
                     dialog.result = Some(share);
                 });
+                store::record_activity(
+                    if is_link {
+                        ActivityKind::LinkCreated
+                    } else {
+                        ActivityKind::Shared
+                    },
+                    &share_name,
+                    &share_path,
+                    share_detail,
+                    share_is_dir,
+                    &server,
+                    &username,
+                );
                 shared_invalidate();
                 if is_link {
                     store::okay("Public link created");
@@ -5792,6 +6208,7 @@ fn open_link_settings(share_id: i64) {
             share.name
         },
         path: share.path,
+        is_dir: share.is_dir,
         expiry: "keep".to_string(),
         password: String::new(),
         remove_password: false,
@@ -5829,13 +6246,18 @@ fn submit_link_settings() {
             Some(share_expiry_seconds(&state.expiry))
         },
     };
+    let link_name = state.name.clone();
+    let link_path = state.path.clone();
+    let link_is_dir = state.is_dir;
+    let server = state.server.clone();
+    let username = state.username.clone();
     link_dialog().update(|dialog| {
         dialog.busy = true;
         dialog.error = None;
     });
     spawn(async move {
         let result = async {
-            let client = store::api_client_for(state.server, state.username).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
                 .update_share(state.link_id, &update)
                 .await
@@ -5845,6 +6267,15 @@ fn submit_link_settings() {
         match result {
             Ok(()) => {
                 link_dialog().set(LinkDialogState::default());
+                store::record_activity(
+                    ActivityKind::LinkUpdated,
+                    &link_name,
+                    &link_path,
+                    "Link settings",
+                    link_is_dir,
+                    &server,
+                    &username,
+                );
                 store::okay("Link settings updated");
                 shared_reload();
             }
@@ -6171,10 +6602,13 @@ fn restore_version_entry(version_id: i64) {
             dialog.busy_id = Some(version_id);
             dialog.error = None;
         });
+        let server = snapshot.server.clone();
+        let username = snapshot.username.clone();
+        let path = snapshot.path.clone();
         let result = async {
-            let client = store::api_client_for(snapshot.server, snapshot.username).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
-                .restore_version(version_id, &snapshot.path)
+                .restore_version(version_id, &path)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -6182,6 +6616,15 @@ fn restore_version_entry(version_id: i64) {
         versions_dialog().update(|dialog| dialog.busy_id = None);
         match result {
             Ok(()) => {
+                store::record_activity(
+                    ActivityKind::VersionRestored,
+                    &name,
+                    &path,
+                    "from version history",
+                    false,
+                    &server,
+                    &username,
+                );
                 store::okay(format!("Restored an older version of {name}"));
                 files_reload();
                 fetch_versions();
@@ -6543,13 +6986,15 @@ fn submit_destination_picker() {
     let operation = snapshot.operation;
     let sources = snapshot.sources.clone();
     let folder = snapshot.current_path.clone();
+    let server = snapshot.server.clone();
+    let username = snapshot.username.clone();
     destination_picker().update(|picker| {
         picker.busy = true;
         picker.error = None;
     });
     spawn(async move {
         let result: Result<(), (usize, String)> = async {
-            let client = store::api_client_for(snapshot.server, snapshot.username)
+            let client = store::api_client_for(server.clone(), username.clone())
                 .await
                 .map_err(|error| (0, error))?;
             let mut completed = 0_usize;
@@ -6574,6 +7019,21 @@ fn submit_destination_picker() {
                 destination_picker().set(DestinationPickerState::default());
                 clear_file_selection();
                 files_ui().update(|state| state.selected = None);
+                let kind = match operation {
+                    MoveCopyOp::Move => ActivityKind::Moved,
+                    MoveCopyOp::Copy => ActivityKind::Copied,
+                };
+                for source in &sources {
+                    store::record_activity(
+                        kind,
+                        &source.name,
+                        api::join_remote_path(&folder, &source.name),
+                        format!("to {folder}"),
+                        source.is_dir,
+                        &server,
+                        &username,
+                    );
+                }
                 if sources.len() == 1 {
                     store::okay(format!(
                         "{} {} to {folder}",
