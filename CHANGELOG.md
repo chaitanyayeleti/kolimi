@@ -26,6 +26,31 @@ follow [Semantic Versioning](https://semver.org/).
   `pin-project-lite`) and documented the AVX-512-only
   `RUSTSEC-2026-0620` advisory for the remaining `curve25519-dalek 4.1.3`.
 
+## [0.8.0] - 2026-12-29
+
+### Added
+- Native desktop file workspace: list/grid views, sort/filter, multi-select and
+  bulk move/copy/trash, move/copy destination picker, previews, versions,
+  storage usage, recent activity, and download Open/Show-in-folder actions.
+- Native sharing, search, trash, account security (sessions, app passwords,
+  TOTP, passkey listing/removal, password change with re-auth), admin console
+  (users, invites, groups, audit), profile editing and invite acceptance.
+- Chunked/resumable FastCDC uploads and encrypted-folder upload/download in
+  the desktop client.
+- Native component kit, adaptive design tokens, component gallery, command
+  palette, tray and background sync.
+
+### Changed
+- Desktop client cut over from Tauri to a pure-Rust Native Shell (NSH) app
+  (`apps/kolimi-desktop`), keeping the `dev.kolimi.desktop` id, `desktop.json`
+  and `kolimi-desktop` keychain service so existing accounts and synced
+  folders carry over.
+- Desktop builds no longer require WebKitGTK (Linux) or WebView2 (Windows)
+  and ship with native light/dark design tokens and vector icons.
+- Desktop releases attach Linux `.deb`/AppImage/tarball, Windows `.zip`/Inno
+  Setup installer, and macOS `.app` zip. CI builds and tests the app on Linux,
+  Windows and macOS.
+
 ## [0.7.3] - 2026-11-29
 
 ### Security
