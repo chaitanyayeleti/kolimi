@@ -1,14 +1,18 @@
 # RFC 0009: E2EE onboarding — first-login keyring setup, encrypt by default
 
 Status: partially implemented (0.4.5: web Vault setup and
-encrypt-by-default folder; passkey-PRF browser unlock pending) ·
+encrypt-by-default folder; browser passkey-PRF unlock/wrap landed) ·
 Last verified: 0.7.3 · Depends on: RFC 0007 (E2EE), RFC 0008 (device
 enrollment), RFC 0006 (sync client)
 
-> **Implementation note (0.3.0):** web first-login Vault setup and the
-> encrypt-by-default `Vault/` landed; the passkey-PRF browser unlock
-> remains pending. The “current state” below is the baseline this RFC was
-> written against.
+> **Implementation note:** web first-login Vault setup, the
+> encrypt-by-default `Vault/` and browser passkey-PRF keyring wrap/unlock
+> landed. The web UI asks for PRF at passkey registration; **Settings →
+> Encryption** can add or replace a PRF wrap (`salt` and credential ID are
+> stored in the MAC-protected wrap) and unlock with the passkey without a
+> passphrase. Authenticators/browsers without PRF show a clear fallback to
+> the passphrase/recovery phrase. The “current state” below is the baseline
+> this RFC was written against.
 
 ## Summary
 

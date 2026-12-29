@@ -149,6 +149,109 @@ async fn derive_kek_off_thread(
     Ok(kek)
 }
 
+/// Unlocks the account's master key with a passkey PRF evaluation.
+///
+/// The keyring stores the PRF salt and credential ID (non-secret metadata
+/// inside the MAC-protected wrap), so the same passkey can unlock from any
+/// browser after signing in, and no plaintext key is needed at rest.
+pub async fn unlock_with_passkey() -> Result<MasterKey, String> {
+    let keyring = load_keyring().await?;
+    check_keyring(&keyring)?;
+    let (salt, credential_id) = keyring.prf_params().ok_or_else(|| {
+        "Passkey unlock is not set up for this keyring. Unlock with your passphrase and enable it first."
+            .to_string()
+    })?;
+    let ids: Vec<String> = credential_id.into_iter().collect();
+    let assertion = crate::passkey::prf_assertion(&salt, &ids).await?;
+    let master = keyring
+        .unlock_with_prf(&assertion.output)
+        .map_err(|error| unlock_error(error, "That passkey could not unlock the keyring"))?;
+    record_epoch(&keyring);
+    Ok(master)
+}
+
+/// Whether the account's keyring has a browser-usable passkey PRF wrap.
+pub async fn passkey_unlock_available() -> Result<bool, String> {
+    let response = api::get("/api/e2ee/keyring").await?;
+    match response.status {
+        200 => {
+            let keyring_json = response.body["keyring"].as_str().unwrap_or_default();
+            let keyring =
+                Keyring::from_json(keyring_json).map_err(|_| "Malformed keyring".to_string())?;
+            Ok(keyring.prf_params().is_some())
+        }
+        404 => Ok(false),
+        _ => Err(response
+            .error()
+            .unwrap_or("Could not load the keyring")
+            .to_string()),
+    }
+}
+
+/// Adds a passkey-PRF wrap of the unlocked master key to the keyring.
+///
+/// Requires a fresh account re-authentication because changing the keyring is
+/// a credential-management action. The browser evaluates the PRF extension
+/// for a fresh random salt on a passkey, and only the wrapped master key and
+/// public metadata (salt + credential ID) are uploaded.
+pub async fn enable_passkey_unlock(
+    master: &MasterKey,
+    account_password: &str,
+    account_code: &str,
+) -> Result<(), String> {
+    let reauth = api::reauth(account_password, account_code).await?;
+    enable_passkey_unlock_with_token(master, &reauth).await
+}
+
+/// Adds a passkey-PRF wrap after confirming presence with another passkey
+/// assertion (for passwordless accounts).
+pub async fn enable_passkey_unlock_with_passkey(master: &MasterKey) -> Result<(), String> {
+    let reauth = crate::passkey::reauth().await?;
+    enable_passkey_unlock_with_token(master, &reauth).await
+}
+
+async fn enable_passkey_unlock_with_token(
+    master: &MasterKey,
+    reauth_token: &str,
+) -> Result<(), String> {
+    let keyring = load_keyring().await?;
+    keyring
+        .verify(master)
+        .map_err(|_| "The keyring on the server does not match this unlocked key".to_string())?;
+    let passkeys = api::get("/api/passkeys").await?;
+    if passkeys.status != 200 {
+        return Err(passkeys
+            .error()
+            .unwrap_or("could not load your passkeys")
+            .to_string());
+    }
+    let credential_ids: Vec<String> = passkeys
+        .body
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|passkey| passkey["credential_id"].as_str().map(str::to_string))
+        .filter(|id| !id.is_empty())
+        .collect();
+    if credential_ids.is_empty() {
+        return Err("Add a passkey before enabling passkey unlock".to_string());
+    }
+    let mut salt = [0u8; 32];
+    getrandom::getrandom(&mut salt).map_err(|_| "could not generate a passkey salt".to_string())?;
+    let assertion = crate::passkey::prf_assertion(&salt, &credential_ids).await?;
+    let mut updated = keyring;
+    updated
+        .add_prf_with_metadata(
+            master,
+            &assertion.output,
+            &salt,
+            Some(&assertion.credential_id),
+        )
+        .map_err(|_| "could not wrap the key with the passkey".to_string())?;
+    upload_keyring(&updated, Some(reauth_token)).await
+}
+
 /// Unlocks the account's master key with the recovery code.
 pub async fn unlock_recovery(code: &str) -> Result<MasterKey, String> {
     let keyring = load_keyring().await?;

@@ -43,6 +43,10 @@ pub(crate) fn SettingsPage(
     let mls_busy = RwSignal::new(false);
     let use_recovery = RwSignal::new(false);
     let has_keyring = RwSignal::new(Option::<bool>::None);
+    let prf_available = RwSignal::new(false);
+    let prf_form_open = RwSignal::new(false);
+    let prf_pass = RwSignal::new(String::new());
+    let prf_code = RwSignal::new(String::new());
     // `None` with `keyring_error` unset means "still checking" — never show
     // the unlock form for an unknown state, or a new account looks like it
     // already has encryption.
@@ -51,7 +55,17 @@ pub(crate) fn SettingsPage(
         keyring_error.set(false);
         spawn_local(async move {
             match crate::e2ee::keyring_exists().await {
-                Ok(exists) => has_keyring.set(Some(exists)),
+                Ok(exists) => {
+                    if exists {
+                        match crate::e2ee::passkey_unlock_available().await {
+                            Ok(available) => prf_available.set(available),
+                            Err(_) => prf_available.set(false),
+                        }
+                    } else {
+                        prf_available.set(false);
+                    }
+                    has_keyring.set(Some(exists));
+                }
                 Err(_) => keyring_error.set(true),
             }
         });
@@ -167,6 +181,84 @@ pub(crate) fn SettingsPage(
         });
     };
 
+    let unlock_passkey = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        error.set(String::new());
+        spawn_local(async move {
+            match crate::e2ee::unlock_with_passkey().await {
+                Ok(key) => {
+                    crate::e2ee::remember_master(&key);
+                    master.set(Some(key));
+                }
+                Err(e) => error.set(e),
+            }
+            busy.set(false);
+        });
+    };
+
+    let enable_passkey = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(unlocked) = master.get_untracked() else {
+            return;
+        };
+        let password = prf_pass.get_untracked();
+        if password.is_empty() {
+            error.set("Confirm your account password".to_string());
+            return;
+        }
+        let code = prf_code.get_untracked();
+        busy.set(true);
+        error.set(String::new());
+        spawn_local(async move {
+            match crate::e2ee::enable_passkey_unlock(&unlocked, &password, &code).await {
+                Ok(()) => {
+                    prf_available.set(true);
+                    prf_form_open.set(false);
+                    prf_pass.set(String::new());
+                    prf_code.set(String::new());
+                    notice.set(
+                        "Passkey unlock enabled — use your passkey next time you unlock."
+                            .to_string(),
+                    );
+                }
+                Err(e) => error.set(e),
+            }
+            busy.set(false);
+        });
+    };
+
+    let enable_passkey_with_passkey = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(unlocked) = master.get_untracked() else {
+            return;
+        };
+        busy.set(true);
+        error.set(String::new());
+        spawn_local(async move {
+            match crate::e2ee::enable_passkey_unlock_with_passkey(&unlocked).await {
+                Ok(()) => {
+                    prf_available.set(true);
+                    prf_form_open.set(false);
+                    prf_pass.set(String::new());
+                    prf_code.set(String::new());
+                    notice.set(
+                        "Passkey unlock enabled — use your passkey next time you unlock."
+                            .to_string(),
+                    );
+                }
+                Err(e) => error.set(e),
+            }
+            busy.set(false);
+        });
+    };
+
     let setup = move |_| {
         let passphrase = setup_pass.get_untracked();
         if passphrase.is_empty() {
@@ -189,6 +281,7 @@ pub(crate) fn SettingsPage(
                         Err(e) => error.set(e),
                     }
                     has_keyring.set(Some(true));
+                    prf_available.set(false);
                     recovery.set(Some(code));
                     busy.set(false);
                 }
@@ -527,6 +620,14 @@ pub(crate) fn SettingsPage(
                         </button>
                     </div>
                 </Show>
+                <Show when=move || has_keyring.get() == Some(true) && prf_available.get()>
+                    <div class="row-actions">
+                        <button disabled=move || busy.get() on:click=unlock_passkey>
+                            <Icon name="key"/>
+                            {move || if busy.get() { "Waiting for passkey…" } else { "Unlock with passkey" }}
+                        </button>
+                    </div>
+                </Show>
             </Show>
                     <Show when=move || master.get().is_some()>
                 <p class="notice">"Keyring unlocked for this browser."</p>
@@ -542,6 +643,83 @@ pub(crate) fn SettingsPage(
                         "Lock again"
                     </button>
                 </div>
+                <h3>"Passkey unlock"</h3>
+                <p class="muted">
+                    "Wrap this account's master key with your passkey (WebAuthn PRF) so you can unlock it on future visits without typing the passphrase. Requires a browser and authenticator that support PRF."
+                </p>
+                <Show when=move || prf_available.get()>
+                    <p class="notice">"Passkey unlock is enabled for this account."</p>
+                </Show>
+                <Show when=move || !prf_form_open.get()>
+                    <div class="row-actions">
+                        <button
+                            class="ghost"
+                            on:click=move |_| {
+                                error.set(String::new());
+                                prf_form_open.set(true);
+                            }
+                        >
+                            {move || {
+                                if prf_available.get() {
+                                    "Replace passkey unlock"
+                                } else {
+                                    "Enable passkey unlock"
+                                }
+                            }}
+                        </button>
+                    </div>
+                </Show>
+                <Show when=move || prf_form_open.get()>
+                    <label>
+                        "Account password"
+                        <input
+                            type="password"
+                            autocomplete="current-password"
+                            prop:value=move || prf_pass.get()
+                            on:input=move |ev| prf_pass.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <label>
+                        "Two-factor / recovery code (if enabled)"
+                        <input
+                            type="text"
+                            autocomplete="one-time-code"
+                            prop:value=move || prf_code.get()
+                            on:input=move |ev| prf_code.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <div class="row-actions">
+                        <button class="primary" disabled=move || busy.get() on:click=enable_passkey>
+                            <Icon name="key"/>
+                            {move || {
+                                if busy.get() {
+                                    "Waiting for passkey…"
+                                } else {
+                                    "Enable passkey unlock"
+                                }
+                            }}
+                        </button>
+                        <button
+                            class="ghost"
+                            disabled=move || busy.get()
+                            on:click=enable_passkey_with_passkey
+                        >
+                            "Confirm with a passkey instead"
+                        </button>
+                        <button
+                            class="ghost"
+                            disabled=move || busy.get()
+                            on:click=move |_| {
+                                prf_form_open.set(false);
+                                prf_pass.set(String::new());
+                                prf_code.set(String::new());
+                                error.set(String::new());
+                            }
+                        >
+                            "Cancel"
+                        </button>
+                    </div>
+                </Show>
                 <h3>"Passphrase"</h3>
                 <p class="muted">
                     "Change the passphrase that wraps this account's master key. Nothing is re-uploaded, and your recovery phrase and other devices keep working."

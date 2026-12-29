@@ -72,6 +72,33 @@ fn prepare_options(options: &Value, descriptor_field: &str) -> Result<JsValue, S
     Ok(js)
 }
 
+/// Adds the WebAuthn PRF extension (optionally with an evaluation salt) to a
+/// `PublicKeyCredentialCreationOptions` / `RequestOptions` object, preserving
+/// any other extension inputs the server supplied.
+fn add_prf_extension(options: &JsValue, salt: Option<&[u8]>) -> Result<(), String> {
+    let key = JsValue::from_str("extensions");
+    let existing = js_sys::Reflect::get(options, &key).map_err(|error| format!("{error:?}"))?;
+    let extensions = if existing.is_object() && !existing.is_null() {
+        existing
+    } else {
+        let object = js_sys::Object::new();
+        js_sys::Reflect::set(options, &key, &object).map_err(|error| format!("{error:?}"))?;
+        object.into()
+    };
+    let prf = js_sys::Object::new();
+    if let Some(salt) = salt {
+        let eval = js_sys::Object::new();
+        let first = js_sys::Uint8Array::from(salt);
+        js_sys::Reflect::set(&eval, &JsValue::from_str("first"), &first)
+            .map_err(|error| format!("{error:?}"))?;
+        js_sys::Reflect::set(&prf, &JsValue::from_str("eval"), &eval)
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    js_sys::Reflect::set(&extensions, &JsValue::from_str("prf"), &prf)
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
 async fn ceremony(method: &str, public_key: JsValue) -> Result<JsValue, String> {
     let window = web_sys::window().ok_or("no window")?;
     let navigator = window.navigator();
@@ -166,6 +193,10 @@ pub async fn register(name: &str, reauth_token: &str) -> Result<(), String> {
         .ok_or("missing challenge id")?
         .to_string();
     let options = prepare_options(&begin.body["options"], "excludeCredentials")?;
+    // Ask the authenticator to enable PRF at creation so this passkey can
+    // later wrap the E2EE keyring (issue #16). Authenticators without PRF
+    // ignore the extension; registration still succeeds.
+    add_prf_extension(&options, None)?;
     let credential = ceremony("create", options).await?;
     let serialized = serialize_attestation(&credential)?;
     let finish = api::send_json_with(
@@ -256,4 +287,140 @@ pub async fn login(username: &str) -> Result<(), String> {
             .to_string());
     }
     Ok(())
+}
+
+/// A passkey PRF evaluation: the credential that answered and its 32-byte
+/// PRF output. The output is key material and must never leave the browser
+/// or be sent to the server.
+pub struct PrfAssertion {
+    pub credential_id: String,
+    pub output: [u8; 32],
+}
+
+fn extension_results(credential: &JsValue) -> Result<JsValue, String> {
+    let method = js_sys::Reflect::get(credential, &JsValue::from_str("getClientExtensionResults"))
+        .ok()
+        .and_then(|value| value.dyn_into::<js_sys::Function>().ok());
+    if let Some(method) = method {
+        return method
+            .call0(credential)
+            .map_err(|error| format!("{error:?}"));
+    }
+    js_sys::Reflect::get(credential, &JsValue::from_str("clientExtensionResults"))
+        .map_err(|error| format!("{error:?}"))
+}
+
+fn bytes_from_js(value: &JsValue) -> Option<Vec<u8>> {
+    if value.is_null() || value.is_undefined() {
+        return None;
+    }
+    let view = js_sys::Uint8Array::new(value);
+    let len = view.length() as usize;
+    let mut out = vec![0u8; len];
+    if len > 0 {
+        view.copy_to(&mut out);
+    }
+    Some(out)
+}
+
+/// Evaluates a passkey's PRF extension locally and returns the 32-byte output.
+///
+/// The ceremony uses a fresh random challenge and asks for user verification,
+/// but the signed assertion is not sent anywhere: only the PRF output (which
+/// is deterministic for a credential and `salt`) is used, to wrap or unlock
+/// the E2EE keyring. When `credential_id` is known it is offered as the only
+/// allowed credential, so a discoverable credential on the authenticator is
+/// selected without ambiguity.
+pub async fn prf_assertion(salt: &[u8], credential_ids: &[String]) -> Result<PrfAssertion, String> {
+    if salt.len() < 32 {
+        return Err("PRF salt must be at least 32 bytes".to_string());
+    }
+    let mut challenge = [0u8; 32];
+    getrandom::getrandom(&mut challenge)
+        .map_err(|_| "could not generate a WebAuthn challenge".to_string())?;
+    let options = js_sys::Object::new();
+    let challenge_bytes = js_sys::Uint8Array::from(challenge.as_slice());
+    js_sys::Reflect::set(&options, &JsValue::from_str("challenge"), &challenge_bytes)
+        .map_err(|error| format!("{error:?}"))?;
+    js_sys::Reflect::set(
+        &options,
+        &JsValue::from_str("userVerification"),
+        &JsValue::from_str("required"),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    js_sys::Reflect::set(
+        &options,
+        &JsValue::from_str("timeout"),
+        &JsValue::from_f64(60_000.0),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let ids: Vec<&str> = credential_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if !ids.is_empty() {
+        let allow = js_sys::Array::new();
+        for id in ids {
+            let id_bytes = decode(id)?;
+            let descriptor = js_sys::Object::new();
+            js_sys::Reflect::set(
+                &descriptor,
+                &JsValue::from_str("type"),
+                &JsValue::from_str("public-key"),
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            let id_array = js_sys::Uint8Array::from(id_bytes.as_slice());
+            js_sys::Reflect::set(&descriptor, &JsValue::from_str("id"), &id_array)
+                .map_err(|error| format!("{error:?}"))?;
+            allow.push(&descriptor);
+        }
+        js_sys::Reflect::set(&options, &JsValue::from_str("allowCredentials"), &allow)
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    add_prf_extension(&options, Some(salt))?;
+    let credential = ceremony("get", options.into()).await?;
+    let raw_id = buffer_of(&credential, "rawId")?;
+    if raw_id.is_empty() {
+        return Err("the authenticator returned no credential ID".to_string());
+    }
+    let extensions = extension_results(&credential)?;
+    let prf = js_sys::Reflect::get(&extensions, &JsValue::from_str("prf"))
+        .map_err(|error| format!("{error:?}"))?;
+    if prf.is_null() || prf.is_undefined() {
+        return Err(
+            "This passkey or browser does not support WebAuthn PRF; keep using your passphrase or recovery phrase."
+                .to_string(),
+        );
+    }
+    let enabled = js_sys::Reflect::get(&prf, &JsValue::from_str("enabled"))
+        .ok()
+        .and_then(|value| value.as_bool());
+    if enabled == Some(false) {
+        return Err(
+            "This passkey does not have PRF enabled. Add a new passkey and try again, or keep using your passphrase or recovery phrase."
+                .to_string(),
+        );
+    }
+    let results = js_sys::Reflect::get(&prf, &JsValue::from_str("results"))
+        .map_err(|error| format!("{error:?}"))?;
+    if results.is_null() || results.is_undefined() {
+        return Err(
+            "This authenticator did not return a PRF result. Try another passkey or browser, or keep using your passphrase or recovery phrase."
+                .to_string(),
+        );
+    }
+    let first = js_sys::Reflect::get(&results, &JsValue::from_str("first"))
+        .map_err(|error| format!("{error:?}"))?;
+    let bytes = bytes_from_js(&first).ok_or_else(|| {
+        "This authenticator did not return a PRF result. Try another passkey or browser, or keep using your passphrase or recovery phrase."
+            .to_string()
+    })?;
+    let output: [u8; 32] = bytes.try_into().map_err(|_| {
+        "The authenticator returned a PRF output of the wrong size (expected 32 bytes)".to_string()
+    })?;
+    Ok(PrfAssertion {
+        credential_id: encode(&raw_id),
+        output,
+    })
 }

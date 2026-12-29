@@ -51,6 +51,16 @@ pub enum Wrap {
     },
     /// Wrapped under an HKDF-derived key from a WebAuthn PRF output.
     Prf {
+        /// Random PRF evaluation salt (`salt` input to the WebAuthn PRF
+        /// extension). Empty on legacy wraps created without browser
+        /// metadata; the browser can only reproduce a PRF evaluation when it
+        /// knows this value.
+        #[serde(default, skip_serializing_if = "Vec::is_empty", with = "base64_bytes")]
+        salt: Vec<u8>,
+        /// Credential ID (base64url) of the passkey whose PRF output wrapped
+        /// the key, when known. Non-secret and used to target the assertion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
         /// `nonce || ciphertext`.
         #[serde(with = "base64_bytes")]
         wrapped: Vec<u8>,
@@ -246,15 +256,64 @@ impl Keyring {
     }
 
     /// Adds (or replaces) the passkey-PRF wrap.
+    ///
+    /// This variant stores no browser metadata: callers that evaluate PRF
+    /// themselves (such as the sync CLI) must keep the PRF secret. Use
+    /// [`Self::add_prf_with_metadata`] so a browser can reproduce the
+    /// evaluation from the keyring alone.
     pub fn add_prf(
         &mut self,
         master_key: &MasterKey,
         prf_output: &[u8; KEY_LEN],
     ) -> Result<(), CryptoError> {
+        self.add_prf_inner(master_key, prf_output, Vec::new(), None)
+    }
+
+    /// Adds (or replaces) the passkey-PRF wrap with the salt and credential
+    /// ID needed to reproduce the PRF evaluation in a browser.
+    pub fn add_prf_with_metadata(
+        &mut self,
+        master_key: &MasterKey,
+        prf_output: &[u8; KEY_LEN],
+        salt: &[u8],
+        credential_id: Option<&str>,
+    ) -> Result<(), CryptoError> {
+        if salt.is_empty() {
+            return Err(CryptoError::Keyring(
+                "PRF salt must not be empty".to_string(),
+            ));
+        }
+        if salt.len() < 32 {
+            return Err(CryptoError::Keyring(
+                "PRF salt must be at least 32 bytes".to_string(),
+            ));
+        }
+        self.add_prf_inner(
+            master_key,
+            prf_output,
+            salt.to_vec(),
+            credential_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+        )
+    }
+
+    fn add_prf_inner(
+        &mut self,
+        master_key: &MasterKey,
+        prf_output: &[u8; KEY_LEN],
+        salt: Vec<u8>,
+        credential_id: Option<String>,
+    ) -> Result<(), CryptoError> {
         let kek = Zeroizing::new(kek_from_prf(prf_output)?);
         let wrapped = wrap(&kek, master_key.as_bytes(), PRF_AAD)?;
         self.wraps.retain(|wrap| wrap.method() != "prf");
-        self.wraps.push(Wrap::Prf { wrapped });
+        self.wraps.push(Wrap::Prf {
+            salt,
+            credential_id,
+            wrapped,
+        });
         self.bump_and_seal(master_key)
     }
 
@@ -347,9 +406,26 @@ impl Keyring {
         Ok(master)
     }
 
+    /// The PRF evaluation salt and targeted credential ID of the passkey
+    /// wrap, when it was created with browser metadata.
+    pub fn prf_params(&self) -> Option<(Vec<u8>, Option<String>)> {
+        let Wrap::Prf {
+            salt,
+            credential_id,
+            ..
+        } = self.wraps.iter().find(|wrap| wrap.method() == "prf")?
+        else {
+            return None;
+        };
+        if salt.is_empty() {
+            return None;
+        }
+        Some((salt.clone(), credential_id.clone()))
+    }
+
     /// Unlocks the master key with a passkey PRF output.
     pub fn unlock_with_prf(&self, prf_output: &[u8; KEY_LEN]) -> Result<MasterKey, CryptoError> {
-        let Some(Wrap::Prf { wrapped }) = self.wraps.iter().find(|wrap| wrap.method() == "prf")
+        let Some(Wrap::Prf { wrapped, .. }) = self.wraps.iter().find(|wrap| wrap.method() == "prf")
         else {
             return Err(CryptoError::Unlock);
         };
@@ -660,6 +736,55 @@ mod tests {
         assert!(keyring.verify(&master).is_ok());
         assert_eq!(
             keyring.unlock_with_prf(&[7u8; 32]).unwrap().as_bytes(),
+            master.as_bytes()
+        );
+    }
+
+    #[test]
+    fn prf_metadata_roundtrips_and_legacy_wraps_still_parse() {
+        let master = MasterKey::generate().unwrap();
+        let recovery = generate_recovery_code().unwrap();
+        let mut keyring =
+            Keyring::create(&master, "correct horse", &fast_params(), &recovery).unwrap();
+        let prf = [9u8; 32];
+        let salt = [3u8; 32];
+        keyring
+            .add_prf_with_metadata(&master, &prf, &salt, Some("credential-id-1"))
+            .unwrap();
+        assert_eq!(
+            keyring.prf_params(),
+            Some((salt.to_vec(), Some("credential-id-1".to_string())))
+        );
+        assert_eq!(
+            keyring.unlock_with_prf(&prf).unwrap().as_bytes(),
+            master.as_bytes()
+        );
+        let json = keyring.to_json().unwrap();
+        let parsed = Keyring::from_json(&json).unwrap();
+        assert_eq!(
+            parsed.prf_params(),
+            Some((salt.to_vec(), Some("credential-id-1".to_string())))
+        );
+        assert!(parsed.verify(&master).is_ok());
+
+        // A legacy PRF wrap without metadata still unlocks but has no browser
+        // parameters. It deserializes even though the new fields are absent.
+        let mut legacy = keyring.clone();
+        legacy.add_prf(&master, &prf).unwrap();
+        assert!(legacy.prf_params().is_none());
+        let mut legacy_json: serde_json::Value =
+            serde_json::from_str(&legacy.to_json().unwrap()).unwrap();
+        for wrap in legacy_json["wraps"].as_array_mut().unwrap() {
+            if wrap["method"] == "prf" {
+                let object = wrap.as_object_mut().unwrap();
+                object.remove("salt");
+                object.remove("credential_id");
+            }
+        }
+        let legacy = Keyring::from_json(&legacy_json.to_string()).unwrap();
+        assert!(legacy.prf_params().is_none());
+        assert_eq!(
+            legacy.unlock_with_prf(&prf).unwrap().as_bytes(),
             master.as_bytes()
         );
     }
