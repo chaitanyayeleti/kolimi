@@ -400,7 +400,16 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text(&mut app, "Recovery phrase", "recovery phrase")?;
     press(&mut app, "I saved it")?;
     wait_text(&mut app, "E2EE unlocked", "E2EE unlocked")?;
-    app.wait_for("Automatically approve new devices")?;
+    app.wait_for("role:switch[Automatically approve new devices]")?;
+    // Disable default auto-approval so the sync loop cannot race the manual
+    // approval exercised below (it would approve first and the UI request
+    // would fail with `enrollment is not pending`).
+    press(&mut app, "role:switch[Automatically approve new devices]")?;
+    wait_text(
+        &mut app,
+        "New devices need manual approval",
+        "manual device approval enabled",
+    )?;
 
     press(&mut app, "Forget passphrase")?;
     wait_text(&mut app, "E2EE locked", "E2EE locked")?;
