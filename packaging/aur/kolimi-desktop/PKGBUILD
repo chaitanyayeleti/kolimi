@@ -32,6 +32,12 @@ build() {
   # but Arch's hardened CFLAGS force -O2 afterwards, tripping a compile-time
   # #error. Disable the jitterentropy fallback so the OS RNG is used instead.
   export AWS_LC_SYS_NO_JITTER_ENTROPY=1
+  # NSH's generated `runner` profile turns on fat LTO + one codegen unit,
+  # which can push a single rustc process past 12 GiB and OOM modest hosts.
+  # Keep the package build bounded: serialize crates and skip fat LTO.
+  export CARGO_BUILD_JOBS=1
+  export CARGO_PROFILE_RUNNER_LTO=off
+  export CARGO_PROFILE_RUNNER_CODEGEN_UNITS=16
   "$srcdir/nsh/bin/nsh" package --target linux
 }
 
