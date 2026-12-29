@@ -131,19 +131,14 @@ pub fn status_pill(
 ) -> impl IntoElement {
     let tone = tone.into_reactive();
     let tone_dot = tone.clone();
-    base_button()
+    view()
+        .role(AccessibilityRole::Status)
         .h(px(28.0))
         .px(px(9.0))
         .flex_row()
         .items_center()
         .gap(px(7.0))
         .rounded(px(radius::PILL))
-        .hover(|s| s.bg(SURFACE_2))
-        .focus_visible(|s| {
-            s.outline(px(2.0))
-                .outline_color(ACCENT)
-                .outline_offset(px(1.0))
-        })
         .child(icon(glyph, 14.0).text_color(MUTED))
         .child(
             text(label)

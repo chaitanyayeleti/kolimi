@@ -14,6 +14,17 @@ follow [Semantic Versioning](https://semver.org/).
 - Fixed clearing profile fields, disabling whole-folder encryption when editing a pair, duplicate local/remote pair validation, pair state cleanup after settings save succeeds, remove-account/pair device-key cleanup, monotonic keyring epoch propagation, account-keyed pending enrollments, and sync notification deduplication.
 - Fixed stale file listings while navigating and cleared cached file state when accounts change.
 
+## [0.8.5] - 2026-12-29
+
+### Fixed
+- App-password creation and revocation now use a fresh password + two-factor re-authentication panel, so they keep working after the session freshness window.
+- Implemented the documented `0600` file fallback for stored secrets (with latest-write-wins resolution across keychain/session/file), fixed v1 migration so credentials are preserved and the passphrase migrates without a password, and send request timeouts on auth calls; sign-out and account removal clear local secrets first and revoke server tokens in the background.
+- Re-read secrets after async E2EE work so concurrent sign-out/account removal cannot be undone by stale snapshots; account removal now forgets device keys.
+- Active account selection now distinguishes multiple accounts on the same server across Files, Shared, Search and Admin, with each account card opening its own account.
+- File browsing, Trash and Admin user lists now follow server pagination automatically instead of silently truncating at the first page.
+- Fixed search result leakage across account switches, stale Shared invalidation/fetch races and stale row metadata keys, Files refresh after Trash restore/purge, stale Files state after removing accounts, no-clobber download filename reservation, and atomic temp-file downloads that no longer delete existing destinations on failure.
+- Accessibility and kit fixes: checkbox checked state/labels, progressbar values, toast live region, non-interactive status pills, search focus outline, correct retry labels; fixed gallery tile selection/segmented demo and the flaky expiry test.
+
 ## [Unreleased]
 
 ### Changed

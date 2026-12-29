@@ -72,6 +72,11 @@ pub fn search_input(value: Signal<String>, placeholder: impl Into<String>) -> im
                 .text_size(px(type_size::BODY))
                 .text_color(FG)
                 .bg(transparent_black())
-                .border_none(),
+                .border_none()
+                .focus(|s| {
+                    s.outline(px(2.0))
+                        .outline_color(ACCENT.opacity(0.35))
+                        .outline_offset(px(1.0))
+                }),
         )
 }

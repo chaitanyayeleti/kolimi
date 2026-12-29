@@ -486,10 +486,12 @@ fn account_card(account: ReadSignal<Account>) -> AnyElement {
                 ))
                 .child(when(move || signed_in.get(), {
                     let server = server.clone();
+                    let username = username.clone();
                     move || {
                         let server = server.clone();
+                        let username = username.clone();
                         button("Open", ButtonKind::Ghost, false, move || {
-                            if let Err(err) = store::open_account_window(&server) {
+                            if let Err(err) = store::open_account_window(&server, &username) {
                                 store::error(err);
                             }
                         })

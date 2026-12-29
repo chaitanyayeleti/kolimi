@@ -14,7 +14,7 @@ use nsh_engine::{EngineConfig, Points, Root, Size};
 use nsh_testing::Headless;
 
 use kolimi_desktop::App;
-use kolimi_desktop::secrets::{SecretStorage, Secrets, delete_secrets, store_secrets};
+use kolimi_desktop::secrets::{Secrets, delete_secrets, keyring_get, store_secrets};
 
 struct MockServer {
     base: String,
@@ -125,17 +125,17 @@ fn clicking_folder_rows_navigates_and_loads_the_folder() -> Result<(), String> {
     let server = MockServer::start()?;
     let username = "alice";
     let account_key = format!("{username}@{}", server.base);
-    let stored = store_secrets(
+    store_secrets(
         &account_key,
         &Secrets {
             password: String::new(),
             e2ee_passphrase: None,
             app_password: Some("test-app-password".to_string()),
+            updated_at_ms: 0,
         },
     );
-    if stored == SecretStorage::File {
-        // No keychain or session keyring (e.g. a restricted CI sandbox).
-        return Ok(());
+    if keyring_get(&account_key).is_none() {
+        return Err("secrets could not be stored in any backend".to_string());
     }
     let _guard = SecretGuard(account_key);
 

@@ -197,15 +197,7 @@ fn close_admin_prompt() {
 }
 
 fn current_target() -> Option<(String, String)> {
-    let server = store::main_server().get();
-    store::settings().with(|settings| {
-        settings
-            .accounts
-            .iter()
-            .find(|account| account.server == server)
-            .or_else(|| settings.accounts.first())
-            .map(|account| (account.server.clone(), account.username.clone()))
-    })
+    store::current_account()
 }
 
 fn sync_target() {

@@ -534,12 +534,42 @@ impl ApiClient {
         Ok(())
     }
 
-    /// Lists one directory of the account tree through `GET /api/browse`.
+    /// Lists one directory of the account tree through `GET /api/browse`,
+    /// following pagination until every entry is loaded.
     pub async fn browse(&self, path: &str) -> Result<BrowseResponse, ApiError> {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("path", path)
-            .finish();
-        self.get_json(&format!("/api/browse?{query}")).await
+        let make_query = |cursor: Option<&str>| {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("path", path);
+            query.append_pair("limit", "5000");
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+            query.finish()
+        };
+        let mut response: BrowseResponse = self
+            .get_json(&format!("/api/browse?{}", make_query(None)))
+            .await?;
+        let mut pages = 0_usize;
+        while response.has_more {
+            let Some(cursor) = response.next_cursor.clone().filter(|c| !c.is_empty()) else {
+                break;
+            };
+            pages += 1;
+            if pages > 1000 {
+                break;
+            }
+            let page: BrowseResponse = self
+                .get_json(&format!("/api/browse?{}", make_query(Some(&cursor))))
+                .await?;
+            let moved = !page.entries.is_empty();
+            response.entries.extend(page.entries);
+            response.has_more = page.has_more;
+            response.next_cursor = page.next_cursor;
+            if !moved && !response.has_more {
+                break;
+            }
+        }
+        Ok(response)
     }
 
     fn dav_url(&self, path: &str) -> String {
@@ -666,14 +696,26 @@ impl ApiClient {
             return Err(ApiError::from_response(status, &text));
         }
         let total = response.content_length();
-        let mut file = tokio::fs::File::create(destination)
-            .await
-            .map_err(|error| {
-                ApiError::Io(format!(
-                    "could not create local file {}: {error}",
-                    destination.display()
-                ))
-            })?;
+        let parent = destination
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = destination
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string());
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let temp = parent.join(format!(
+            ".{file_name}.part-{}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut file = tokio::fs::File::create(&temp).await.map_err(|error| {
+            ApiError::Io(format!(
+                "could not create local file {}: {error}",
+                destination.display()
+            ))
+        })?;
         on_progress(0, total);
         let result: Result<(), ApiError> = async {
             let mut stream = response.bytes_stream();
@@ -705,11 +747,17 @@ impl ApiClient {
             Ok(())
         }
         .await;
+        drop(file);
         if result.is_err() {
-            drop(file);
-            let _ = tokio::fs::remove_file(destination).await;
+            let _ = tokio::fs::remove_file(&temp).await;
+            return result;
         }
-        result
+        tokio::fs::rename(&temp, destination)
+            .await
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&temp);
+                ApiError::Io(format!("could not save local file: {error}"))
+            })
     }
 
     /// Uploads a local file to `path` through WebDAV PUT, streaming chunks
@@ -1142,9 +1190,41 @@ impl ApiClient {
         }
     }
 
-    /// Lists recoverable deleted items from `GET /api/trash`.
+    /// Lists recoverable deleted items from `GET /api/trash`, following
+    /// pagination until every page is loaded.
     pub async fn list_trash(&self) -> Result<TrashResponse, ApiError> {
-        self.get_json("/api/trash").await
+        let make_query = |cursor: Option<&str>| {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("limit", "5000");
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            }
+            query.finish()
+        };
+        let mut response: TrashResponse = self
+            .get_json(&format!("/api/trash?{}", make_query(None)))
+            .await?;
+        let mut pages = 0_usize;
+        while response.has_more {
+            let Some(cursor) = response.next_cursor.clone().filter(|c| !c.is_empty()) else {
+                break;
+            };
+            pages += 1;
+            if pages > 1000 {
+                break;
+            }
+            let page: TrashResponse = self
+                .get_json(&format!("/api/trash?{}", make_query(Some(&cursor))))
+                .await?;
+            let moved = !page.entries.is_empty();
+            response.entries.extend(page.entries);
+            response.has_more = page.has_more;
+            response.next_cursor = page.next_cursor;
+            if !moved && !response.has_more {
+                break;
+            }
+        }
+        Ok(response)
     }
 
     /// Restores one trashed item.

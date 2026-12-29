@@ -1307,10 +1307,10 @@ fn nav_item(target: Section) -> impl IntoElement {
 }
 
 fn current_account_label() -> String {
-    store::settings().with(|settings| match settings.accounts.first() {
-        Some(account) => format!("{} @ {}", account.username, account.server),
+    match store::current_account() {
+        Some((server, username)) => format!("{username} @ {server}"),
         None => "No server connected".to_string(),
-    })
+    }
 }
 
 fn header() -> impl IntoElement {
@@ -1659,15 +1659,7 @@ fn next_files_job() -> u64 {
 }
 
 fn current_files_account() -> Option<(String, String)> {
-    let server = store::main_server().get();
-    store::settings().with(|settings| {
-        settings
-            .accounts
-            .iter()
-            .find(|account| account.server == server)
-            .or_else(|| settings.accounts.first())
-            .map(|account| (account.server.clone(), account.username.clone()))
-    })
+    store::current_account()
 }
 
 fn fetch_files() {
@@ -1742,23 +1734,32 @@ fn sanitize_download_name(name: &str) -> String {
     }
 }
 
-fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+/// Reserves a fresh destination name atomically so concurrent downloads of the
+/// same filename cannot overwrite each other.
+fn reserve_download_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {
     let base = sanitize_download_name(filename);
-    let candidate = dir.join(&base);
-    if !candidate.exists() {
-        return candidate;
-    }
     let (stem, ext) = match base.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
         _ => (base.clone(), String::new()),
     };
-    for index in 1..1000 {
-        let path = dir.join(format!("{stem} ({index}){ext}"));
-        if !path.exists() {
-            return path;
+    for index in 0..1000 {
+        let name = if index == 0 {
+            base.clone()
+        } else {
+            format!("{stem} ({index}){ext}")
+        };
+        let path = dir.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("could not reserve download name: {error}")),
         }
     }
-    candidate
+    Err("too many files with that name in Downloads".to_string())
 }
 
 fn move_entry_to_trash(entry: BrowseEntry) {
@@ -1951,9 +1952,10 @@ fn start_download_transfer(id: u64) {
                 let temp = temp.clone();
                 let name = download_name;
                 async move {
-                    let destination = unique_download_path(&dir, &name);
+                    let destination = reserve_download_path(&dir, &name)?;
                     if let Err(error) = std::fs::rename(&temp, &destination) {
                         let _ = std::fs::remove_file(&temp);
+                        let _ = std::fs::remove_file(&destination);
                         return Err(format!("could not save file: {error}"));
                     }
                     let file_name = destination
@@ -2778,6 +2780,15 @@ fn files_content(
 }
 
 fn files_screen() -> AnyElement {
+    effect(move || {
+        if store::settings().with(|s| s.accounts.is_empty())
+            && files_ui().get_untracked() != FilesUiState::default()
+        {
+            clear_file_selection();
+            clear_preview();
+            files_ui().set(FilesUiState::default());
+        }
+    });
     view()
         .flex_col()
         .flex_1()
@@ -3635,6 +3646,7 @@ fn restore_trash_entry(id: i64, name: String, original_path: String, is_dir: boo
                 );
                 store::okay(format!("Restored {name}"));
                 trash_reload();
+                files_reload();
             }
             Err(error) => store::error(error),
         }
@@ -3686,6 +3698,7 @@ fn purge_trash_entry(id: i64, name: String, original_path: String, is_dir: bool)
                 store::okay(format!("Deleted {name} forever"));
                 trash_reload();
                 refresh_usage();
+                files_reload();
             }
             Err(error) => store::error(error),
         }
@@ -3984,12 +3997,16 @@ fn open_shared_account(server: String, username: String) {
 }
 
 fn shared_invalidate() {
+    global::<SharedJob>().set(SharedJob(next_shared_job()));
     shared_ui().update(|state| {
         state.owned = None;
         state.received = None;
         state.error = None;
         state.loading = false;
     });
+    if shared_ui().with(|state| !state.server.is_empty() && !state.username.is_empty()) {
+        shared_reload();
+    }
 }
 
 fn share_permission_label(permission: &str, upload_only: bool) -> &'static str {
@@ -4556,7 +4573,18 @@ fn shared_list(
                             move || {
                                 shared_ui().with(|state| state.received.clone().unwrap_or_default())
                             },
-                            |mount| mount.share_id,
+                            |mount| {
+                                (
+                                    mount.share_id,
+                                    mount.owner.clone(),
+                                    mount.name.clone(),
+                                    mount.permission.clone(),
+                                    mount.kind.clone(),
+                                    mount.encrypted,
+                                    mount.size,
+                                    mount.modified_at,
+                                )
+                            },
                             |mount, _| received_mount_row(mount),
                         )),
                 )
@@ -4602,7 +4630,18 @@ fn shared_list(
                                         .collect::<Vec<ShareEntry>>()
                                 })
                             },
-                            |share| (share.id, share.permission.clone()),
+                            |share| {
+                                (
+                                    share.id,
+                                    share.kind.clone(),
+                                    share.permission.clone(),
+                                    share.recipient.clone(),
+                                    share.name.clone(),
+                                    share.path.clone(),
+                                    share.missing,
+                                    share.encrypted,
+                                )
+                            },
                             |share, _| owned_share_row(share),
                         )),
                 )
@@ -4647,7 +4686,20 @@ fn shared_list(
                                         .collect::<Vec<ShareEntry>>()
                                 })
                             },
-                            |share| (share.id, share.uploaded_files, share.expires_at),
+                            |share| {
+                                (
+                                    share.id,
+                                    share.permission.clone(),
+                                    share.name.clone(),
+                                    share.path.clone(),
+                                    share.missing,
+                                    share.encrypted,
+                                    share.upload_only,
+                                    share.uploaded_files,
+                                    share.uploaded_bytes,
+                                    share.expires_at,
+                                )
+                            },
                             |share, _| link_share_row(share),
                         )),
                 )
@@ -5296,6 +5348,7 @@ fn search_screen() -> AnyElement {
         Some((server, username)) => {
             let snapshot = state.get_untracked();
             if snapshot.server != server || snapshot.username != username {
+                global::<SearchJob>().set(SearchJob(next_search_job()));
                 state.set(SearchUiState {
                     server,
                     username,
@@ -5305,6 +5358,7 @@ fn search_screen() -> AnyElement {
         }
         None => {
             if state.get_untracked() != SearchUiState::default() {
+                global::<SearchJob>().set(SearchJob(next_search_job()));
                 state.set(SearchUiState::default());
             }
         }
@@ -5744,6 +5798,7 @@ fn upload_tray() -> AnyElement {
                                 move || entry.get().detail,
                                 move || entry.get().progress,
                                 move || entry.get().status.can_retry(),
+                                "Retry transfer",
                                 move || retry_transfer(id),
                                 move || close_transfer(id),
                             )
@@ -8181,7 +8236,7 @@ mod tests {
         assert_eq!(share_expiry_label(Some(0)), "Expired");
         assert!(share_is_expired(Some(0)));
         assert!(!share_is_expired(None));
-        let future = config::now_ms() + 2 * 60 * 60 * 1000;
+        let future = config::now_ms() + 2 * 60 * 60 * 1000 + 30_000;
         assert_eq!(share_expiry_label(Some(future)), "Expires in 2h");
     }
 

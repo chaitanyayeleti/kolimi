@@ -147,7 +147,8 @@ fn colors_card() -> impl IntoElement {
         )
 }
 
-fn buttons_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl IntoElement {
+fn buttons_card(_selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl IntoElement {
+    let demo_tab = signal("files");
     card()
         .child(section_header(
             "Buttons and controls",
@@ -213,8 +214,16 @@ fn buttons_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> imp
                 .flex_row()
                 .items_center()
                 .gap(px(space::SM))
-                .child(segment("Files", true, move || selected.set(1)))
-                .child(segment("Shared", false, || {}))
+                .child(segment(
+                    "Files",
+                    move || demo_tab.get() == "files",
+                    move || demo_tab.set("files"),
+                ))
+                .child(segment(
+                    "Shared",
+                    move || demo_tab.get() == "shared",
+                    move || demo_tab.set("shared"),
+                ))
                 .child(badge("Accent", Tone::Accent))
                 .child(badge("Ok", Tone::Ok))
                 .child(badge("Warn", Tone::Warn))
@@ -345,7 +354,7 @@ fn files_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl 
                 .gap(px(space::SM))
                 .flex_wrap()
                 .children((0..3).map(move |index| {
-                    let (name, glyph, meta) = sample_file(index + 1);
+                    let (name, glyph, meta) = sample_file(index);
                     file_tile(
                         glyph,
                         name,
@@ -367,6 +376,7 @@ fn files_card(selected: Signal<usize>, view_mode: Signal<&'static str>) -> impl 
                     "2.4 of 4.8 MB · 52%",
                     52.0,
                     false,
+                    "Retry upload",
                     || {},
                     || {},
                 ))
