@@ -742,6 +742,109 @@ test("web passkey add requires re-authentication", async ({ page }) => {
   ).toBeVisible();
 });
 
+test("web passkey PRF wraps and unlocks the keyring", async ({
+  page,
+  request,
+}) => {
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      hasPrf: true,
+    },
+  });
+
+  await login(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.locator(".settings-page");
+  await settings.getByRole("tab", { name: "Encryption", exact: true }).click();
+  await expect(
+    settings.getByRole("button", { name: "Unlock with passkey", exact: true }),
+  ).toHaveCount(0);
+  await settings.getByLabel("Passphrase", { exact: true }).fill(E2EE_PASS);
+  await settings.getByRole("button", { name: "Unlock", exact: true }).click();
+  await expect(
+    settings.getByText("Keyring unlocked for this browser."),
+  ).toBeVisible();
+
+  // Registering a passkey now requests the PRF extension.
+  await settings.getByRole("tab", { name: "Passkeys", exact: true }).click();
+  const add = settings
+    .getByRole("button", { name: "Add passkey", exact: true })
+    .click();
+  const dialog = await page.waitForEvent("dialog");
+  await dialog.accept("prf-key");
+  await add;
+  await settings.getByLabel("Account password", { exact: true }).fill(PASS);
+  await settings.getByRole("button", { name: "Confirm", exact: true }).click();
+  await expect(settings.getByText("prf-key", { exact: true })).toBeVisible();
+
+  // Wrap the master key with a PRF evaluation using the new passkey.
+  await settings.getByRole("tab", { name: "Encryption", exact: true }).click();
+  await settings
+    .getByRole("button", { name: "Enable passkey unlock", exact: true })
+    .click();
+  await settings.getByLabel("Account password", { exact: true }).fill(PASS);
+  await settings
+    .getByRole("button", { name: "Enable passkey unlock", exact: true })
+    .click();
+  await expect(
+    settings.getByText("Passkey unlock is enabled for this account."),
+  ).toBeVisible({ timeout: 30_000 });
+
+  const keyringResponse = await request.get(`${BASE}/api/e2ee/keyring`, {
+    headers: AUTH,
+  });
+  expect(keyringResponse.status()).toBe(200);
+  const keyringBody = (await keyringResponse.json()) as { keyring: string };
+  const keyring = JSON.parse(keyringBody.keyring) as {
+    wraps: Array<{
+      method: string;
+      salt?: string;
+      credential_id?: string;
+      wrapped?: string;
+    }>;
+  };
+  const prfWrap = keyring.wraps.find((wrap) => wrap.method === "prf");
+  expect(prfWrap, "the keyring must contain a PRF wrap").toBeTruthy();
+  expect(prfWrap!.salt).toBeTruthy();
+  expect(prfWrap!.credential_id).toBeTruthy();
+  expect(prfWrap!.wrapped).toBeTruthy();
+
+  // Lock, then unlock with the passkey instead of the passphrase.
+  await settings.getByRole("button", { name: "Lock again", exact: true }).click();
+  await settings
+    .getByRole("button", { name: "Unlock with passkey", exact: true })
+    .click();
+  await expect(
+    settings.getByText("Keyring unlocked for this browser."),
+  ).toBeVisible({ timeout: 30_000 });
+
+  // A fresh tab session has no cached plaintext key; the PRF wrap still
+  // unlocks the keyring.
+  await page.evaluate(() => sessionStorage.clear());
+  await page.reload();
+  await expect(
+    page.getByRole("button", { name: "Files", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const freshSettings = page.locator(".settings-page");
+  await freshSettings
+    .getByRole("tab", { name: "Encryption", exact: true })
+    .click();
+  await freshSettings
+    .getByRole("button", { name: "Unlock with passkey", exact: true })
+    .click();
+  await expect(
+    freshSettings.getByText("Keyring unlocked for this browser."),
+  ).toBeVisible({ timeout: 30_000 });
+});
+
 test("web rename and delete", async ({ page }) => {
   await login(page);
   const original = `browser-e2e-${Date.now()}.txt`;

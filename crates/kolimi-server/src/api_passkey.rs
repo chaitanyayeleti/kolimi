@@ -8,6 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use kolimi_auth::{
     CurrentUser,
     passkey::{CredentialID, Passkey, PublicKeyCredential, RegisterPublicKeyCredential},
@@ -193,7 +194,29 @@ pub async fn list(
     Extension(user): Extension<CurrentUser>,
 ) -> Response {
     match state.db.list_passkeys(user.user_id).await {
-        Ok(rows) => Json(rows).into_response(),
+        Ok(rows) => {
+            // The credential ID is public WebAuthn metadata (it is also
+            // offered in login options) and lets a browser target a specific
+            // passkey for a local PRF evaluation without a server ceremony.
+            let credential_ids = parse_passkeys(&rows)
+                .into_iter()
+                .map(|(id, passkey)| (id, URL_SAFE_NO_PAD.encode(passkey.cred_id().as_ref())))
+                .collect::<std::collections::HashMap<_, _>>();
+            let items = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "id": row.id,
+                        "user_id": row.user_id,
+                        "name": row.name,
+                        "created_at": row.created_at,
+                        "last_used_at": row.last_used_at,
+                        "credential_id": credential_ids.get(&row.id),
+                    })
+                })
+                .collect::<Vec<_>>();
+            Json(items).into_response()
+        }
         Err(_) => internal_error(),
     }
 }

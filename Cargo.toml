@@ -24,6 +24,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# The browser client is shipped to every visitor; favor size over peak speed
+# for its wasm build (the server keeps release defaults).
+[profile.release.package.kolimi-ui]
+opt-level = "z"
+strip = true
+
 [workspace.package]
 version = "0.7.3"
 edition = "2024"

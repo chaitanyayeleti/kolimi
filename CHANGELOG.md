@@ -27,6 +27,9 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Browser passkey-PRF keyring wrap (issue #16):** browser passkey registration requests the WebAuthn PRF extension, and **Settings → Encryption** can add/replace a passkey PRF wrap (salt and credential ID stored in the MAC-protected keyring wrap) and unlock with the passkey later or from a fresh tab, without plaintext key storage. Authenticators/browsers without PRF show a clear fallback message, the PRF output is never sent to the server, and Playwright E2E covers enroll/lock/passkey unlock. `GET /api/passkeys` now includes public credential IDs so the browser can target the assertion.
+
 ### Changed
 - Desktop client cut over from Tauri to a pure-Rust Native Shell (NSH) app
   (`apps/kolimi-desktop`), keeping the `dev.kolimi.desktop` id, `desktop.json`

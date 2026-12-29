@@ -68,8 +68,8 @@ Option **B** was chosen and implemented. A directory's existing `encrypted`
 flag serves as the marker, so no separate `encrypted_root` column was
 needed; `path_is_encrypted` walks ancestors and every DAV content operation
 checks it. Plaintext DAV is unchanged. Option C's encrypt-by-default has
-since shipped for the web `Vault/` tree; browser passkey-PRF unlock remains
-future work (RFC 0009).
+since shipped for the web `Vault/` tree, and browser passkey-PRF unlock/wrap
+landed with a passkey E2E test (RFC 0009).
 
 ## Consequences
 
@@ -77,8 +77,8 @@ future work (RFC 0009).
   inside an encrypted folder. `DELETE` and `LOCK` stay metadata-only.
 - Encrypted paths may still list opaque `k1_…` names; E2EE remains opt-in
   per tree, and metadata such as sizes and structure stays visible.
-- The encrypt-by-default and passkey-PRF parts of RFC 0009 remain partial;
-  they are tracked there rather than in this decision.
+- RFC 0009 remains partial for reasons tracked there; the encrypt-by-default
+  web Vault and browser passkey-PRF unlock/wrap have landed.
 
 ## References
 

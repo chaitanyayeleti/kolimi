@@ -66,7 +66,6 @@ The Shared page, scoped app passwords, and upload-only links shipped in
 | Idea | Why it matters | Size | Main caveat |
 | --- | --- | --- | --- |
 | **Scoped and expiring app passwords** | App passwords currently grant full account access. Add scopes such as WebDAV read/write, CalDAV/CardDAV, sync, and read-only, plus optional expiry and last-used time. | M | Existing tokens keep full access for compatibility; scope checks must be enforced in one authorization layer, not per route. |
-| **Browser PRF key wrap** | Issue #16: wrap the browser’s device key with a WebAuthn PRF-derived key instead of keeping the unlocked state only for the tab session. | M | WebAuthn PRF support varies; needs a browser E2E test and review. |
 
 ## If we pick one
 

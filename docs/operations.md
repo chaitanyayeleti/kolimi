@@ -729,13 +729,17 @@ growth.
 ### Unlock and devices
 
 - Unlock with the passphrase or recovery code; the CLI/desktop can also use
-  a platform passkey-PRF output. The browser passkey-PRF key wrap is still
-  pending (RFC 0009). Because a command-line argument is visible in the
-  process list, prefer the environment variable (`KOLIMI_E2EE_PRF`) or pipe
-  the PRF output to `--e2ee-prf-stdin` rather than passing `--e2ee-prf` in a
-  shared shell. The web client keeps sealed MLS state in IndexedDB after
-  unlock; the CLI/desktop use `.kolimi/` and the OS keychain (or `0600`
-  fallback).
+  a platform passkey-PRF output, and the browser can unlock with a passkey
+  PRF wrap (add or replace it under **Settings → Encryption**; passkeys
+  created before PRF support can be replaced with a new one, and
+  browsers/authenticators without PRF fall back to passphrase/recovery).
+  The keyring stores the PRF evaluation salt and credential ID inside the
+  MAC-protected wrap; the PRF output itself never leaves the browser. Because
+  a command-line argument is visible in the process list, prefer the
+  environment variable (`KOLIMI_E2EE_PRF`) or pipe the PRF output to
+  `--e2ee-prf-stdin` rather than passing `--e2ee-prf` in a shared shell. The
+  web client keeps sealed MLS state in IndexedDB after unlock; the
+  CLI/desktop use `.kolimi/` and the OS keychain (or `0600` fallback).
 - Enroll another device without re-typing the passphrase:
 
   ```sh

@@ -72,8 +72,13 @@ protection; MLS group state/epoch handling.
   A weak passphrase remains the user's responsibility; the setup UX
   warns and the recovery code is generated, not chosen.
 - **PRF:** security is delegated to the authenticator; the ceremony
-  runs in the platform shell and only the 32-byte output crosses the
-  FFI boundary (`e2ee_prf_secret`).
+  runs in the platform shell or browser and only the 32-byte output is used
+  locally (`e2ee_prf_secret` / browser `Keyring::unlock_with_prf`). The
+  browser never sends the PRF output or extension result to the server; the
+  keyring stores only the wrapped key plus the public evaluation salt and
+  credential ID inside its MAC-protected wrap. Passkey registration requests
+  the PRF extension so new passkeys can wrap the keyring; unsupported
+  authenticators/browsers fall back to the passphrase or recovery phrase.
 - **Key loss:** losing passphrase + recovery code + PRF wraps means
   unrecoverable data; this is explicit at setup (the CLI prints the
   warning after the recovery code).

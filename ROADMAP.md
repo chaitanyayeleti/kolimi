@@ -153,10 +153,14 @@ describe MLS as audited before this completes.
   remain.
 - Desktop Windows/macOS signing/notarization and native autostart glue
   (bundles and OS keychain storage are in place).
-- **Browser passkey-PRF key wrap** (issue #16): the CLI already uses the OS
-  keystore with a `0600` fallback; the web client still keeps enrollment
-  and unlocked state only for the tab session. Needs a WebAuthn PRF
-  ceremony, a browser E2E test and review.
+- **Browser passkey-PRF key wrap** (issue #16): done in the web client.
+  Passkey registration requests the PRF extension, and **Settings →
+  Encryption** can wrap the keyring under a passkey PRF output (salt and
+  credential ID in the MAC-protected wrap) and unlock with the passkey on
+  later visits. Help text explains the fallback for authenticators/browsers
+  without PRF (passphrase/recovery); Playwright E2E covers enroll, lock,
+  passkey unlock and a fresh-tab unlock. The CLI/desktop keep the OS
+  keystore with a `0600` fallback.
 
 ### 4. Documentation and release hygiene
 
