@@ -26,7 +26,7 @@ prepare() {
 }
 
 build() {
-  cd "kolimi-desktop-$pkgver/apps/kolimi-desktop"
+  cd "kolimi-desktop-v$pkgver/apps/kolimi-desktop"
   export RUSTUP_TOOLCHAIN=stable
   # aws-lc-sys (pulled in by rustls) requires -O0 for its jitterentropy RNG,
   # but Arch's hardened CFLAGS force -O2 afterwards, tripping a compile-time
@@ -36,7 +36,7 @@ build() {
 }
 
 package() {
-  cd "kolimi-desktop-$pkgver/apps/kolimi-desktop"
+  cd "kolimi-desktop-v$pkgver/apps/kolimi-desktop"
   local appdir="$pkgdir/usr/lib/dev.kolimi.desktop"
   install -d "$appdir" "$pkgdir/usr/bin" \
     "$pkgdir/usr/share/applications" \
