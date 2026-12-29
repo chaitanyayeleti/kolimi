@@ -71,9 +71,24 @@ fn wait_text_gone(app: &mut Headless, needle: &str, what: &str) -> Result<(), St
     })
 }
 
+fn settle(app: &mut Headless) -> Result<(), String> {
+    // Give in-flight local API responses (e.g. a folder reload triggered by
+    // the previous action) time to land and apply before resolving the next
+    // target, so a press cannot race a re-render that replaces the node.
+    app.wait(Duration::from_millis(30))
+        .map_err(|error| format!("settle: {error}"))
+}
+
 fn press(app: &mut Headless, selector: &str) -> Result<(), String> {
+    settle(app)?;
     app.press(selector)
         .map_err(|error| format!("press `{selector}`: {error}"))
+}
+
+fn submit(app: &mut Headless, selector: &str) -> Result<(), String> {
+    settle(app)?;
+    app.submit(selector)
+        .map_err(|error| format!("submit `{selector}`: {error}"))
 }
 
 fn clear_transfers(app: &mut Headless) -> Result<(), String> {
@@ -84,6 +99,7 @@ fn clear_transfers(app: &mut Headless) -> Result<(), String> {
 }
 
 fn fill(app: &mut Headless, selector: &str, text: &str) -> Result<(), String> {
+    settle(app)?;
     app.type_text(selector, text)
         .map_err(|error| format!("type into `{selector}`: {error}"))
 }
@@ -487,6 +503,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     press(&mut app, "Open >> nth=0")?;
     app.wait_for("Files")?;
     app.wait_for("Search or run a command…")?;
+    settle(&mut app)?;
     app.press_window_close("settings")?;
     app.wait_for("My files")?;
     wait_text(&mut app, "hello.txt", "synced hello.txt")?;
@@ -536,7 +553,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "new folder prompt",
     )?;
     fill(&mut app, "text:Folder name", "LiveA")?;
-    app.submit("text:LiveA")?;
+    submit(&mut app, "text:LiveA")?;
     wait_text_gone(
         &mut app,
         "Create a folder in the current location.",
@@ -546,7 +563,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
 
     press(&mut app, "label:New folder")?;
     fill(&mut app, "text:Folder name", "LiveB")?;
-    app.submit("text:LiveB")?;
+    submit(&mut app, "text:LiveB")?;
     wait_text_gone(
         &mut app,
         "Create a folder in the current location.",
@@ -559,7 +576,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     press(&mut app, "Rename")?;
     wait_text(&mut app, "Rename item", "rename prompt")?;
     fill(&mut app, "text:ops.txt", "renamed.txt")?;
-    app.submit("text:renamed.txt")?;
+    submit(&mut app, "text:renamed.txt")?;
     wait_text_gone(&mut app, "Rename item", "rename prompt closed")?;
     wait_shows(&mut app, "renamed.txt", "renamed file")?;
 
@@ -841,7 +858,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     )?;
     press(&mut app, "label:Person")?;
     fill(&mut app, "text:Username or group name", &second_user)?;
-    app.submit(&format!("text:{second_user}"))?;
+    submit(&mut app, &format!("text:{second_user}"))?;
     wait_text_within(
         &mut app,
         &format!("is now shared with {second_user}"),
@@ -859,7 +876,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     // move the encrypted note into it (metadata move keeps the key).
     press(&mut app, "label:New folder")?;
     fill(&mut app, "text:Folder name", "Archive")?;
-    app.submit("text:Archive")?;
+    submit(&mut app, "text:Archive")?;
     wait_text_gone(
         &mut app,
         "Create a folder in the current location.",
@@ -1028,7 +1045,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text(&mut app, "Vault", "files root")?;
     press(&mut app, "label:New folder")?;
     fill(&mut app, "text:Folder name", "ShareFolder")?;
-    app.submit("text:ShareFolder")?;
+    submit(&mut app, "text:ShareFolder")?;
     wait_text_gone(
         &mut app,
         "Create a folder in the current location.",
@@ -1050,7 +1067,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text(&mut app, "Share “share-user.txt”", "user share dialog")?;
     press(&mut app, "label:Person")?;
     fill(&mut app, "text:Username or group name", &second_user)?;
-    app.submit(&format!("text:{second_user}"))?;
+    submit(&mut app, &format!("text:{second_user}"))?;
     wait_text_within(
         &mut app,
         &format!("is now shared with {second_user}"),
@@ -1069,7 +1086,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text(&mut app, "Share “share-group.txt”", "group share dialog")?;
     press(&mut app, "label:Group")?;
     fill(&mut app, "text:Username or group name", "live-group")?;
-    app.submit("text:live-group")?;
+    submit(&mut app, "text:live-group")?;
     wait_text(
         &mut app,
         "is now shared with live-group",
@@ -1088,7 +1105,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text(&mut app, "Share “ShareFolder”", "folder share dialog")?;
     press(&mut app, "label:Group")?;
     fill(&mut app, "text:Username or group name", "live-group")?;
-    app.submit("text:live-group")?;
+    submit(&mut app, "text:live-group")?;
     wait_text(
         &mut app,
         "is now shared with live-group",
@@ -1418,6 +1435,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     if !api_basic_ok(&client, &server, &admin_user, new_password).await? {
         return Err("new password did not authenticate".to_string());
     }
+    settle(&mut app)?;
     app.press_window_close("security")?;
 
     // --- recent activity and cleanup ------------------------------------
