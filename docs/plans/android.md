@@ -27,6 +27,14 @@ Rust component model as the desktop app**:
 - **Minimal platform glue only where NSH/Android requires it** (Keystore,
   background scheduling, content URIs/FileProvider). UI, screens, state,
   navigation and components remain Rust/NSH.
+- **Zero Google Play Services dependency**: no GMS, Firebase, FCM, Play
+  Integrity/SafetyNet, Play Billing, Play Auth, Play Services location/ads/
+  analytics, Play Core in-app updates, Google Fonts provider, or any library
+  that requires Google Play Services. Every feature must work on AOSP,
+  GrapheneOS, LineageOS, CalyxOS and other de-Googled Android devices with
+  no Play Services installed. A feature that needs Play Services is not
+  shipped; use the AOSP framework equivalent or defer it. No feature may
+  silently degrade or crash when GMS is absent.
 - Keep the server as the single authorization boundary; never weaken CSRF,
   reauth or app-password scope rules for mobile.
 
@@ -43,12 +51,12 @@ Gradle required). Verified in the pinned crates/docs:
 | App identity | `nsh.json` `id`, version/build, icon, `android` manifest options | `dev.kolimi.android`, minSdk 26, targetSdk 36, `allowBackup: false`, `usesCleartextTraffic: false` by default. |
 | Networking | `reqwest`/Tokio Rust crates + existing Kolimi JSON/chunk APIs | Share the desktop typed API client and `kolimi-sync`; test TLS/NDK cross-compile in CI. |
 | Files/pickers/downloads | NSH picker/file requests, app-private `data_dir()`/`cache_dir()` | App-private sync folder in v1; local file import/export; later SAF only if needed. |
-| Open browser / links | `open_url` + Android `openUrl` capability; Android `ACTION_VIEW`/links | Browser-assisted pairing and external links work without WebView; respect capability grant. |
-| Notifications | NSH notifications + Android `POST_NOTIFICATIONS` declaration | Sync result/conflict notifications; ask permission when sync enabled. |
-| Keystore/secrets | No built-in cross-platform Keystore API; `ndk-context` + JNI (or a tiny Java helper library via `android.libraries`) | Implement Android Keystore AES-GCM behind the shared `SecretStore` trait. |
-| Background sync | NSH has `background` threads but no exposed WorkManager/JobScheduler API | Spike a minimal Android `JobScheduler`/`JobService` Java glue in CI (or JNI) to invoke `kolimi-sync`; fallback to foreground/manual sync in v1 if needed. |
-| Native media/previews | NSH image/text/video/audio views; Android `FileProvider`/content URIs | Server previews + local decrypted previews; open unknown types through Android intents. |
-| Testing | `nsh-testing` headless on Linux CI; `nsh check`; APK emulator smoke in Actions | All tests run in CI; no local Android SDK/NDK required. |
+| Open browser / links | `open_url` + Android `openUrl` capability; plain `Intent.ACTION_VIEW` to the system browser/`links` | Browser-assisted pairing and external links work with Vanadium/Firefox/system browser, no WebView and no Custom Tabs/GMS; respect capability grant. |
+| Notifications | NSH notifications + Android framework `NotificationManager` + `POST_NOTIFICATIONS` | Sync result/conflict notifications; no FCM/push dependency; ask permission when sync enabled. |
+| Keystore/secrets | No built-in cross-platform Keystore API; AOSP Android Keystore (`AndroidKeyStore` provider) via `ndk-context` + JNI (or a tiny Java helper library via `android.libraries`) | Implement Android Keystore AES-GCM behind the shared `SecretStore` trait; works with or without hardware-backed StrongBox, no Play Integrity. |
+| Background sync | NSH has `background` threads but no exposed JobScheduler API | Spike a minimal Android framework `JobScheduler`/`JobService` Java glue in CI (or JNI) to invoke `kolimi-sync`; **no WorkManager/AndroidX/GMS/FCM**; fallback to foreground/manual sync in v1 if needed. |
+| Native media/previews | NSH image/text/video/audio views; AOSP `FileProvider`/content URIs | Server previews + local decrypted previews; open unknown types through Android framework intents. |
+| Testing | `nsh-testing` headless on Linux CI; `nsh check`; AOSP no-GMS emulator smoke in Actions | All tests run in CI on a non-Google-APIs AOSP image; no local Android SDK/NDK required. |
 
 ## Repo and crate layout
 
@@ -135,7 +143,7 @@ Rules: `kolimi-client` has no `nsh_core`/`nsh_base`/desktop-only deps, no
 | **A2 — shell + accounts** | Mobile shell/navigation/theme, onboarding, password+TOTP login + app-password creation, paste app password, browser-assisted pairing, account switcher, Keystore storage | Fresh install signs in against a test server, stores app password in Android Keystore, browses root, survives rotation; pairing opens browser. |
 | **A3 — files + transfers** | Files browser (list/grid, nav, sort/filter, multi-select), new folder/rename/move/copy/trash, uploads (chunked/resumable/cancel/retry), downloads, versions, previews (images/text/docs/media), search, recent | File workflows pass headless tests and emulator smoke; large transfer/cancel cleanup tests; no plaintext/key leaks in logs/temp. |
 | **A4 — sharing + E2EE + settings** | Shared page, shares/links, own encrypted folders (decode names, decrypt preview/download, encrypted upload, share wrapping), E2EE setup/unlock/recovery/device enrollment, security/settings, Admin (later sub-phase) | Encrypted Vault names/preview/upload work; reauth/admin mutations gated; offline/locked errors clear. |
-| **A5 — background sync** | `kolimi-sync` in app-private folder, JobScheduler/WorkManager bridge, notifications/conflict handling, retry/backoff, account switch | Periodic sync runs from background on emulator/device in CI; locked state prompts unlock instead of retrying; sync status screen matches desktop. |
+| **A5 — background sync** | `kolimi-sync` in app-private folder, framework `JobScheduler`/`JobService` bridge (no WorkManager/GMS), notifications/conflict handling, retry/backoff, account switch | Periodic sync runs from background on AOSP/no-GMS emulator in CI; locked state prompts unlock instead of retrying; sync status screen matches desktop. |
 | **A6 — polish + release/F-Droid** | Material-native polish, accessibility sweep, performance, icon/launch screen, signing, GitHub release APK/AAB, F-Droid metadata/recipe | CI release workflow uploads signed APK/AAB + symbols; F-Droid source build (if pursued) reproduced in CI; docs/changelog updated. |
 
 ## Android platform integration details
@@ -160,34 +168,60 @@ Rules: `kolimi-client` has no `nsh_core`/`nsh_base`/desktop-only deps, no
 - Re-auth token stays in memory only; all response/error handling uses
   shared `kolimi-client` semantics.
 
-### Background sync
+### Background sync (framework APIs only)
 
 - NSH's `background` runs Rust threads inside the app process; Android may
   kill idle apps, so periodic sync needs Android scheduling.
 - A0/A5 spike: evaluate a **tiny Java glue library** (declared with
   `nsh.json` `android.libraries` and built in CI with JDK + Android SDK
-  tools) implementing a `JobService` (preferred, no AndroidX) that loads the
-  app's native bridge or starts a headless native entrypoint to call
-  `kolimi-sync::sync_once_rooted`. If NSH's activity/native loading cannot
-  run a headless Rust entrypoint from JobService, use a foreground
-  service/WorkManager route or v1 limits sync to app-open/manual while
-  documenting the limitation. No GMS/Firebase/push requirement.
-- Manual "Sync now", unique work name / lock file (already in sync crate),
-  network constraints, exponential backoff, conflict/failure notifications,
-  unlocked/locked state reporting; long first sync uses foreground
-  notification.
+  tools) implementing an AOSP framework `android.app.job.JobService`
+  scheduled with `JobScheduler` (API 26+), which loads the app's native
+  entrypoint to call `kolimi-sync::sync_once_rooted`. Do **not** add
+  WorkManager, AndroidX Work, Firebase JobDispatcher, FCM or any Play
+  Services dependency. If NSH cannot run a headless native entrypoint from
+  `JobService`, v1 limits sync to app-open/manual foreground sync and
+  documents the limitation rather than adding GMS.
+- Manual "Sync now", lock file (already in sync crate), network constraints
+  (`JobInfo` network/retry/backoff), standard framework notifications,
+  unlocked/locked state reporting; long first sync uses a standard foreground
+  service notification where required by Android 14+.
 
 ### Files, picks and sharing
 
 - v1 sync folder is app-private (`data_dir()`), no runtime storage
-  permission needed; export/import through NSH picker/SAF or Android intents
-  via `FileProvider` `content://` URIs. Share/open-with uses NSH
+  permission needed; export/import through NSH picker/SAF (`ACTION_OPEN_DOCUMENT`
+  / `ACTION_CREATE_DOCUMENT`) or Android framework intents via AOSP/NSH
+  `FileProvider` `content://` URIs. Share/open-with uses NSH
   `activity::content_uri`/intent helpers; temp decrypted files are 0600 and
   cleaned after use.
 - Downloads go to app-private Downloads/cache and can be shared/exported;
   server previews/text extraction reused through `kolimi-client`.
-- External links and pairing use `open_url` with manifest/browser intent;
-  no embedded WebView.
+- External links and pairing use `open_url` → `Intent.ACTION_VIEW` to the
+  user's system browser (Vanadium, Firefox, etc.); no Custom Tabs library,
+  no embedded WebView, no Google Chrome dependency.
+
+### No Google Play Services requirement
+
+- **Forbidden in APK, manifest, Java glue and Rust dependencies**: any
+  `com.google.android.gms`, `com.google.firebase`, `com.google.android.c2dm`,
+  `com.google.android.play`, `com.android.vending`, Play Integrity/SafetyNet,
+  Google Play Billing/Licensing/In-App Updates, Google Ads/Analytics,
+  `com.google.android.gms.permission.AD_ID`, Google Fonts provider, or any
+  library whose runtime needs Play Services.
+- **Allowed AOSP framework capabilities**: Android Keystore provider,
+  `JobScheduler`/`JobService`, `NotificationManager`/notification channels,
+  foreground services, Storage Access Framework, `Intent`/`ACTION_VIEW`,
+  `FileProvider`, standard network/TLS with `rustls` (bundled roots or
+  platform CA trust — never Play Services certificate verification),
+  `PackageManager`/runtime permission APIs.
+- **No runtime feature gate on GMS**: features do not detect/check Play
+  Services and then degrade; they implement the AOSP path directly so
+  GrapheneOS/LineageOS/CalyxOS users get the same behavior. Passkeys are
+  deliberately out of v1; password/TOTP + app-password pairing covers
+  passkey-only web accounts on de-Googled devices.
+- **Updates/distribution**: GitHub Releases and F-Droid only; no Play Core
+  in-app update API or Play Store checks. F-Droid builds/reproducibility are
+  validated in GitHub Actions before claiming support.
 
 ### Notifications and lifecycle
 
@@ -231,9 +265,20 @@ on the developer machine.
   6. Upload `Kolimi-debug.apk` artifact (`actions/upload-artifact@v4`), plus
      `libnsh.so` symbols; fail on missing artifacts.
 - Emulator smoke job (CI only): `reactivecircus/android-emulator-runner` with
-  API 34/36 x86_64 image (KVM on Ubuntu runner); install debug APK, launch
-  activity, capture logcat/screenshot, fail on crash. Keep optional/labeled
-  initially if emulator flakiness blocks PRs; required before release.
+  API 34/36 **AOSP `default` (no Google APIs/Play Store)** x86_64 system
+  image (KVM on Ubuntu runner); assert `pm list packages` shows no
+  `com.google.android.gms`/`com.android.vending`; install debug APK, launch
+  activity, exercise login, file browse, pairing/browser intent, preview,
+  share/open-with, JobScheduler sync and notification, capture
+  logcat/screenshot, fail on crash. Keep optional/labeled initially if
+  emulator flakiness blocks PRs; required before release.
+- **No-GMS APK scan gate** (every Android build, including releases):
+  inspect merged manifest/APK/DEX and dependency trees (`aapt2 dump
+  xmltree/badging`, `unzip -l`, `dexdump`/`apkanalyzer`, `cargo tree`, Java
+  glue checks) and fail if any forbidden `com.google.android.gms`,
+  `com.google.firebase`, `com.google.android.c2dm`, `com.google.android.play`,
+  `com.android.vending`, `AD_ID` or Google Play Services/Firebase entries are
+  present. This prevents accidental GMS creep from a dependency or helper.
 - Root CI path filters also trigger `crates/kolimi-client` tests; existing
   desktop Linux/Windows/macOS jobs verify sharing extraction didn't break
   desktop. Never run Android builds locally.
@@ -277,12 +322,17 @@ on the developer machine.
 - CI packaging assertions: APK contains `libnsh.so` for both ABIs, correct
   package id/version/min/target SDK, no `INTERNET` missing, no cleartext by
   default (`usesCleartextTraffic: false`), `allowBackup=false`, icon/label.
-- Emulator smoke in Actions: cold launch, sign in with throwaway server,
-  browse root, open `Vault`, preview image, open browser pairing, background
-  sync launch via scheduler; capture logcat on failure.
+- AOSP no-GMS emulator smoke in Actions: `pm list packages` confirms
+  Play Services and Play Store are absent; cold launch, sign in with
+  throwaway server, browse root, open `Vault`, preview image, open browser
+  pairing through `ACTION_VIEW`, share/open-with, JobScheduler sync and
+  notification; capture logcat on failure.
 - Security acceptance: no secrets in logs/APK, release keystore only from
   GitHub secrets, app password revocation on sign-out/remove, reauth for
   sensitive mutations, plaintext temp files cleaned, TLS verification on.
+- No-GMS acceptance: the APK installs and every feature works on AOSP/
+  GrapheneOS/LINEAGE-style systems with no GMS; forbidden-package scan clean;
+  no Play Services/Google Play classes or permissions in manifest/APK.
 
 ## Risks and mitigations
 
@@ -290,7 +340,8 @@ on the developer machine.
 | --- | --- |
 | NDK/TLS cross-compile (aws-lc-sys) on CI | A0 proves it in GitHub Actions; fallback is `rustls` with `ring` provider; pin NDK/versions in workflow. |
 | NSH runner fat LTO OOM/slow Android builds | Tune runner profile envs (`CARGO_BUILD_JOBS`, LTO/codegen) in CI; use build cache; split jobs. |
-| Background sync requires Java glue | A0/A5 spike JobScheduler/JobService via `android.libraries` + JNI; if blocked, ship v1 with foreground/manual sync and document; no local build workaround. |
+| Background sync requires Java glue | A0/A5 spike framework `JobScheduler`/`JobService` via `android.libraries` + JNI; no WorkManager/GMS; if blocked, ship v1 with foreground/manual sync and document; no local build workaround. |
+| Google Play Services creep from a dependency or convenience API | Hard rule forbids GMS/Firebase/Play libraries; CI manifest/APK/DEX + dependency scan gate and non-Google-APIs AOSP emulator smoke test catch it before merge/release. |
 | Keystore JNI complexity | Isolate behind `SecretStore`; prototype in CI/emulator; fallback app-private encrypted storage with clear security note only if Keystore impossible. |
 | F-Droid offline reproducibility | Vendor crates, pin NSH/Rust/NDK, build recipe in CI; F-Droid is a later gate, not a v1 blocker. |
 | Feature parity creep | Phase A2–A4 enforce phone-first essentials; admin/MLS/passkeys may follow; desktop/server unaffected. |
