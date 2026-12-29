@@ -714,7 +714,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     press(&mut app, "Download")?;
     let downloaded_version = home.join("Downloads/version.txt");
     app.wait_until("version download saved", LONG, |_| {
-        downloaded_version.is_file()
+        std::fs::read_to_string(&downloaded_version).is_ok_and(|text| text == "version one\n")
     })?;
     let restored =
         std::fs::read_to_string(&downloaded_version).map_err(|error| error.to_string())?;
@@ -813,7 +813,8 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     press(&mut app, "Download")?;
     let downloaded_note = home.join("Downloads/encrypted-note.txt");
     app.wait_until("encrypted download saved", LONG, |_| {
-        downloaded_note.is_file()
+        std::fs::read_to_string(&downloaded_note)
+            .is_ok_and(|text| text == "encrypted preview marker 9f3c\n")
     })?;
     let note_plain =
         std::fs::read_to_string(&downloaded_note).map_err(|error| error.to_string())?;
@@ -1181,7 +1182,9 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     press(&mut app, "inside.txt")?;
     press(&mut app, "Download")?;
     let shared_download = home.join("Downloads/inside.txt");
-    app.wait_until("shared download saved", LONG, |_| shared_download.is_file())?;
+    app.wait_until("shared download saved", LONG, |_| {
+        std::fs::read_to_string(&shared_download).is_ok_and(|text| text == "inside folder share\n")
+    })?;
     let shared_text =
         std::fs::read_to_string(&shared_download).map_err(|error| error.to_string())?;
     if shared_text != "inside folder share\n" {
