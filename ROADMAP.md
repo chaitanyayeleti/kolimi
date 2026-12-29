@@ -1,6 +1,6 @@
 # Kolimi Roadmap
 
-Current release: **0.7.3** (2026-11-29). This file is the forward-looking
+Current release: **0.8.1** (2026-12-29). This file is the forward-looking
 backlog and the honest list of limitations. Shipped history lives in
 [CHANGELOG.md](CHANGELOG.md); design details live in [docs/rfc/](docs/rfc/).
 
@@ -17,7 +17,7 @@ backlog and the honest list of limitations. Shipped history lives in
 5. **No speculative platform work.** A plugin host or extra backend is
    added only with a concrete use case.
 
-## Current state (0.7.3)
+## Current state (0.8.1)
 
 | Area | Status |
 | --- | --- |

@@ -12,8 +12,8 @@ Current-facing guides are [install.md](install.md), [how-to.md](how-to.md),
 plans, and audit files are design or history: they may describe deferred
 work, a frozen review surface, or an earlier implementation.
 
-Last full verification: **0.7.3** (2026-11-29); desktop client verified
-against **0.7.0**.
+Last full verification: **0.8.1** (2026-12-29); desktop client verified
+against **0.8.1**.
 
 ## Start here
 

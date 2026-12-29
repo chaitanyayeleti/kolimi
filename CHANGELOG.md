@@ -33,6 +33,7 @@ follow [Semantic Versioning](https://semver.org/).
 - **Browser-assisted pairing**: native desktop pairing flow with short-lived server codes, `/pair` browser approval page, polling, and scoped app-password storage for passkey-only accounts.
 - **Document previews**: sandboxed PDF and Office/OpenDocument text extraction (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP).
 - **File interactions**: native file context menu (Open, Download, Versions, Share, Rename, Move, Copy, Trash) and drag-to-folder move with encryption-boundary checks.
+- **Server pairing and previews**: browser-assisted device pairing endpoints (`/api/pair/*`) with a `/pair` approval page, plus sandboxed PDF/Office/ODF text previews served by `/api/preview`.
 
 ## [0.8.0] - 2026-12-29
 
