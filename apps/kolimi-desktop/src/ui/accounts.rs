@@ -895,7 +895,11 @@ fn pair_row(
                 .child(checkbox_row(
                     edit_encrypt_all,
                     "Encrypt the entire sync folder",
-                    |_| {},
+                    move |checked| {
+                        if !checked {
+                            edit_roots.set(String::new());
+                        }
+                    },
                 ))
                 .child(checkbox_row(
                     edit_mls,
@@ -1438,7 +1442,10 @@ fn e2ee_section(
                                                 } else {
                                                     "New devices need manual approval"
                                                 }),
-                                                Err(err) => store::error(err),
+                                                Err(err) => {
+                                                    auto_approve.set(!enabled);
+                                                    store::error(err);
+                                                }
                                             }
                                         }
                                     },
@@ -1798,6 +1805,7 @@ fn pair_card() -> impl IntoElement {
     let status = signal(String::new());
     let error = signal(Option::<String>::None);
     let busy = signal(false);
+    let completing = signal(false);
     let start = move || {
         if busy.get_untracked() || pairing.get_untracked().is_some() {
             return;
@@ -1815,6 +1823,7 @@ fn pair_card() -> impl IntoElement {
         }
         let normalized = config::normalize_server(&server_value);
         error.set(None);
+        completing.set(false);
         busy.set(true);
         status.set("Starting browser pairing…".to_string());
         spawn_detached(async move {
@@ -1844,7 +1853,14 @@ fn pair_card() -> impl IntoElement {
                             {
                                 return;
                             }
-                            match auth::poll_pairing(&poll_server, &device_code).await {
+                            let poll = auth::poll_pairing(&poll_server, &device_code).await;
+                            // Cancel or a newer pairing may have happened while
+                            // the poll request was in flight.
+                            if pair_job.get_untracked() != job || pairing.get_untracked().is_none()
+                            {
+                                return;
+                            }
+                            match poll {
                                 Ok(auth::PairPoll::Pending) => continue,
                                 Ok(auth::PairPoll::Approved {
                                     token,
@@ -1855,13 +1871,21 @@ fn pair_card() -> impl IntoElement {
                                     } else {
                                         paired_user
                                     };
-                                    match store::complete_pairing(
+                                    completing.set(true);
+                                    status.set("Completing pairing…".to_string());
+                                    let result = store::complete_pairing(
                                         poll_server.clone(),
                                         name.clone(),
                                         token,
                                     )
-                                    .await
+                                    .await;
+                                    completing.set(false);
+                                    if pair_job.get_untracked() != job
+                                        || pairing.get_untracked().is_none()
                                     {
+                                        return;
+                                    }
+                                    match result {
                                         Ok(()) => {
                                             pair_job.update(|value| *value = value.wrapping_add(1));
                                             pairing.set(None);
@@ -1872,6 +1896,7 @@ fn pair_card() -> impl IntoElement {
                                         Err(message) => {
                                             pair_job.update(|value| *value = value.wrapping_add(1));
                                             pairing.set(None);
+                                            status.set(String::new());
                                             error.set(Some(message));
                                             busy.set(false);
                                         }
@@ -1881,6 +1906,7 @@ fn pair_card() -> impl IntoElement {
                                 Ok(auth::PairPoll::Expired) => {
                                     pair_job.update(|value| *value = value.wrapping_add(1));
                                     pairing.set(None);
+                                    status.set(String::new());
                                     error.set(Some(
                                         "The pairing code expired. Start pairing again."
                                             .to_string(),
@@ -1891,16 +1917,20 @@ fn pair_card() -> impl IntoElement {
                                 Err(message) => {
                                     pair_job.update(|value| *value = value.wrapping_add(1));
                                     pairing.set(None);
+                                    status.set(String::new());
                                     error.set(Some(message));
                                     busy.set(false);
                                     return;
                                 }
                             }
                         }
-                        pair_job.update(|value| *value = value.wrapping_add(1));
-                        pairing.set(None);
-                        error.set(Some("Pairing timed out. Start pairing again.".to_string()));
-                        busy.set(false);
+                        if pair_job.get_untracked() == job && pairing.get_untracked().is_some() {
+                            pair_job.update(|value| *value = value.wrapping_add(1));
+                            pairing.set(None);
+                            status.set(String::new());
+                            error.set(Some("Pairing timed out. Start pairing again.".to_string()));
+                            busy.set(false);
+                        }
                     });
                 }
                 Err(message) => {
@@ -1912,6 +1942,9 @@ fn pair_card() -> impl IntoElement {
         });
     };
     let cancel = move || {
+        if completing.get_untracked() {
+            return;
+        }
         pair_job.update(|value| *value = value.wrapping_add(1));
         pairing.set(None);
         status.set(String::new());
@@ -1981,9 +2014,16 @@ fn pair_card() -> impl IntoElement {
                             .selectable(true),
                     )
                     .child(
-                        text("Approve this code in Kolimi in your browser. The browser should open automatically.")
+                        text("Approve this code in Kolimi in your browser. The browser should open automatically; if it does not, open this URL manually:")
                             .text_size(px(type_size::SMALL))
                             .text_color(MUTED),
+                    )
+                    .child(
+                        text(open_link.clone())
+                            .text_size(px(type_size::SMALL))
+                            .font_family("monospace")
+                            .text_color(FG)
+                            .selectable(true),
                     )
                     .child(
                         view()
@@ -1993,7 +2033,7 @@ fn pair_card() -> impl IntoElement {
                             .child(button("Open browser again", ButtonKind::Secondary, false, move || {
                                 drop(open_url(open_link.clone()));
                             }))
-                            .child(button("Cancel pairing", ButtonKind::Ghost, false, cancel)),
+                            .child(button("Cancel pairing", ButtonKind::Ghost, completing, cancel)),
                     )
             },
         ))

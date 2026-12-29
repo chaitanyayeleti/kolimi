@@ -420,14 +420,6 @@ fn with_mls(
     config
 }
 
-fn first_pair_dir(account: &Account) -> Result<PathBuf, String> {
-    account
-        .pairs
-        .first()
-        .map(|pair| PathBuf::from(&pair.local_dir))
-        .ok_or_else(|| "Add a sync folder for this account first".to_string())
-}
-
 /// Private per-account dir for account-level operations when the account has
 /// no sync folder yet. Never the shared `/tmp`: epoch and state files live
 /// under the user's config dir.
@@ -454,12 +446,43 @@ fn account_state_dir(server: &str, username: &str) -> PathBuf {
 /// `known_keys.json`) from whichever pair has it to every pair.
 fn propagate_account_files(account: &Account) {
     const FILES: [&str; 3] = ["device.json", "keyring.epoch", "known_keys.json"];
-    let dirs: Vec<PathBuf> = account
+    let mut dirs: Vec<PathBuf> = account
         .pairs
         .iter()
         .map(|pair| PathBuf::from(&pair.local_dir).join(".kolimi"))
         .collect();
+    let account_dir = account_state_dir(&account.server, &account.username).join(".kolimi");
+    if !dirs.iter().any(|dir| dir == &account_dir) {
+        dirs.push(account_dir);
+    }
     for name in FILES {
+        if name == "keyring.epoch" {
+            // Epoch only ever increases: copy the maximum seen value, never
+            // an older file that merely has a newer mtime.
+            let max_epoch = dirs
+                .iter()
+                .filter_map(|dir| std::fs::read_to_string(dir.join(name)).ok())
+                .filter_map(|text| text.trim().parse::<u64>().ok())
+                .max();
+            if let Some(epoch) = max_epoch {
+                let bytes = epoch.to_string();
+                for dir in &dirs {
+                    let dest = dir.join(name);
+                    if std::fs::read_to_string(&dest)
+                        .ok()
+                        .is_some_and(|text| text.trim() == bytes)
+                    {
+                        continue;
+                    }
+                    let _ = std::fs::create_dir_all(dir);
+                    let tmp = dir.join(format!("{name}.tmp"));
+                    if std::fs::write(&tmp, &bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp, &dest);
+                    }
+                }
+            }
+            continue;
+        }
         let mut source: Option<(std::time::SystemTime, PathBuf)> = None;
         for dir in &dirs {
             let path = dir.join(name);
@@ -627,6 +650,21 @@ async fn do_sync_work(accounts: Vec<Account>) -> SyncOutcome {
             ));
             continue;
         };
+        let probe_dir = e2ee_local_dir(account);
+        let device_present = account.pairs.iter().any(|pair| {
+            PathBuf::from(&pair.local_dir)
+                .join(".kolimi/device.json")
+                .is_file()
+        }) || probe_dir.join(".kolimi/device.json").is_file();
+        let e2ee_enabled = secrets.e2ee_passphrase.is_some()
+            || device_present
+            || account
+                .pairs
+                .iter()
+                .any(|pair| !pair.encrypted_roots.is_empty())
+            || kolimi_sync::keyring_exists(&account_config(account, secrets, probe_dir))
+                .await
+                .unwrap_or(false);
         for pair in &account.pairs {
             jobs.push(SyncJob {
                 server: account.server.clone(),
@@ -634,7 +672,7 @@ async fn do_sync_work(accounts: Vec<Account>) -> SyncOutcome {
                 local_dir: pair.local_dir.clone(),
                 remote: pair.remote.clone(),
                 label: short_dir(&pair.local_dir),
-                config: pair_sync_config(account, pair, secrets),
+                config: pair_sync_config(account, pair, secrets, e2ee_enabled),
             });
         }
     }
@@ -746,13 +784,13 @@ pub fn run_sync() {
         .iter()
         .map(|account| account.pairs.len())
         .sum::<usize>();
+    let previous = current_status();
     syncing().set(true);
     set_sync_status(SyncStatus {
         state: "syncing".to_string(),
         detail: format!("Syncing {total} folder(s)…"),
         ..Default::default()
     });
-    let previous = current_status();
     let accounts = settings_snapshot.accounts.clone();
 
     spawn_app(async move {
@@ -950,7 +988,12 @@ async fn recipient_public_key(client: &ApiClient, username: &str) -> Result<[u8;
     let value: serde_json::Value = client
         .get_json(&format!("/api/e2ee/identity/{encoded}"))
         .await
-        .map_err(|_| format!("{username} has not set up encryption yet"))?;
+        .map_err(|error| match error {
+            crate::api::ApiError::NotFound => {
+                format!("{username} has not set up encryption yet")
+            }
+            other => format!("could not load {username}'s encryption key: {other}"),
+        })?;
     let raw = base64::engine::general_purpose::STANDARD
         .decode(value["public_key"].as_str().unwrap_or_default())
         .map_err(|_| format!("malformed public key for {username}"))?;
@@ -969,11 +1012,14 @@ struct ShareNamePayload {
 async fn prepare_encrypted_for_recipient(
     client: &ApiClient,
     master: &kolimi_crypto::MasterKey,
+    local_dir: &Path,
     path: &str,
     is_dir: bool,
     recipient: &str,
 ) -> Result<usize, String> {
     let public = recipient_public_key(client, recipient).await?;
+    kolimi_sync::check_recipient_key(local_dir, recipient, &public)
+        .map_err(|error| error.to_string())?;
     let plaintext = kolimi_crypto::decode_name_path(master, path);
     let name = plaintext
         .rsplit('/')
@@ -1059,19 +1105,11 @@ pub async fn encrypt_name_batch(
     folder_stored_path: String,
     names: Vec<String>,
 ) -> Result<Vec<String>, String> {
+    let account = e2ee_account(&server, &username)?;
     background(async move {
-        let key = account_key(&server, &username);
-        let secrets = secrets::keyring_get(&key)
-            .filter(Secrets::signed_in)
-            .ok_or_else(|| "Sign in to move encrypted files".to_string())?;
-        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
-            "Encrypted folders need E2EE unlocked in Accounts & Sync first".to_string()
-        })?;
-        let client = ApiClient::new(&server, &username, secrets.sync_password())
-            .map_err(|error| format!("account credentials task failed: {error}"))?;
-        let master = unlock_e2ee_master(&client, &passphrase).await?;
-        let plaintext_folder = kolimi_crypto::decode_name_path(&master, &folder_stored_path);
-        let name_key = kolimi_crypto::name_key_for_path(&master, &plaintext_folder)
+        let ctx = unlock_e2ee_context_for(account, server, username).await?;
+        let plaintext_folder = kolimi_crypto::decode_name_path(&ctx.master, &folder_stored_path);
+        let name_key = kolimi_crypto::name_key_for_path(&ctx.master, &plaintext_folder)
             .map_err(|_| "could not derive folder name key".to_string())?;
         names
             .into_iter()
@@ -1096,17 +1134,11 @@ pub async fn prepare_encrypted_share(
     kind: String,
     recipient: String,
 ) -> Result<usize, String> {
+    let account = e2ee_account(&server, &username)?;
     background(async move {
-        let key = account_key(&server, &username);
-        let secrets = secrets::keyring_get(&key)
-            .filter(Secrets::signed_in)
-            .ok_or_else(|| "Sign in to share files for this account".to_string())?;
-        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
-            "Encrypted sharing needs E2EE unlocked in Accounts & Sync first".to_string()
-        })?;
-        let client = ApiClient::new(&server, &username, secrets.sync_password())
+        let ctx = unlock_e2ee_context_for(account, server.clone(), username.clone()).await?;
+        let client = ApiClient::new(&server, &username, ctx.secrets.sync_password())
             .map_err(|error| format!("account credentials task failed: {error}"))?;
-        let master = unlock_e2ee_master(&client, &passphrase).await?;
         let recipients: Vec<String> = if kind == "group" {
             let encoded: String =
                 url::form_urlencoded::byte_serialize(recipient.as_bytes()).collect();
@@ -1131,8 +1163,15 @@ pub async fn prepare_encrypted_share(
         }
         let mut total = 0_usize;
         for recipient in recipients {
-            total += prepare_encrypted_for_recipient(&client, &master, &path, is_dir, &recipient)
-                .await?;
+            total += prepare_encrypted_for_recipient(
+                &client,
+                &ctx.master,
+                &ctx.local_dir,
+                &path,
+                is_dir,
+                &recipient,
+            )
+            .await?;
         }
         Ok(total)
     })
@@ -1147,29 +1186,25 @@ pub async fn encrypted_link_fragment(
     path: String,
     name: String,
 ) -> Result<String, String> {
+    let account = e2ee_account(&server, &username)?;
     background(async move {
-        let key = account_key(&server, &username);
-        let secrets = secrets::keyring_get(&key)
-            .filter(Secrets::signed_in)
-            .ok_or_else(|| "Sign in to share files for this account".to_string())?;
-        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
-            "Encrypted links need E2EE unlocked in Accounts & Sync first".to_string()
-        })?;
-        let client = ApiClient::new(&server, &username, secrets.sync_password())
+        let ctx = unlock_e2ee_context_for(account, server.clone(), username.clone()).await?;
+        let client = ApiClient::new(&server, &username, ctx.secrets.sync_password())
             .map_err(|error| format!("account credentials task failed: {error}"))?;
-        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let query = query_path(&path, None);
         let key_response: serde_json::Value = client
-            .get_json(&format!("/api/files/key?{}", query_path(&path, None)))
+            .get_json(&format!("/api/files/key?{query}"))
             .await
             .map_err(|error| format!("could not load file key: {error}"))?;
         let wrapped = base64::engine::general_purpose::STANDARD
             .decode(key_response["wrapped_key"].as_str().unwrap_or_default())
             .map_err(|_| "malformed wrapped file key".to_string())?;
-        let file_key = master
+        let file_key = ctx
+            .master
             .unwrap_file_key(&wrapped)
             .map_err(|_| "could not unwrap file key".to_string())?;
         let manifest: serde_json::Value = client
-            .get_json(&format!("/api/files/manifest?{}", query_path(&path, None)))
+            .get_json(&format!("/api/files/manifest?{query}"))
             .await
             .map_err(|error| format!("could not load file manifest: {error}"))?;
         let lengths: Vec<String> = manifest["chunks"]
@@ -1183,7 +1218,17 @@ pub async fn encrypted_link_fragment(
             .unwrap_or_default();
         let encoded_key =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(file_key.as_bytes());
-        let encoded_name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        // The stored path segment is ciphertext; link fragments carry the
+        // plaintext filename so public downloads save it under the real name.
+        let decoded_path = kolimi_crypto::decode_name_path(&ctx.master, &path);
+        let display_name = decoded_path
+            .rsplit('/')
+            .next()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or(name);
+        let encoded_name: String =
+            url::form_urlencoded::byte_serialize(display_name.as_bytes()).collect();
         let encoded_name = encoded_name.replace('+', "%20");
         Ok(format!(
             "#k={encoded_key}&l={}&n={encoded_name}",
@@ -1195,8 +1240,9 @@ pub async fn encrypted_link_fragment(
 }
 
 /// Downloads and decrypts an own encrypted file to `destination` using the
-/// unlocked E2EE passphrase from the keychain. Writes only plaintext to the
-/// caller-provided private temp path; returns the decoded display file name.
+/// unlocked E2EE key material (passphrase or enrolled device). Writes only
+/// plaintext to the caller-provided private temp path; returns the decoded
+/// display file name.
 pub async fn download_encrypted_file<F>(
     server: String,
     username: String,
@@ -1208,41 +1254,15 @@ pub async fn download_encrypted_file<F>(
 where
     F: Fn(u64, Option<u64>) + Send + Sync + 'static,
 {
+    let account = e2ee_account(&server, &username)?;
     background(async move {
         if cancel.is_cancelled() {
             return Err("download cancelled".to_string());
         }
-        let key = account_key(&server, &username);
-        let secrets = secrets::keyring_get(&key)
-            .filter(Secrets::signed_in)
-            .ok_or_else(|| "Sign in to download files for this account".to_string())?;
-        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
-            "Encrypted files need E2EE unlocked in Accounts & Sync first".to_string()
-        })?;
-        let client = ApiClient::new(&server, &username, secrets.sync_password())
+        let ctx = unlock_e2ee_context_for(account, server.clone(), username.clone()).await?;
+        let client = ApiClient::new(&server, &username, ctx.secrets.sync_password())
             .map_err(|error| format!("account credentials task failed: {error}"))?;
-        let keyring_response: serde_json::Value = client
-            .get_json("/api/e2ee/keyring")
-            .await
-            .map_err(|error| format!("could not load E2EE keyring: {error}"))?;
-        let keyring_json = keyring_response["keyring"]
-            .as_str()
-            .ok_or_else(|| "server returned no E2EE keyring".to_string())?;
-        let keyring = kolimi_crypto::Keyring::from_json(keyring_json)
-            .map_err(|_| "Malformed E2EE keyring".to_string())?;
-        let (salt, params) = keyring
-            .passphrase_params()
-            .ok_or_else(|| "This keyring has no passphrase wrap".to_string())?;
-        let passphrase_for_kdf = passphrase.clone();
-        let kek = tokio::task::spawn_blocking(move || {
-            kolimi_crypto::kek_from_passphrase(&passphrase_for_kdf, &salt, &params)
-        })
-        .await
-        .map_err(|error| format!("key derivation task failed: {error}"))?
-        .map_err(|_| "Wrong E2EE passphrase".to_string())?;
-        let master = keyring
-            .unlock_with_kek(&kek)
-            .map_err(|_| "Wrong E2EE passphrase".to_string())?;
+        let master = &ctx.master;
 
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("path", &path)
@@ -1283,10 +1303,16 @@ where
             let hash = chunk["hash"]
                 .as_str()
                 .ok_or_else(|| "Malformed chunk hash".to_string())?;
+            let expected: kolimi_chunk::Hash = hash
+                .parse()
+                .map_err(|_| "Malformed chunk hash".to_string())?;
             let bytes = client
                 .get_bytes(&format!("/api/chunks/{hash}?{query}"))
                 .await
                 .map_err(|error| format!("could not download encrypted chunk: {error}"))?;
+            if kolimi_chunk::Hash::of(&bytes) != expected {
+                return Err("Encrypted chunk failed its integrity check".to_string());
+            }
             written = written.saturating_add(bytes.len() as u64);
             ciphertext.extend_from_slice(&bytes);
             on_progress(written.min(total), (total > 0).then_some(total));
@@ -1294,7 +1320,6 @@ where
         if cancel.is_cancelled() {
             return Err("download cancelled".to_string());
         }
-        // Rebuild from per-chunk ciphertext lengths using the manifest sizes.
         let mut decrypted = Vec::new();
         let mut offset = 0_usize;
         for chunk in &chunks {
@@ -1314,7 +1339,12 @@ where
         tokio::fs::write(&destination, &plaintext)
             .await
             .map_err(|error| format!("could not write decrypted file: {error}"))?;
-        let decoded_path = kolimi_crypto::decode_name_path(&master, &path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o600));
+        }
+        let decoded_path = kolimi_crypto::decode_name_path(master, &path);
         let name = decoded_path
             .rsplit('/')
             .next()
@@ -1334,17 +1364,13 @@ pub async fn decrypt_encrypted_file_bytes(
     username: String,
     path: String,
 ) -> Result<(String, Vec<u8>), String> {
+    const MAX_ENCRYPTED_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
+    let account = e2ee_account(&server, &username)?;
     background(async move {
-        let key = account_key(&server, &username);
-        let secrets = secrets::keyring_get(&key)
-            .filter(Secrets::signed_in)
-            .ok_or_else(|| "Sign in to preview files for this account".to_string())?;
-        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
-            "Encrypted files need E2EE unlocked in Accounts & Sync first".to_string()
-        })?;
-        let client = ApiClient::new(&server, &username, secrets.sync_password())
+        let ctx = unlock_e2ee_context_for(account, server.clone(), username.clone()).await?;
+        let client = ApiClient::new(&server, &username, ctx.secrets.sync_password())
             .map_err(|error| format!("account credentials task failed: {error}"))?;
-        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let master = &ctx.master;
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("path", &path)
             .finish();
@@ -1362,16 +1388,27 @@ pub async fn decrypt_encrypted_file_bytes(
             .get_json(&format!("/api/files/manifest?{query}"))
             .await
             .map_err(|error| format!("could not load file manifest: {error}"))?;
+        if manifest["size"].as_u64().unwrap_or(0) > MAX_ENCRYPTED_PREVIEW_BYTES {
+            return Err(
+                "This encrypted file is too large to preview. Use Download to open.".to_string(),
+            );
+        }
         let chunks = manifest["chunks"].as_array().cloned().unwrap_or_default();
         let mut ciphertext = Vec::new();
         for chunk in &chunks {
             let hash = chunk["hash"]
                 .as_str()
                 .ok_or_else(|| "Malformed chunk hash".to_string())?;
+            let expected: kolimi_chunk::Hash = hash
+                .parse()
+                .map_err(|_| "Malformed chunk hash".to_string())?;
             let bytes = client
                 .get_bytes(&format!("/api/chunks/{hash}?{query}"))
                 .await
                 .map_err(|error| format!("could not download encrypted chunk: {error}"))?;
+            if kolimi_chunk::Hash::of(&bytes) != expected {
+                return Err("Encrypted chunk failed its integrity check".to_string());
+            }
             ciphertext.extend_from_slice(&bytes);
         }
         let mut decrypted = Vec::new();
@@ -1390,7 +1427,7 @@ pub async fn decrypt_encrypted_file_bytes(
         }
         let plaintext = kolimi_crypto::unpad_file(&decrypted)
             .map_err(|_| "Decryption failed (corrupt padding)".to_string())?;
-        let decoded_path = kolimi_crypto::decode_name_path(&master, &path);
+        let decoded_path = kolimi_crypto::decode_name_path(master, &path);
         let name = decoded_path
             .rsplit('/')
             .next()
@@ -1403,32 +1440,28 @@ pub async fn decrypt_encrypted_file_bytes(
     .map_err(|error| format!("decrypt task failed: {error}"))?
 }
 
-async fn unlock_e2ee_master(
-    client: &ApiClient,
-    passphrase: &str,
-) -> Result<kolimi_crypto::MasterKey, String> {
-    let keyring_response: serde_json::Value = client
-        .get_json("/api/e2ee/keyring")
-        .await
-        .map_err(|error| format!("could not load E2EE keyring: {error}"))?;
-    let keyring_json = keyring_response["keyring"]
-        .as_str()
-        .ok_or_else(|| "server returned no E2EE keyring".to_string())?;
-    let keyring = kolimi_crypto::Keyring::from_json(keyring_json)
-        .map_err(|_| "Malformed E2EE keyring".to_string())?;
-    let (salt, params) = keyring
-        .passphrase_params()
-        .ok_or_else(|| "This keyring has no passphrase wrap".to_string())?;
-    let passphrase = passphrase.to_string();
-    let kek = tokio::task::spawn_blocking(move || {
-        kolimi_crypto::kek_from_passphrase(&passphrase, &salt, &params)
+/// Decodes stored E2EE names in a browse response for display and turns
+/// `path` into a human-readable breadcrumb path.
+pub async fn decode_browse_response(
+    server: String,
+    username: String,
+    mut response: crate::api::BrowseResponse,
+) -> Result<(crate::api::BrowseResponse, String), String> {
+    let account = e2ee_account(&server, &username)?;
+    background(async move {
+        let ctx = unlock_e2ee_context_for(account, server, username).await?;
+        let decoded_path = kolimi_crypto::decode_name_path(&ctx.master, &response.path);
+        for entry in &mut response.entries {
+            let decoded = kolimi_crypto::decode_name_path(&ctx.master, &entry.path);
+            entry.display_path = decoded.clone();
+            if let Some(name) = decoded.rsplit('/').next().filter(|name| !name.is_empty()) {
+                entry.name = name.to_string();
+            }
+        }
+        Ok((response, decoded_path))
     })
     .await
-    .map_err(|error| format!("key derivation task failed: {error}"))?
-    .map_err(|_| "Wrong E2EE passphrase".to_string())?;
-    keyring
-        .unlock_with_kek(&kek)
-        .map_err(|_| "Wrong E2EE passphrase".to_string())
+    .map_err(|error| format!("decrypt names task failed: {error}"))?
 }
 
 /// Encrypts and uploads a local file into one of the account's own encrypted
@@ -1446,20 +1479,15 @@ pub async fn upload_encrypted_file<F>(
 where
     F: Fn(u64, u64) + Send + Sync + 'static,
 {
+    let account = e2ee_account(&server, &username)?;
     background(async move {
         if cancel.is_cancelled() {
             return Err("upload cancelled".to_string());
         }
-        let key = account_key(&server, &username);
-        let secrets = secrets::keyring_get(&key)
-            .filter(Secrets::signed_in)
-            .ok_or_else(|| "Sign in to upload files for this account".to_string())?;
-        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
-            "Encrypted folders need E2EE unlocked in Accounts & Sync first".to_string()
-        })?;
-        let client = ApiClient::new(&server, &username, secrets.sync_password())
+        let ctx = unlock_e2ee_context_for(account, server.clone(), username.clone()).await?;
+        let client = ApiClient::new(&server, &username, ctx.secrets.sync_password())
             .map_err(|error| format!("account credentials task failed: {error}"))?;
-        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let master = &ctx.master;
         let plaintext = tokio::fs::read(&local)
             .await
             .map_err(|error| format!("could not read local file: {error}"))?;
@@ -1467,6 +1495,13 @@ where
         let padded = kolimi_crypto::pad_file(&plaintext);
         let file_key = kolimi_crypto::FileKey::generate()
             .map_err(|_| "Could not generate file key".to_string())?;
+        let decoded_parent = kolimi_crypto::decode_name_path(master, &folder_stored_path);
+        let name_key = kolimi_crypto::name_key_for_path(master, &decoded_parent)
+            .map_err(|_| "Could not derive folder name key".to_string())?;
+        let encoded_name = name_key
+            .encode(&name)
+            .map_err(|_| "Could not encrypt the file name".to_string())?;
+        let target_path = crate::api::join_remote_path(&folder_stored_path, &encoded_name);
         on_progress(0, total);
         let mut chunks = Vec::new();
         let mut ciphertext_total = 0_u64;
@@ -1482,13 +1517,16 @@ where
             let len = u32::try_from(ciphertext.len())
                 .map_err(|_| "Encrypted chunk is too large".to_string())?;
             client
-                .put_chunk_bytes(&hash, &ciphertext)
+                .put_chunk_bytes(&target_path, &hash, &ciphertext)
                 .await
                 .map_err(|error| format!("could not upload encrypted chunk: {error}"))?;
             chunks.push(kolimi_chunk::ChunkRef { hash, len });
             ciphertext_total = ciphertext_total.saturating_add(u64::from(len));
             completed = completed.saturating_add(chunk.data.len() as u64);
             on_progress(completed.min(total), total);
+        }
+        if cancel.is_cancelled() {
+            return Err("upload cancelled".to_string());
         }
         let manifest = kolimi_chunk::Manifest {
             version: kolimi_chunk::Manifest::VERSION,
@@ -1499,13 +1537,6 @@ where
             .wrap_file_key(&file_key)
             .map_err(|_| "Could not wrap file key".to_string())?;
         let wrapped_b64 = base64::engine::general_purpose::STANDARD.encode(wrapped);
-        let decoded_parent = kolimi_crypto::decode_name_path(&master, &folder_stored_path);
-        let name_key = kolimi_crypto::name_key_for_path(&master, &decoded_parent)
-            .map_err(|_| "Could not derive folder name key".to_string())?;
-        let encoded_name = name_key
-            .encode(&name)
-            .map_err(|_| "Could not encrypt the file name".to_string())?;
-        let target_path = crate::api::join_remote_path(&folder_stored_path, &encoded_name);
         client
             .commit_manifest(&target_path, &manifest, Some(&wrapped_b64))
             .await
@@ -1893,12 +1924,32 @@ pub async fn sign_out(server: String, username: String) {
 pub async fn remove_account(server: String, username: String) -> Result<(), String> {
     let server_clone = server.clone();
     let username_clone = username.clone();
+    let local_dirs: Vec<PathBuf> = {
+        let snapshot = settings().get_untracked();
+        let mut dirs: Vec<PathBuf> = snapshot
+            .accounts
+            .iter()
+            .find(|account| account.server == server && account.username == username)
+            .map(|account| {
+                account
+                    .pairs
+                    .iter()
+                    .map(|pair| PathBuf::from(&pair.local_dir))
+                    .collect()
+            })
+            .unwrap_or_default();
+        dirs.push(account_state_dir(&server, &username));
+        dirs
+    };
     background(async move {
         let key = account_key(&server_clone, &username_clone);
         if let Some(secrets) = secrets::keyring_get(&key)
             && let Some(password) = secrets.app_password.as_deref()
         {
             auth::revoke_app_password(&server_clone, &username_clone, password).await;
+        }
+        for dir in &local_dirs {
+            let _ = kolimi_sync::forget_device(dir);
         }
         secrets::delete_secrets(&key);
     })
@@ -1931,6 +1982,26 @@ pub async fn remove_account(server: String, username: String) -> Result<(), Stri
 // Folder management
 // ---------------------------------------------------------------------------
 
+fn local_pair_in_use(
+    settings: &Settings,
+    server: &str,
+    username: &str,
+    skip_dir: Option<&str>,
+    candidate: &str,
+) -> bool {
+    let candidate = Path::new(candidate);
+    settings.accounts.iter().any(|account| {
+        account.pairs.iter().any(|pair| {
+            let is_current = skip_dir.is_some_and(|skip| {
+                account.server == server
+                    && account.username == username
+                    && Path::new(&pair.local_dir) == Path::new(skip)
+            });
+            !is_current && Path::new(&pair.local_dir) == candidate
+        })
+    })
+}
+
 /// Adds a directory to sync for an account.
 pub fn add_pair(
     server: &str,
@@ -1945,18 +2016,26 @@ pub fn add_pair(
         return Err("directory is required".to_string());
     }
     std::fs::create_dir_all(&local).map_err(|error| format!("cannot create {local}: {error}"))?;
+    let normalized_remote = config::normalize_remote(remote);
     mutate_settings(|settings| {
+        if local_pair_in_use(settings, server, username, None, &local) {
+            return Err("that directory is already synced".to_string());
+        }
         let account = settings
             .accounts
             .iter_mut()
             .find(|account| account.server == server && account.username == username)
             .ok_or_else(|| "account not found".to_string())?;
-        if account.pairs.iter().any(|pair| pair.local_dir == local) {
-            return Err("directory is already synced".to_string());
+        if account
+            .pairs
+            .iter()
+            .any(|pair| pair.remote == normalized_remote)
+        {
+            return Err("another synced folder already uses that remote folder".to_string());
         }
         account.pairs.push(SyncPair {
             local_dir: local.clone(),
-            remote: config::normalize_remote(remote),
+            remote: normalized_remote,
             encrypted_roots: config::normalize_roots(encrypted_roots),
             mls,
             last_synced_at: None,
@@ -1969,6 +2048,7 @@ pub fn add_pair(
 
 /// Removes a synced directory (local files are left untouched).
 pub fn remove_pair(server: &str, username: &str, dir: &str) -> Result<(), String> {
+    let _ = kolimi_sync::forget_device(Path::new(dir));
     mutate_settings(|settings| {
         let account = settings
             .accounts
@@ -1997,7 +2077,12 @@ pub fn update_pair(
         return Err("directory is required".to_string());
     }
     std::fs::create_dir_all(&local).map_err(|error| format!("cannot create {local}: {error}"))?;
+    let normalized_remote = config::normalize_remote(remote);
+    let mut cleanup_paths: Vec<PathBuf> = Vec::new();
     mutate_settings(|settings| {
+        if local_pair_in_use(settings, server, username, Some(dir), &local) {
+            return Err("that directory is already synced".to_string());
+        }
         let account = settings
             .accounts
             .iter_mut()
@@ -2006,9 +2091,9 @@ pub fn update_pair(
         if account
             .pairs
             .iter()
-            .any(|pair| pair.local_dir == local && pair.local_dir != dir)
+            .any(|pair| pair.local_dir != dir && pair.remote == normalized_remote)
         {
-            return Err("that directory is already synced".to_string());
+            return Err("another synced folder already uses that remote folder".to_string());
         }
         let pair = account
             .pairs
@@ -2018,18 +2103,21 @@ pub fn update_pair(
         let old_remote = pair.remote.clone();
         let old_local = pair.local_dir.clone();
         pair.local_dir = local.clone();
-        pair.remote = config::normalize_remote(remote);
+        pair.remote = normalized_remote;
         pair.encrypted_roots = config::normalize_roots(encrypted_roots);
         pair.mls = mls.unwrap_or(pair.mls);
         if old_remote != pair.remote || old_local != pair.local_dir {
             pair.last_synced_at = None;
-            let _ = std::fs::remove_file(Path::new(&pair.local_dir).join(".kolimi/state.json"));
+            cleanup_paths.push(Path::new(&pair.local_dir).join(".kolimi/state.json"));
             if old_local != pair.local_dir {
-                let _ = std::fs::remove_file(Path::new(&old_local).join(".kolimi/state.json"));
+                cleanup_paths.push(Path::new(&old_local).join(".kolimi/state.json"));
             }
         }
         Ok(())
     })?;
+    for path in cleanup_paths {
+        let _ = std::fs::remove_file(path);
+    }
     run_sync();
     Ok(())
 }
@@ -2123,7 +2211,7 @@ pub async fn setup_e2ee(
     let account = account_of(&settings_snapshot, &server, &username)
         .cloned()
         .ok_or_else(|| "unknown account".to_string())?;
-    let local = first_pair_dir(&account)?;
+    let local = e2ee_local_dir(&account);
     let key = account_key(&server, &username);
     let pass = passphrase.clone();
     let recovery = background(async move {
@@ -2182,10 +2270,10 @@ pub struct RecipientView {
 }
 
 /// An enrollment started by `enroll_device`, awaiting approval and `finish`.
-static PENDING_ENROLLMENT: LazyLock<Mutex<Option<kolimi_sync::PendingDevice>>> =
+static PENDING_ENROLLMENT: LazyLock<Mutex<Option<(String, kolimi_sync::PendingDevice)>>> =
     LazyLock::new(|| Mutex::new(None));
 
-fn lock_pending() -> std::sync::MutexGuard<'static, Option<kolimi_sync::PendingDevice>> {
+fn lock_pending() -> std::sync::MutexGuard<'static, Option<(String, kolimi_sync::PendingDevice)>> {
     PENDING_ENROLLMENT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2204,14 +2292,62 @@ async fn load_account_and_secrets(
     Ok((account, secrets))
 }
 
+fn e2ee_account(server: &str, username: &str) -> Result<Account, String> {
+    let settings_snapshot = settings().get_untracked();
+    account_of(&settings_snapshot, server, username)
+        .cloned()
+        .ok_or_else(|| "unknown account".to_string())
+}
+
+fn e2ee_local_dir(account: &Account) -> PathBuf {
+    account
+        .pairs
+        .first()
+        .map(|pair| PathBuf::from(&pair.local_dir))
+        .unwrap_or_else(|| account_state_dir(&account.server, &account.username))
+}
+
+struct E2eeContext {
+    secrets: Secrets,
+    master: kolimi_crypto::MasterKey,
+    local_dir: PathBuf,
+}
+
+/// Unlocks the account master key through the sync crate's shared E2EE path,
+/// which handles passphrases, enrolled device keys and keyring rollback checks.
+async fn unlock_e2ee_context_for(
+    account: Account,
+    server: String,
+    username: String,
+) -> Result<E2eeContext, String> {
+    let key = account_key(&server, &username);
+    let secrets = secrets::keyring_get(&key)
+        .filter(Secrets::signed_in)
+        .ok_or_else(|| "Sign in to use encrypted files for this account".to_string())?;
+    let local_dir = e2ee_local_dir(&account);
+    let config = account_config(&account, &secrets, local_dir.clone());
+    let master = kolimi_sync::unlock_master_key(&config)
+        .await
+        .map_err(|error| match error {
+            kolimi_sync::SyncError::Locked(message) => format!("E2EE is locked: {message}"),
+            other => format!("could not unlock E2EE: {other}"),
+        })?
+        .ok_or_else(|| "E2EE is not configured for this account".to_string())?;
+    Ok(E2eeContext {
+        secrets,
+        master,
+        local_dir,
+    })
+}
+
 /// Starts enrolling this machine as a device; returns the code to compare.
 pub async fn enroll_device(
     server: String,
     username: String,
     name: String,
 ) -> Result<EnrollmentView, String> {
-    let (account, secrets) = load_account_and_secrets(server, username).await?;
-    let config = account_config(&account, &secrets, first_pair_dir(&account)?);
+    let (account, secrets) = load_account_and_secrets(server.clone(), username.clone()).await?;
+    let config = account_config(&account, &secrets, e2ee_local_dir(&account));
     let pending = background(async move {
         kolimi_sync::start_enrollment(&config, &name)
             .await
@@ -2225,35 +2361,44 @@ pub async fn enroll_device(
         code: pending.details.code.clone(),
         fingerprint: pending.details.fingerprint.clone(),
     };
-    *lock_pending() = Some(pending);
+    let account_id = format!("{}@{}", username, server);
+    *lock_pending() = Some((account_id, pending));
     Ok(view)
 }
 
 /// Waits for the in-progress enrollment to be approved and saves the device key.
 pub async fn finish_enrollment(server: String, username: String) -> Result<i64, String> {
-    let (account, secrets) = load_account_and_secrets(server, username).await?;
-    let config = account_config(
-        &account,
-        &secrets,
-        account
-            .pairs
-            .first()
-            .map(|pair| PathBuf::from(&pair.local_dir))
-            .ok_or_else(|| "Add a sync folder for this account first".to_string())?,
-    );
-    let pending = lock_pending()
-        .take()
-        .ok_or_else(|| "no enrollment in progress".to_string())?;
+    let (account, secrets) = load_account_and_secrets(server.clone(), username.clone()).await?;
+    let config = account_config(&account, &secrets, e2ee_local_dir(&account));
+    let owner_key = format!("{}@{}", username, server);
+    let pending = {
+        let mut guard = lock_pending();
+        match guard.as_ref() {
+            Some((owner, _)) if owner == &owner_key => guard.take().map(|(_, pending)| pending),
+            _ => None,
+        }
+    }
+    .ok_or_else(|| "no enrollment in progress".to_string())?;
     let account_clone = account.clone();
-    let id = background(async move {
-        let id = kolimi_sync::finish_enrollment(&config, &pending)
-            .await
-            .map_err(|error| error.to_string())?;
-        propagate_account_files(&account_clone);
-        Ok::<i64, String>(id)
+    let owner_clone = owner_key.clone();
+    let (result, failed_pending) = background(async move {
+        match kolimi_sync::finish_enrollment(&config, &pending).await {
+            Ok(id) => {
+                propagate_account_files(&account_clone);
+                (Ok(id), None)
+            }
+            Err(error) => (Err(error.to_string()), Some(pending)),
+        }
     })
     .await
-    .map_err(|error| format!("enrollment task failed: {error}"))??;
+    .map_err(|error| format!("enrollment task failed: {error}"))?;
+    if let Some(pending) = failed_pending {
+        let mut guard = lock_pending();
+        if guard.is_none() {
+            *guard = Some((owner_clone, pending));
+        }
+    }
+    let id = result?;
     refresh_account_meta();
     Ok(id)
 }
@@ -2289,7 +2434,7 @@ pub async fn approve_device(
     code: String,
 ) -> Result<String, String> {
     let (account, secrets) = load_account_and_secrets(server, username).await?;
-    let config = account_config(&account, &secrets, first_pair_dir(&account)?);
+    let config = account_config(&account, &secrets, e2ee_local_dir(&account));
     let account_clone = account.clone();
     background(async move {
         let result = if code.trim().is_empty() {
@@ -2353,7 +2498,11 @@ pub async fn share_mls(
 ) -> Result<u64, String> {
     let (account, secrets) = load_account_and_secrets(server, username).await?;
     let pair = pair_for(&account, &dir)?.clone();
-    let config = with_mls(pair_sync_config(&account, &pair, &secrets), &pair, &secrets);
+    let config = with_mls(
+        pair_sync_config(&account, &pair, &secrets, true),
+        &pair,
+        &secrets,
+    );
     let remote = pair.remote.clone();
     background(async move {
         let target = if kind == "group" {
@@ -2385,7 +2534,11 @@ pub async fn unshare_mls(
 ) -> Result<(), String> {
     let (account, secrets) = load_account_and_secrets(server, username).await?;
     let pair = pair_for(&account, &dir)?.clone();
-    let config = with_mls(pair_sync_config(&account, &pair, &secrets), &pair, &secrets);
+    let config = with_mls(
+        pair_sync_config(&account, &pair, &secrets, true),
+        &pair,
+        &secrets,
+    );
     let remote = pair.remote.clone();
     background(async move {
         let target = if kind == "group" {
@@ -2409,7 +2562,11 @@ pub async fn migrate_mls(
 ) -> Result<Vec<String>, String> {
     let (account, secrets) = load_account_and_secrets(server, username).await?;
     let pair = pair_for(&account, &dir)?.clone();
-    let config = with_mls(pair_sync_config(&account, &pair, &secrets), &pair, &secrets);
+    let config = with_mls(
+        pair_sync_config(&account, &pair, &secrets, true),
+        &pair,
+        &secrets,
+    );
     background(async move {
         kolimi_sync::migrate_mls_shares(&config)
             .await
@@ -2428,7 +2585,11 @@ pub async fn mls_status(
 ) -> Result<Option<MlsStatusView>, String> {
     let (account, secrets) = load_account_and_secrets(server, username).await?;
     let pair = pair_for(&account, &dir)?.clone();
-    let config = with_mls(pair_sync_config(&account, &pair, &secrets), &pair, &secrets);
+    let config = with_mls(
+        pair_sync_config(&account, &pair, &secrets, true),
+        &pair,
+        &secrets,
+    );
     let remote = pair.remote.clone();
     let result = background(async move {
         kolimi_sync::mls_status(&config, &remote, &path)

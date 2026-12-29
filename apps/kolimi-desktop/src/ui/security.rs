@@ -1,5 +1,7 @@
 //! Native Account Security window: sessions, app passwords, TOTP and password.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nsh_base::alert_dialog;
 use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::prelude::*;
@@ -20,6 +22,29 @@ fn spawn_bg(future: impl std::future::Future<Output = ()> + 'static) {
     Owner::detached().run(|| {
         drop(spawn(future));
     });
+}
+
+/// Incremented whenever the security window is closed, locked, retargeted or
+/// a new unlock attempt starts. Async work captures it and discards results
+/// that no longer belong to the current window/session.
+static SECURITY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn current_security_generation() -> u64 {
+    SECURITY_GENERATION.load(Ordering::SeqCst)
+}
+
+fn bump_security_generation() -> u64 {
+    SECURITY_GENERATION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+fn update_security_state(generation: u64, f: impl FnOnce(&mut SecurityState)) -> bool {
+    if current_security_generation() != generation {
+        return false;
+    }
+    security_state().update(f);
+    true
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -70,6 +95,7 @@ fn sync_target() {
     let target = store::security_target().get_untracked();
     let state = security_state().get_untracked();
     if state.server != target.server || state.username != target.username {
+        bump_security_generation();
         if let Some(token) = state.token {
             let server = state.server.clone();
             spawn_bg(async move {
@@ -90,6 +116,7 @@ fn close_window() {
 }
 
 fn on_closed() {
+    bump_security_generation();
     let state = security_state().get_untracked();
     if let Some(token) = state.token {
         let server = state.server.clone();
@@ -303,14 +330,27 @@ async fn unlock_work(
     password_signal: Signal<String>,
     code_signal: Signal<String>,
 ) {
-    match auth::session_login(&server, &username, &password, &code).await {
+    let generation = bump_security_generation();
+    let login = auth::session_login(&server, &username, &password, &code).await;
+    if current_security_generation() != generation {
+        if let Ok(SessionLogin::Success { token, .. }) = login {
+            auth::revoke_session(&server, &token).await;
+        }
+        return;
+    }
+    match login {
         Ok(SessionLogin::Success { token, .. }) => {
             password_signal.set(String::new());
             code_signal.set(String::new());
-            match fetch_security_data(server.clone(), token.clone()).await {
+            let fetched = fetch_security_data(server.clone(), token.clone()).await;
+            if current_security_generation() != generation {
+                auth::revoke_session(&server, &token).await;
+                return;
+            }
+            match fetched {
                 Ok((me, sessions, app_passwords, passkeys, totp)) => {
                     let mut accepted = false;
-                    security_state().update(|s| {
+                    accepted = update_security_state(generation, |s| {
                         if s.server == server && s.username == username {
                             s.token = Some(token.clone());
                             s.me = Some(me);
@@ -322,39 +362,47 @@ async fn unlock_work(
                             s.error = None;
                             accepted = true;
                         }
-                    });
+                    }) && accepted;
                     if !accepted {
                         auth::revoke_session(&server, &token).await;
                     }
                 }
                 Err(error) => {
                     auth::revoke_session(&server, &token).await;
-                    security_state().update(|s| {
-                        s.loading = false;
-                        s.error = Some(error);
+                    let _ = update_security_state(generation, |s| {
+                        if s.server == server && s.username == username {
+                            s.loading = false;
+                            s.error = Some(error);
+                        }
                     });
                 }
             }
         }
         Ok(SessionLogin::TotpRequired) => {
-            security_state().update(|s| {
-                s.loading = false;
-                s.error = Some(format!(
-                    "Enter the two-factor or recovery code for {username}"
-                ));
+            let _ = update_security_state(generation, |s| {
+                if s.server == server && s.username == username {
+                    s.loading = false;
+                    s.error = Some(format!(
+                        "Enter the two-factor or recovery code for {username}"
+                    ));
+                }
             });
         }
         Ok(SessionLogin::MfaSetupRequired) => {
-            security_state().update(|s| {
-                s.loading = false;
-                s.error =
-                    Some("Finish two-factor or passkey setup in the browser app first.".into());
+            let _ = update_security_state(generation, |s| {
+                if s.server == server && s.username == username {
+                    s.loading = false;
+                    s.error =
+                        Some("Finish two-factor or passkey setup in the browser app first.".into());
+                }
             });
         }
         Err(error) => {
-            security_state().update(|s| {
-                s.loading = false;
-                s.error = Some(error);
+            let _ = update_security_state(generation, |s| {
+                if s.server == server && s.username == username {
+                    s.loading = false;
+                    s.error = Some(error);
+                }
             });
         }
     }
@@ -397,6 +445,7 @@ fn session_client() -> Result<SessionClient, String> {
 }
 
 fn lock_session() {
+    bump_security_generation();
     let state = security_state().get_untracked();
     let Some(token) = state.token.clone() else {
         return;
@@ -504,10 +553,15 @@ fn refresh_sessions() {
     let Ok(client) = session_client() else {
         return;
     };
+    let generation = current_security_generation();
     spawn_bg(async move {
         match client.sessions().await {
-            Ok(sessions) => security_state().update(|s| s.sessions = Some(sessions)),
-            Err(error) => security_state().update(|s| s.error = Some(error.to_string())),
+            Ok(sessions) => {
+                update_security_state(generation, |s| s.sessions = Some(sessions));
+            }
+            Err(error) => {
+                update_security_state(generation, |s| s.error = Some(error.to_string()));
+            }
         }
     });
 }
@@ -516,10 +570,15 @@ fn refresh_app_passwords() {
     let Ok(client) = session_client() else {
         return;
     };
+    let generation = current_security_generation();
     spawn_bg(async move {
         match client.app_passwords().await {
-            Ok(passwords) => security_state().update(|s| s.app_passwords = Some(passwords)),
-            Err(error) => security_state().update(|s| s.error = Some(error.to_string())),
+            Ok(passwords) => {
+                update_security_state(generation, |s| s.app_passwords = Some(passwords));
+            }
+            Err(error) => {
+                update_security_state(generation, |s| s.error = Some(error.to_string()));
+            }
         }
     });
 }
@@ -528,10 +587,15 @@ fn refresh_passkeys() {
     let Ok(client) = session_client() else {
         return;
     };
+    let generation = current_security_generation();
     spawn_bg(async move {
         match client.passkeys().await {
-            Ok(passkeys) => security_state().update(|s| s.passkeys = Some(passkeys)),
-            Err(error) => security_state().update(|s| s.error = Some(error.to_string())),
+            Ok(passkeys) => {
+                update_security_state(generation, |s| s.passkeys = Some(passkeys));
+            }
+            Err(error) => {
+                update_security_state(generation, |s| s.error = Some(error.to_string()));
+            }
         }
     });
 }
@@ -579,14 +643,18 @@ fn profile_card() -> impl IntoElement {
         }
         busy.set(true);
         error.set(None);
+        let generation = current_security_generation();
         spawn_bg(async move {
             let result = client
                 .update_me(Some(&name_value), Some(&email_value))
                 .await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(profile) => {
-                    security_state().update(|s| {
+                    update_security_state(generation, |s| {
                         if let Some(me) = s.me.as_mut() {
                             me.display_name = profile.display_name;
                             me.email = profile.email;
@@ -946,13 +1014,17 @@ fn app_passwords_card() -> impl IntoElement {
         };
         error.set(None);
         busy.set(true);
+        let generation = current_security_generation();
         spawn_bg(async move {
             let result = client.create_app_password(&name_value, expires).await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(created) => {
                     name.set(String::new());
-                    security_state().update(|s| s.created_app_password = Some(created));
+                    update_security_state(generation, |s| s.created_app_password = Some(created));
                     store::okay("App password created");
                     refresh_app_passwords();
                 }
@@ -1057,6 +1129,7 @@ fn app_passwords_card() -> impl IntoElement {
                                 .cancel("cancel", "Cancel")
                                 .destructive("revoke", "Revoke")
                                 .show();
+                            let generation = current_security_generation();
                             spawn_bg(async move {
                                 if !answer
                                     .await
@@ -1066,16 +1139,22 @@ fn app_passwords_card() -> impl IntoElement {
                                 {
                                     return;
                                 }
+                                if current_security_generation() != generation {
+                                    return;
+                                }
                                 let Ok(client) = session_client() else {
                                     return;
                                 };
                                 busy.set(true);
                                 error.set(None);
                                 let result = client.revoke_app_password(id).await;
+                                if current_security_generation() != generation {
+                                    return;
+                                }
                                 busy.set(false);
                                 match result {
                                     Ok(()) => {
-                                        security_state().update(|s| {
+                                        update_security_state(generation, |s| {
                                             if s.created_app_password
                                                 .as_ref()
                                                 .is_some_and(|created| created.info.id == id)
@@ -1177,11 +1256,15 @@ fn enabled_totp_ui(
             .cancel("cancel", "Cancel")
             .destructive("disable", "Disable")
             .show();
+        let generation = current_security_generation();
         spawn_bg(async move {
             if !answer
                 .await
                 .is_ok_and(|answer| answer.action.as_deref() == Some("disable"))
             {
+                return;
+            }
+            if current_security_generation() != generation {
                 return;
             }
             let Ok(client) = session_client() else {
@@ -1190,11 +1273,14 @@ fn enabled_totp_ui(
             busy.set(true);
             error.set(None);
             let result = client.totp_disable(&code_value).await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(()) => {
                     code.set(String::new());
-                    security_state().update(|s| {
+                    update_security_state(generation, |s| {
                         s.totp = Some(TotpStatus {
                             enabled: false,
                             recovery_codes_remaining: 0,
@@ -1261,12 +1347,16 @@ fn disabled_totp_ui(
         };
         busy.set(true);
         error.set(None);
+        let generation = current_security_generation();
         spawn_bg(async move {
             let result = client.totp_begin().await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(setup) => {
-                    security_state().update(|s| s.totp_setup = Some(setup));
+                    update_security_state(generation, |s| s.totp_setup = Some(setup));
                 }
                 Err(error_value) => error.set(Some(error_value.to_string())),
             }
@@ -1291,13 +1381,17 @@ fn disabled_totp_ui(
         };
         busy.set(true);
         error.set(None);
+        let generation = current_security_generation();
         spawn_bg(async move {
             let result = client.totp_enable(&setup.secret, &code_value).await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(enabled) => {
                     code.set(String::new());
-                    security_state().update(|s| {
+                    update_security_state(generation, |s| {
                         s.totp = Some(TotpStatus {
                             enabled: true,
                             recovery_codes_remaining: enabled.recovery_codes.len() as i64,
@@ -1306,6 +1400,7 @@ fn disabled_totp_ui(
                         s.recovery_codes = Some(enabled.recovery_codes);
                     });
                     store::okay("Two-factor authentication enabled");
+                    refresh_sessions();
                 }
                 Err(error_value) => error.set(Some(error_value.to_string())),
             }
@@ -1483,6 +1578,7 @@ fn passkey_card() -> impl IntoElement {
         };
         busy.set(true);
         error.set(None);
+        let generation = current_security_generation();
         spawn_bg(async move {
             let result = async {
                 let token = client
@@ -1497,6 +1593,9 @@ fn passkey_card() -> impl IntoElement {
                 Ok::<(), String>(())
             }
             .await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(()) => {
@@ -1679,11 +1778,22 @@ fn password_card() -> AnyElement {
             error.set(Some("Enter your current password".to_string()));
             return;
         }
+        if new_value.chars().count() < 10 {
+            error.set(Some(
+                "New password must be at least 10 characters".to_string(),
+            ));
+            return;
+        }
+        if new_value != confirm.get_untracked() {
+            error.set(Some("Passwords do not match".to_string()));
+            return;
+        }
         let Ok(client) = session_client() else {
             return;
         };
         busy.set(true);
         error.set(None);
+        let generation = current_security_generation();
         spawn_bg(async move {
             let result = async {
                 let token = client
@@ -1698,6 +1808,9 @@ fn password_card() -> AnyElement {
                 Ok::<(), String>(())
             }
             .await;
+            if current_security_generation() != generation {
+                return;
+            }
             busy.set(false);
             match result {
                 Ok(()) => {

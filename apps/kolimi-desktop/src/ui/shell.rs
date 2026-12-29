@@ -236,6 +236,7 @@ struct FilesUiState {
     server: String,
     username: String,
     path: String,
+    display_path: String,
     loading: bool,
     error: Option<String>,
     response: Option<BrowseResponse>,
@@ -484,6 +485,7 @@ enum PromptAction {
         path: String,
         name: String,
         is_dir: bool,
+        encrypted: bool,
     },
 }
 
@@ -712,6 +714,14 @@ fn start_upload_transfer(id: u64) {
                 entry.detail = "Failed · no account selected".to_string();
             });
             store::error("Sign in to an account before uploading");
+            return;
+        }
+        if files.loading || files.response.is_none() {
+            update_transfer(id, |entry| {
+                entry.status = TransferStatus::Failed;
+                entry.detail = "Failed · folder still loading".to_string();
+            });
+            store::error("Wait for the current folder to finish loading before uploading");
             return;
         }
         let encrypted = files
@@ -1485,6 +1495,7 @@ fn open_rename_prompt(entry: &BrowseEntry) {
             path: entry.path.clone(),
             name: entry.name.clone(),
             is_dir: entry.is_dir(),
+            encrypted: entry.encrypted,
         },
         "Rename item",
         format!("Rename “{}”.", entry.name),
@@ -1537,6 +1548,10 @@ fn submit_prompt() {
     let server = files.server.clone();
     let username = files.username.clone();
     let folder = files.path.clone();
+    let folder_encrypted = files
+        .response
+        .as_ref()
+        .is_some_and(|response| response.encrypted);
     prompt().update(|state| {
         state.busy = true;
         state.error = None;
@@ -1546,14 +1561,28 @@ fn submit_prompt() {
             let client = store::api_client_for(server.clone(), username.clone()).await?;
             match &action {
                 PromptAction::NewFolder => {
+                    let stored_name = if folder_encrypted {
+                        store::encrypt_name_batch(
+                            server.clone(),
+                            username.clone(),
+                            folder.clone(),
+                            vec![name.clone()],
+                        )
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "could not encrypt folder name".to_string())?
+                    } else {
+                        name.clone()
+                    };
                     client
-                        .create_folder(&folder, &name)
+                        .create_folder(&folder, &stored_name)
                         .await
                         .map_err(|error| error.to_string())?;
                     Ok((
                         format!("Created {name}"),
                         ActivityKind::FolderCreated,
-                        api::join_remote_path(&folder, &name),
+                        api::join_remote_path(&folder, &stored_name),
                         format!("in {folder}"),
                         true,
                     ))
@@ -1562,8 +1591,27 @@ fn submit_prompt() {
                     path,
                     name: old_name,
                     is_dir,
+                    encrypted,
                 } => {
-                    let target = api::join_remote_path(&parent_path(path), &name);
+                    if *is_dir && *encrypted {
+                        return Err("Renaming encrypted folders is not supported yet".to_string());
+                    }
+                    let parent = parent_path(path);
+                    let stored_name = if folder_encrypted {
+                        store::encrypt_name_batch(
+                            server.clone(),
+                            username.clone(),
+                            parent.clone(),
+                            vec![name.clone()],
+                        )
+                        .await?
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| "could not encrypt the new name".to_string())?
+                    } else {
+                        name.clone()
+                    };
+                    let target = api::join_remote_path(&parent, &stored_name);
                     client
                         .move_node(path, &target)
                         .await
@@ -1634,21 +1682,29 @@ fn fetch_files() {
     let username = current.username.clone();
     let path = current.path.clone();
     spawn_detached(async move {
-        let result = match store::api_client_for(server, username).await {
-            Ok(client) => client
+        let result: Result<(BrowseResponse, String), String> = async {
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
+            let response = client
                 .browse(&path)
                 .await
-                .map_err(|error| error.to_string()),
-            Err(error) => Err(error),
-        };
+                .map_err(|error| error.to_string())?;
+            if response.encrypted {
+                store::decode_browse_response(server, username, response).await
+            } else {
+                let display = response.path.clone();
+                Ok((response, display))
+            }
+        }
+        .await;
         if global::<FilesJob>().get_untracked().0 != job {
             return;
         }
         let mut next = state.get_untracked();
         next.loading = false;
         match result {
-            Ok(response) => {
+            Ok((response, display_path)) => {
                 next.path = response.path.clone();
+                next.display_path = display_path;
                 let pending = global::<PendingSelection>().with(|pending| pending.0.clone());
                 if let Some(pending) = pending
                     && response.entries.iter().any(|entry| entry.path == pending)
@@ -1661,6 +1717,7 @@ fn fetch_files() {
             }
             Err(error) => {
                 next.response = None;
+                next.display_path = String::new();
                 next.error = Some(error);
             }
         }
@@ -1971,6 +2028,7 @@ fn open_files_account(server: String, username: String) {
         server,
         username,
         path: "/".to_string(),
+        display_path: "/".to_string(),
         loading: true,
         history: vec!["/".to_string()],
         history_index: 0,
@@ -1993,7 +2051,9 @@ fn load_files_path(path: String, record_history: bool) {
             current.history_index = current.history.len() - 1;
         }
     }
-    current.path = path;
+    current.path = path.clone();
+    current.display_path = path;
+    current.response = None;
     current.selected = None;
     current.loading = true;
     current.error = None;
@@ -2009,7 +2069,9 @@ fn resume_files_history(index: usize) {
         return;
     };
     current.history_index = index;
-    current.path = path;
+    current.path = path.clone();
+    current.display_path = path;
+    current.response = None;
     current.selected = None;
     current.loading = true;
     current.error = None;
@@ -2240,6 +2302,13 @@ fn folder_encrypted_now() -> bool {
 }
 
 fn move_dragged_entry(source: DragFile, folder: String, folder_encrypted: bool) {
+    if source.encrypted && source.is_dir {
+        store::error("Moving encrypted folders is not supported yet");
+        return;
+    }
+    if folder == parent_path(&source.path) {
+        return;
+    }
     if source.path == folder || (source.is_dir && folder.starts_with(&format!("{}/", source.path)))
     {
         return;
@@ -2270,20 +2339,21 @@ fn move_dragged_entry(source: DragFile, folder: String, folder_encrypted: bool) 
             } else {
                 source.name.clone()
             };
+            let target = api::join_remote_path(&folder, &target_name);
             let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
-                .move_node(&source.path, &api::join_remote_path(&folder, &target_name))
+                .move_node(&source.path, &target)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(target_name)
+            Ok(target)
         }
         .await;
         match result {
-            Ok(_) => {
+            Ok(target) => {
                 store::record_activity(
                     ActivityKind::Moved,
                     &source.name,
-                    api::join_remote_path(&folder, &source.name),
+                    target,
                     format!("to {folder}"),
                     source.is_dir,
                     &server,
@@ -2816,7 +2886,13 @@ fn files_workspace() -> impl IntoElement {
                             files_up,
                         ))
                         .child(dynamic(move || {
-                            let path = files_ui().with(|state| state.path.clone());
+                            let path = files_ui().with(|state| {
+                                if state.display_path.is_empty() {
+                                    state.path.clone()
+                                } else {
+                                    state.display_path.clone()
+                                }
+                            });
                             breadcrumb_owned(files_crumbs(&path)).into_element()
                         }))
                         .child(view().flex_1())
@@ -3222,9 +3298,7 @@ fn preview_body(snapshot: PreviewUiState) -> AnyElement {
                     .text_size(px(type_size::MICRO))
                     .text_color(MUTED),
             );
-            if let Some(entry) =
-                inspector_selection().filter(|entry| !entry.is_dir() && !entry.encrypted)
-            {
+            if let Some(entry) = inspector_selection().filter(|entry| !entry.is_dir()) {
                 body = body.child(button_icon(
                     Icon::Download,
                     "Download to open",
@@ -3329,7 +3403,14 @@ fn inspector_pane() -> impl IntoElement {
                                     "Modified",
                                     relative_time(Some(entry.modified_at)),
                                 ))
-                                .child(inspector_field("Path", entry.path.clone()))
+                                .child(inspector_field(
+                                    "Path",
+                                    if entry.display_path.is_empty() {
+                                        entry.path.clone()
+                                    } else {
+                                        entry.display_path.clone()
+                                    },
+                                ))
                                 .child(
                                     view()
                                         .flex_row()
@@ -3973,7 +4054,7 @@ fn remove_received_share(share_id: i64, name: String) {
     }
     let answer = alert_dialog()
         .title(format!("Remove “{name}” from your shares?"))
-        .description("You will lose access to this shared item unless it is shared with you again.")
+        .description("For a group share this leaves the whole group, not just this item. Shared items can only be accessed again if the owner shares them with you again.")
         .cancel("cancel", "Cancel")
         .destructive("remove", "Remove")
         .show();
@@ -4367,7 +4448,7 @@ fn link_share_row(entry: ReadSignal<ShareEntry>) -> AnyElement {
     let meta = meta_parts.join(" · ");
     let name_for_revoke = name.clone();
     let busy = move || shared_ui().with(|state| state.busy);
-    let copy_disabled = move || busy() || encrypted || missing || expired;
+    let copy_disabled = move || busy() || missing || expired;
     let revoke_disabled = move || busy();
     card()
         .p(px(space::MD))
@@ -7171,6 +7252,9 @@ fn destination_valid(state: &DestinationPickerState) -> bool {
         return false;
     }
     for source in &state.sources {
+        if source.encrypted && state.current_path == parent_path(&source.path) {
+            return false;
+        }
         let target = api::join_remote_path(&state.current_path, &source.name);
         if target == source.path {
             return false;
@@ -7262,11 +7346,18 @@ fn fetch_destination_entries() {
         .collect();
     spawn_detached(async move {
         let result: Result<(Vec<BrowseEntry>, bool), String> = async {
-            let client = store::api_client_for(server, username).await?;
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
             let response = client
                 .browse(&path)
                 .await
                 .map_err(|error| error.to_string())?;
+            let response = if response.encrypted {
+                store::decode_browse_response(server, username, response)
+                    .await?
+                    .0
+            } else {
+                response
+            };
             let encrypted = response.encrypted;
             Ok((
                 response
@@ -7344,6 +7435,24 @@ fn submit_destination_picker() {
     let server = snapshot.server.clone();
     let username = snapshot.username.clone();
     let target_encrypted = snapshot.encrypted;
+    if sources
+        .iter()
+        .any(|source| source.encrypted && source.is_dir)
+    {
+        destination_picker().update(|picker| {
+            picker.error = Some("Encrypted folders cannot be moved or copied yet".to_string());
+        });
+        return;
+    }
+    if operation == MoveCopyOp::Copy && sources.iter().any(|source| source.encrypted) {
+        destination_picker().update(|picker| {
+            picker.error = Some(
+                "Copying encrypted files is not supported yet. Download and upload instead."
+                    .to_string(),
+            );
+        });
+        return;
+    }
     if target_encrypted && sources.iter().any(|source| !source.encrypted) {
         destination_picker().update(|picker| {
             picker.error = Some(
@@ -7368,7 +7477,7 @@ fn submit_destination_picker() {
         picker.error = None;
     });
     spawn_detached(async move {
-        let result: Result<(), (usize, String)> = async {
+        let result: Result<Vec<String>, (usize, String)> = async {
             let encoded_names = if target_encrypted {
                 store::encrypt_name_batch(
                     server.clone(),
@@ -7385,6 +7494,7 @@ fn submit_destination_picker() {
                 .await
                 .map_err(|error| (0, error))?;
             let mut completed = 0_usize;
+            let mut targets = Vec::new();
             for (index, source) in sources.iter().enumerate() {
                 let target_name = encoded_names
                     .get(index)
@@ -7396,17 +7506,20 @@ fn submit_destination_picker() {
                     MoveCopyOp::Copy => client.copy_node(&source.path, &target).await,
                 };
                 match outcome {
-                    Ok(()) => completed += 1,
+                    Ok(()) => {
+                        completed += 1;
+                        targets.push(target);
+                    }
                     Err(error) => {
                         return Err((completed, format!("{}: {error}", source.name)));
                     }
                 }
             }
-            Ok(())
+            Ok(targets)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(targets) => {
                 destination_picker().set(DestinationPickerState::default());
                 clear_file_selection();
                 files_ui().update(|state| state.selected = None);
@@ -7414,11 +7527,11 @@ fn submit_destination_picker() {
                     MoveCopyOp::Move => ActivityKind::Moved,
                     MoveCopyOp::Copy => ActivityKind::Copied,
                 };
-                for source in &sources {
+                for (source, target_path) in sources.iter().zip(targets.iter()) {
                     store::record_activity(
                         kind,
                         &source.name,
-                        api::join_remote_path(&folder, &source.name),
+                        target_path,
                         format!("to {folder}"),
                         source.is_dir,
                         &server,

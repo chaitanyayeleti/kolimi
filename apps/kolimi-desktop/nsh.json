@@ -1,7 +1,7 @@
 {
   "name": "Kolimi",
   "id": "dev.kolimi.desktop",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "build": 1,
   "icon": "icon.png",
   "appearance": "system",
@@ -16,7 +16,10 @@
     "windows": true,
     "notifications": true,
     "application": true,
-    "clipboard": true
+    "clipboard": true,
+    "openUrl": {
+      "schemes": ["https", "http"]
+    }
   },
   "store": {
     "locales": {

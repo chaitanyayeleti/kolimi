@@ -220,12 +220,9 @@ impl SessionClient {
         display_name: Option<&str>,
         email: Option<&str>,
     ) -> Result<ProfileUpdate, ApiError> {
-        let clean = |value: Option<&str>| {
-            value
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-        };
+        // The server treats `null` as "keep" and an empty string as "clear";
+        // send trimmed strings so clearing a field actually clears it.
+        let clean = |value: Option<&str>| value.map(|value| value.trim().to_string());
         self.patch(
             "/api/me",
             &json!({

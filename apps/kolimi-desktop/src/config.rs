@@ -96,6 +96,7 @@ pub fn pair_sync_config(
     account: &Account,
     pair: &SyncPair,
     secrets: &crate::secrets::Secrets,
+    e2ee_enabled: bool,
 ) -> kolimi_sync::SyncConfig {
     kolimi_sync::SyncConfig {
         server: account.server.clone(),
@@ -103,12 +104,17 @@ pub fn pair_sync_config(
         password: secrets.sync_password().to_string(),
         token: None,
         local_dir: PathBuf::from(&pair.local_dir),
-        e2ee: (!pair.encrypted_roots.is_empty()).then(|| kolimi_sync::E2eeOptions {
-            passphrase: secrets.e2ee_passphrase.clone(),
-            recovery_code: None,
-            prf_secret: None,
-            encrypted_roots: pair.encrypted_roots.clone(),
-            mls: pair.mls || std::env::var_os("KOLIMI_MLS_SHARES").is_some(),
+        // Enable E2EE whenever the account has encryption configured, even if
+        // this pair lists no local roots: the server's folder flags decide
+        // which paths are encrypted.
+        e2ee: (e2ee_enabled || !pair.encrypted_roots.is_empty()).then(|| {
+            kolimi_sync::E2eeOptions {
+                passphrase: secrets.e2ee_passphrase.clone(),
+                recovery_code: None,
+                prf_secret: None,
+                encrypted_roots: pair.encrypted_roots.clone(),
+                mls: pair.mls || std::env::var_os("KOLIMI_MLS_SHARES").is_some(),
+            }
         }),
     }
 }

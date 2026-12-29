@@ -150,6 +150,9 @@ pub struct BrowseEntry {
     pub permission: Option<String>,
     #[serde(default)]
     pub encrypted: bool,
+    /// Decoded client-side display path (filled in after decrypting names).
+    #[serde(default)]
+    pub display_path: String,
 }
 
 impl BrowseEntry {
@@ -846,7 +849,9 @@ impl ApiClient {
             .collect();
 
         if !missing.is_empty() {
-            let (tx, mut rx) = mpsc::unbounded_channel::<(Hash, Vec<u8>)>();
+            // Bound the in-flight chunks so scanning a large file at disk
+            // speed cannot queue gigabytes of chunk buffers in memory.
+            let (tx, mut rx) = mpsc::channel::<(Hash, Vec<u8>)>(4);
             let scan_local = local.to_path_buf();
             let scan_cancel = cancel.clone();
             let scan_handle = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
@@ -868,7 +873,7 @@ impl ApiClient {
                         ))
                     })?;
                     let hash = Hash::of(&chunk.data);
-                    if tx.send((hash, chunk.data)).is_err() {
+                    if tx.blocking_send((hash, chunk.data)).is_err() {
                         break;
                     }
                 }
@@ -953,8 +958,13 @@ impl ApiClient {
     }
 
     /// Uploads one raw blob chunk (idempotent on the server).
-    pub async fn put_chunk_bytes(&self, hash: &Hash, data: &[u8]) -> Result<(), ApiError> {
-        let url = chunk_url("", hash);
+    pub async fn put_chunk_bytes(
+        &self,
+        path: &str,
+        hash: &Hash,
+        data: &[u8],
+    ) -> Result<(), ApiError> {
+        let url = chunk_url(path, hash);
         let response = self
             .http
             .put(self.url(&url))
