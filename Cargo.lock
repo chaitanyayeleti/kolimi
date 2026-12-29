@@ -3015,6 +3015,7 @@ dependencies = [
 name = "kolimi-preview"
 version = "0.7.3"
 dependencies = [
+ "flate2",
  "image",
  "landlock",
  "libc",

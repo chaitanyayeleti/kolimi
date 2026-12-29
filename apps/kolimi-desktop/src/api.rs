@@ -482,6 +482,25 @@ impl ApiClient {
             .map_err(|error| ApiError::Network(error.to_string()))
     }
 
+    /// PUTs raw bytes (share metadata/key blobs) with the app-password credential.
+    pub async fn put_bytes(&self, path: &str, data: &[u8]) -> Result<(), ApiError> {
+        let response = self
+            .http
+            .put(self.url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(data.to_vec())
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = response.text().await.unwrap_or_default();
+        Err(ApiError::from_response(status, &text))
+    }
+
     pub async fn post_json<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,

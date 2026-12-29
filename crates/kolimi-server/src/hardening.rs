@@ -164,7 +164,7 @@ impl FromRequestParts<AppState> for ClientIp {
 pub async fn limit(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
     let method = req.method();
-    let is_auth = (method == Method::POST && path == "/api/session")
+    let is_auth = (method == Method::POST && (path == "/api/session" || path == "/api/pair/start"))
         || path.starts_with("/api/passkeys/login/");
     let is_totp = method == Method::POST && path.starts_with("/api/totp/");
     let is_invite = method == Method::POST && path.starts_with("/api/invites/");

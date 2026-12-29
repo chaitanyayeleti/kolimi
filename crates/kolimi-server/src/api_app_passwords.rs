@@ -103,6 +103,46 @@ async fn require_fresh_or_reauth(
     crate::reauth::require(state, user.user_id, headers)
 }
 
+/// Creates a fresh least-privilege 90-day app password for an approved
+/// browser-assisted device pairing. Returns its plaintext once.
+pub(crate) async fn issue_device_password(
+    state: &AppState,
+    user: &CurrentUser,
+    device_name: &str,
+) -> Result<String, Response> {
+    let plaintext = token::new_session_token().map_err(|_| api::internal_error())?;
+    let hash = token::hash_token(&plaintext);
+    let scopes = ScopeSet::from_values(DEFAULT_SCOPES.iter().map(|scope| (*scope).to_string()))
+        .map_err(|_| api::internal_error())?;
+    let expires_at = expiry_from(None).map_err(|_| api::internal_error())?;
+    let password = state
+        .db
+        .create_app_password(
+            user.user_id,
+            device_name,
+            &hash,
+            &scopes.to_storage(),
+            expires_at,
+        )
+        .await
+        .map_err(|_| api::internal_error())?;
+    audit(
+        state,
+        Some(user.user_id),
+        Some(&user.username),
+        "app_password.add",
+        device_name,
+        json!({
+            "id": password.id,
+            "scopes": password.scopes,
+            "expires_at": password.expires_at,
+            "via": "pairing",
+        }),
+    )
+    .await;
+    Ok(plaintext)
+}
+
 /// `GET /api/me/app-passwords` — list app passwords (never the tokens).
 pub async fn list(
     State(state): State<AppState>,

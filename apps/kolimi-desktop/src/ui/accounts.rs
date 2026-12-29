@@ -1,5 +1,7 @@
 //! The native Accounts & Sync window.
 
+use std::time::Duration;
+
 use nsh_base::alert_dialog;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
@@ -43,6 +45,7 @@ pub fn body() -> impl IntoElement {
             ))
             .child(add_account_card())
             .child(invite_card())
+            .child(pair_card())
             .child(settings_card())
             .child(appearance_card())
             .child(about_card())
@@ -1783,6 +1786,232 @@ fn pending_row(
                 })),
         )
         .into_element()
+}
+
+fn pair_card() -> impl IntoElement {
+    let server = signal(String::new());
+    let username = signal(String::new());
+    let device_name = signal(config::device_label());
+    let pairing = signal(Option::<auth::PairStart>::None);
+    let pair_job = signal(0_u64);
+    let status = signal(String::new());
+    let error = signal(Option::<String>::None);
+    let busy = signal(false);
+    let start = move || {
+        if busy.get_untracked() || pairing.get_untracked().is_some() {
+            return;
+        }
+        let server_value = server.get_untracked();
+        let username_value = username.get_untracked().trim().to_string();
+        let device_value = device_name.get_untracked().trim().to_string();
+        if let Err(message) = config::validate_server_url(&server_value) {
+            error.set(Some(message));
+            return;
+        }
+        if username_value.is_empty() {
+            error.set(Some("Username is required".to_string()));
+            return;
+        }
+        let normalized = config::normalize_server(&server_value);
+        error.set(None);
+        busy.set(true);
+        status.set("Starting browser pairing…".to_string());
+        spawn(async move {
+            match auth::start_pairing(&normalized, &username_value, &device_value).await {
+                Ok(started) => {
+                    busy.set(false);
+                    let link = format!(
+                        "{}{}",
+                        normalized.trim_end_matches('/'),
+                        started.verification_uri
+                    );
+                    drop(open_url(link));
+                    pairing.set(Some(started.clone()));
+                    status.set(format!(
+                        "Waiting for approval in your browser. Code: {}",
+                        started.user_code
+                    ));
+                    let job = pair_job.get_untracked().wrapping_add(1);
+                    pair_job.set(job);
+                    let poll_server = normalized.clone();
+                    let device_code = started.device_code.clone();
+                    let polls = (started.expires_in_secs / 2).max(15);
+                    spawn(async move {
+                        for _ in 0..polls {
+                            timer(Duration::from_secs(2)).await;
+                            if pair_job.get_untracked() != job || pairing.get_untracked().is_none()
+                            {
+                                return;
+                            }
+                            match auth::poll_pairing(&poll_server, &device_code).await {
+                                Ok(auth::PairPoll::Pending) => continue,
+                                Ok(auth::PairPoll::Approved {
+                                    token,
+                                    username: paired_user,
+                                }) => {
+                                    let name = if paired_user.is_empty() {
+                                        username_value.clone()
+                                    } else {
+                                        paired_user
+                                    };
+                                    match store::complete_pairing(
+                                        poll_server.clone(),
+                                        name.clone(),
+                                        token,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            pair_job.update(|value| *value = value.wrapping_add(1));
+                                            pairing.set(None);
+                                            status.set(format!("Paired {name}"));
+                                            busy.set(false);
+                                            store::okay(format!("Paired {name}"));
+                                        }
+                                        Err(message) => {
+                                            pair_job.update(|value| *value = value.wrapping_add(1));
+                                            pairing.set(None);
+                                            error.set(Some(message));
+                                            busy.set(false);
+                                        }
+                                    }
+                                    return;
+                                }
+                                Ok(auth::PairPoll::Expired) => {
+                                    pair_job.update(|value| *value = value.wrapping_add(1));
+                                    pairing.set(None);
+                                    error.set(Some(
+                                        "The pairing code expired. Start pairing again."
+                                            .to_string(),
+                                    ));
+                                    busy.set(false);
+                                    return;
+                                }
+                                Err(message) => {
+                                    pair_job.update(|value| *value = value.wrapping_add(1));
+                                    pairing.set(None);
+                                    error.set(Some(message));
+                                    busy.set(false);
+                                    return;
+                                }
+                            }
+                        }
+                        pair_job.update(|value| *value = value.wrapping_add(1));
+                        pairing.set(None);
+                        error.set(Some("Pairing timed out. Start pairing again.".to_string()));
+                        busy.set(false);
+                    });
+                }
+                Err(message) => {
+                    busy.set(false);
+                    status.set(String::new());
+                    error.set(Some(message));
+                }
+            }
+        });
+    };
+    let cancel = move || {
+        pair_job.update(|value| *value = value.wrapping_add(1));
+        pairing.set(None);
+        status.set(String::new());
+        busy.set(false);
+    };
+    card()
+        .child(section_header(
+            "Pair with browser",
+            "For devices or passkey-only accounts: approve a short code in a signed-in browser and this app receives its own scoped app password.",
+        ))
+        .child(
+            view()
+                .flex_row()
+                .items_end()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(field(
+                    "Server URL",
+                    text_input(server, "https://cloud.example.com"),
+                ))
+                .child(field("Username", text_input(username, "alice")))
+                .child(field(
+                    "Device name",
+                    text_input(device_name, "Kolimi Desktop on this device"),
+                ))
+                .child(button(
+                    "Start browser pairing",
+                    ButtonKind::Primary,
+                    move || busy.get() || pairing.with(|pairing| pairing.is_some()),
+                    start,
+                )),
+        )
+        .child(when(
+            move || pairing.get().is_some(),
+            move || {
+                let info = pairing.get().unwrap_or(auth::PairStart {
+                    device_code: String::new(),
+                    user_code: String::new(),
+                    verification_uri: String::new(),
+                    expires_in_secs: 0,
+                });
+                let open_link = format!(
+                    "{}{}",
+                    config::normalize_server(&server.get_untracked()),
+                    info.verification_uri
+                );
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(radius::INSET))
+                    .bg(WARN_SOFT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        text("APPROVAL CODE")
+                            .text_size(px(type_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(WARN),
+                    )
+                    .child(
+                        text(info.user_code.clone())
+                            .text_size(px(22.0))
+                            .font_family("monospace")
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(FG)
+                            .selectable(true),
+                    )
+                    .child(
+                        text("Approve this code in Kolimi in your browser. The browser should open automatically.")
+                            .text_size(px(type_size::SMALL))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap(px(8.0))
+                            .flex_wrap()
+                            .child(button("Open browser again", ButtonKind::Secondary, false, move || {
+                                drop(open_url(open_link.clone()));
+                            }))
+                            .child(button("Cancel pairing", ButtonKind::Ghost, false, cancel)),
+                    )
+            },
+        ))
+        .child(when(
+            move || !status.get().is_empty(),
+            move || {
+                text(move || status.get())
+                    .text_size(px(type_size::SMALL))
+                    .text_color(MUTED)
+            },
+        ))
+        .child(when(
+            move || error.get().is_some(),
+            move || {
+                view().child(notice(Tone::Danger, move || {
+                    SharedString::from(error.get().unwrap_or_default())
+                }))
+            },
+        ))
 }
 
 fn invite_card() -> impl IntoElement {

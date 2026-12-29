@@ -13,6 +13,7 @@ mod components;
 mod dialogs;
 mod e2ee;
 mod mls;
+mod pair;
 mod passkey;
 mod public;
 
@@ -30,6 +31,8 @@ pub fn start() {
     if let Some(token) = pathname.strip_prefix("/s/") {
         let token = token.trim_matches('/').to_string();
         mount_to_body(move || view! { <public::PublicApp token=token.clone()/> });
+    } else if pathname.trim_end_matches('/') == "/pair" {
+        mount_to_body(pair::PairApp);
     } else {
         mount_to_body(app::App);
     }

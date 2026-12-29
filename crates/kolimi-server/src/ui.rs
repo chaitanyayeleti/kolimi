@@ -80,6 +80,15 @@ pub async fn invite_page() -> Response {
     response
 }
 
+/// `GET /pair` — the browser device-approval page.
+pub async fn pair_page() -> Response {
+    let mut response = shell(None);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
 /// The application shell: the built `index.html`, or the committed
 /// placeholder when the UI has not been staged yet.
 fn shell(headers: Option<&HeaderMap>) -> Response {

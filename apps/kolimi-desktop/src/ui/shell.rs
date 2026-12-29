@@ -365,6 +365,7 @@ struct DestinationPickerState {
     operation: MoveCopyOp,
     sources: Vec<DestinationSource>,
     current_path: String,
+    encrypted: bool,
     loading: bool,
     busy: bool,
     error: Option<String>,
@@ -387,6 +388,40 @@ struct FilesSelecting(bool);
 
 #[derive(Clone, Default, PartialEq)]
 struct FilesChecked(HashSet<String>);
+
+#[derive(Clone, Default, PartialEq)]
+struct FileContextMenu {
+    open: bool,
+    x: f32,
+    y: f32,
+    entry: Option<BrowseEntry>,
+}
+
+#[derive(Clone)]
+struct DragFile {
+    path: String,
+    name: String,
+    is_dir: bool,
+    encrypted: bool,
+}
+
+fn file_context_menu() -> Signal<FileContextMenu> {
+    global::<FileContextMenu>()
+}
+
+fn close_file_context_menu() {
+    file_context_menu().update(|menu| menu.open = false);
+}
+
+fn open_file_context_menu(entry: BrowseEntry, x: f32, y: f32) {
+    files_ui().update(|state| state.selected = Some(entry.path.clone()));
+    file_context_menu().set(FileContextMenu {
+        open: true,
+        x,
+        y,
+        entry: Some(entry),
+    });
+}
 
 #[derive(Clone, Default, PartialEq)]
 struct ShareDialogState {
@@ -830,6 +865,8 @@ pub fn install_shortcuts() {
             close_versions_dialog();
         } else if destination_picker_is_open() {
             close_destination_picker();
+        } else if file_context_menu().get_untracked().open {
+            close_file_context_menu();
         }
     });
     let down = on_key_with_handle(
@@ -864,7 +901,12 @@ pub fn install_shortcuts() {
     effect(move || {
         let palette_open = palette_is_open();
         let pass_through = !palette_open;
-        escape.set_pass_through(!(palette_open || prompt_is_open() || admin::prompt_is_open()));
+        escape.set_pass_through(
+            !(palette_open
+                || prompt_is_open()
+                || admin::prompt_is_open()
+                || file_context_menu().get_untracked().open),
+        );
         down.set_pass_through(pass_through);
         up.set_pass_through(pass_through);
         enter.set_pass_through(pass_through);
@@ -937,6 +979,10 @@ pub fn screen() -> impl IntoElement {
         .child(when(link_dialog_is_open, link_dialog_overlay))
         .child(when(versions_dialog_is_open, versions_dialog_overlay))
         .child(when(destination_picker_is_open, destination_picker_overlay))
+        .child(when(
+            move || file_context_menu().get().open,
+            file_context_menu_overlay,
+        ))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -2102,10 +2148,6 @@ fn bulk_move_copy_selected(operation: MoveCopyOp) {
     if entries.is_empty() {
         return;
     }
-    if operation == MoveCopyOp::Copy && entries.iter().any(|entry| entry.encrypted) {
-        store::error("Encrypted items cannot be copied yet; download and upload instead");
-        return;
-    }
     let sources: Vec<DestinationSource> = entries
         .into_iter()
         .map(|entry| {
@@ -2188,15 +2230,120 @@ fn bulk_trash_selected() {
     });
 }
 
+fn folder_encrypted_now() -> bool {
+    files_ui().with(|state| {
+        state
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted)
+    })
+}
+
+fn move_dragged_entry(source: DragFile, folder: String, folder_encrypted: bool) {
+    if source.path == folder || (source.is_dir && folder.starts_with(&format!("{}/", source.path)))
+    {
+        return;
+    }
+    if source.encrypted != folder_encrypted {
+        store::error("Drag items only between folders with the same encryption setting");
+        return;
+    }
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        return;
+    }
+    let server = files.server.clone();
+    let username = files.username.clone();
+    spawn(async move {
+        let result: Result<String, String> = async {
+            let target_name = if folder_encrypted {
+                store::encrypt_name_batch(
+                    server.clone(),
+                    username.clone(),
+                    folder.clone(),
+                    vec![source.name.clone()],
+                )
+                .await?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| source.name.clone())
+            } else {
+                source.name.clone()
+            };
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
+            client
+                .move_node(&source.path, &api::join_remote_path(&folder, &target_name))
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(target_name)
+        }
+        .await;
+        match result {
+            Ok(_) => {
+                store::record_activity(
+                    ActivityKind::Moved,
+                    &source.name,
+                    api::join_remote_path(&folder, &source.name),
+                    format!("to {folder}"),
+                    source.is_dir,
+                    &server,
+                    &username,
+                );
+                store::okay(format!("Moved {} to {folder}", source.name));
+                files_reload();
+            }
+            Err(error) => store::error(format!("Move failed: {error}")),
+        }
+    });
+}
+
+fn decorate_entry_element(
+    element: AnyElement,
+    entry: &BrowseEntry,
+    folder_encrypted: bool,
+) -> AnyElement {
+    let drag = DragFile {
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        is_dir: entry.is_dir(),
+        encrypted: entry.encrypted || folder_encrypted,
+    };
+    let context_entry = entry.clone();
+    let drop_target = entry.path.clone();
+    let drop_encrypted = entry.encrypted || folder_encrypted;
+    let drop_is_dir = entry.is_dir();
+    let mut decorated =
+        view()
+            .drag_value(DragValue::new(drag))
+            .on_context_menu(move |event: &ContextMenuEvent| {
+                open_file_context_menu(
+                    context_entry.clone(),
+                    event.page_position.x.0,
+                    event.page_position.y.0,
+                );
+            });
+    if drop_is_dir {
+        decorated = decorated
+            .can_drop(|value: &DragValue| value.downcast_ref::<DragFile>().is_some())
+            .on_drop(move |event: &DragEvent| {
+                if let Some(source) = event.value.downcast_ref::<DragFile>() {
+                    move_dragged_entry(source.clone(), drop_target.clone(), drop_encrypted);
+                }
+            });
+    }
+    decorated.child(element).into_element()
+}
+
 fn files_entry_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
     let initial = entry.get_untracked();
+    let folder_encrypted = folder_encrypted_now();
     let path = initial.path.clone();
     let is_dir = initial.is_dir();
     let glyph = if is_dir { Icon::Folder } else { Icon::File };
     let selected_path = path.clone();
     let check_path = path.clone();
     let press_path = path;
-    file_row(
+    let element = file_row(
         glyph,
         move || entry.get().name,
         move || entry_meta(&entry.get()),
@@ -2219,18 +2366,20 @@ fn files_entry_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
             }
         },
     )
-    .into_element()
+    .into_element();
+    decorate_entry_element(element, &initial, folder_encrypted)
 }
 
 fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
     let initial = entry.get_untracked();
+    let folder_encrypted = folder_encrypted_now();
     let path = initial.path.clone();
     let is_dir = initial.is_dir();
     let glyph = if is_dir { Icon::Folder } else { Icon::File };
     let selected_path = path.clone();
     let check_path = path.clone();
     let press_path = path;
-    file_tile(
+    let element = file_tile(
         glyph,
         move || entry.get().name,
         move || entry_meta(&entry.get()),
@@ -2253,7 +2402,95 @@ fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
             }
         },
     )
-    .into_element()
+    .into_element();
+    decorate_entry_element(element, &initial, folder_encrypted)
+}
+
+fn context_menu_item(label: &'static str, action: impl Fn() + 'static) -> AnyElement {
+    base_button()
+        .on_press(move || {
+            close_file_context_menu();
+            action();
+        })
+        .w_full()
+        .h(px(32.0))
+        .px(px(space::SM))
+        .flex_row()
+        .items_center()
+        .rounded(px(radius::SMALL))
+        .hover(|style| style.bg(SURFACE_2))
+        .child(text(label).text_size(px(type_size::SMALL)).text_color(FG))
+        .into_element()
+}
+
+fn file_context_menu_overlay() -> AnyElement {
+    let menu = file_context_menu().get();
+    let Some(entry) = menu.entry.clone() else {
+        return view().into_element();
+    };
+    let open_entry = entry.clone();
+    let download_entry_value = entry.clone();
+    let share_entry = entry.clone();
+    let rename_entry = entry.clone();
+    let move_entry = entry.clone();
+    let copy_entry = entry.clone();
+    let versions_entry = entry.clone();
+    let trash_entry = entry.clone();
+    let is_dir = entry.is_dir();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1180)
+        .child(
+            base_button()
+                .on_press(close_file_context_menu)
+                .absolute()
+                .inset(px(0.0))
+                .bg(rgb_a(0x000000, 0.04)),
+        )
+        .child(
+            view()
+                .absolute()
+                .left(px(menu.x.min(980.0)))
+                .top(px(menu.y.min(640.0)))
+                .w(px(216.0))
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(space::XS))
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(context_menu_item("Open", move || {
+                    files_ui().update(|state| state.selected = Some(open_entry.path.clone()));
+                }))
+                .when(!is_dir, |menu_view| {
+                    menu_view
+                        .child(context_menu_item("Download", move || {
+                            download_entry(download_entry_value.clone())
+                        }))
+                        .child(context_menu_item("Versions", move || {
+                            open_versions_dialog(&versions_entry)
+                        }))
+                })
+                .child(context_menu_item("Share…", move || {
+                    open_share_dialog(&share_entry)
+                }))
+                .child(context_menu_item("Rename…", move || {
+                    open_rename_prompt(&rename_entry)
+                }))
+                .child(context_menu_item("Move…", move || {
+                    open_destination_picker(&move_entry, MoveCopyOp::Move)
+                }))
+                .child(context_menu_item("Copy…", move || {
+                    open_destination_picker(&copy_entry, MoveCopyOp::Copy)
+                }))
+                .child(context_menu_item("Move to trash", move || {
+                    move_entry_to_trash(trash_entry.clone())
+                })),
+        )
+        .into_element()
 }
 
 fn file_filter_matches(entry: &BrowseEntry, needle: &str) -> bool {
@@ -2817,6 +3054,22 @@ fn clear_preview() {
     }
 }
 
+fn preview_image_data_uri(bytes: &[u8], name: &str) -> Option<String> {
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return None;
+    };
+    let _ = name;
+    Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+}
+
 fn start_preview_fetch(key: PreviewKey) {
     let job = next_preview_job();
     global::<PreviewJob>().set(PreviewJob(job));
@@ -2826,27 +3079,47 @@ fn start_preview_fetch(key: PreviewKey) {
         outcome: None,
     });
     spawn(async move {
-        let result: Result<PreviewData, PreviewFailure> = async {
+        let result: Result<PreviewOutcome, PreviewFailure> = async {
+            if key.encrypted {
+                let (name, bytes) = store::decrypt_encrypted_file_bytes(
+                    key.server.clone(),
+                    key.username.clone(),
+                    key.path.clone(),
+                )
+                .await
+                .map_err(PreviewFailure::Error)?;
+                if let Some(uri) = preview_image_data_uri(&bytes, &name) {
+                    return Ok(PreviewOutcome::Image(uri));
+                }
+                if !bytes.iter().take(8192).any(|byte| *byte == 0) {
+                    let text = String::from_utf8_lossy(&bytes);
+                    return Ok(PreviewOutcome::Text(preview_excerpt(&text)));
+                }
+                return Err(PreviewFailure::Unavailable(
+                    "No preview is available for this encrypted file type. Use Download to open."
+                        .to_string(),
+                ));
+            }
             let client = store::api_client_for(key.server.clone(), key.username.clone())
                 .await
                 .map_err(PreviewFailure::Error)?;
-            client
-                .preview(&key.path, 512)
-                .await
-                .map_err(|error| match error {
-                    api::ApiError::Unsupported => PreviewFailure::Unavailable(
-                        "No preview is available for this file type.".to_string(),
-                    ),
-                    other => PreviewFailure::Error(other.to_string()),
-                })
+            match client.preview(&key.path, 512).await {
+                Ok(PreviewData::Text(text)) => Ok(PreviewOutcome::Text(preview_excerpt(&text))),
+                Ok(PreviewData::Image(bytes)) => {
+                    Ok(PreviewOutcome::Image(preview_image_uri(&bytes)))
+                }
+                Err(api::ApiError::Unsupported) => Err(PreviewFailure::Unavailable(
+                    "No preview is available for this file type.".to_string(),
+                )),
+                Err(other) => Err(PreviewFailure::Error(other.to_string())),
+            }
         }
         .await;
         if global::<PreviewJob>().get_untracked().0 != job {
             return;
         }
         let outcome = match result {
-            Ok(PreviewData::Text(text)) => PreviewOutcome::Text(preview_excerpt(&text)),
-            Ok(PreviewData::Image(bytes)) => PreviewOutcome::Image(preview_image_uri(&bytes)),
+            Ok(outcome) => outcome,
             Err(PreviewFailure::Unavailable(message)) => PreviewOutcome::Unavailable(message),
             Err(PreviewFailure::Error(error)) => PreviewOutcome::Error(error),
         };
@@ -2862,16 +3135,6 @@ fn retry_preview() {
     let Some(key) = preview_ui().with(|state| state.key.clone()) else {
         return;
     };
-    if key.encrypted {
-        preview_ui().set(PreviewUiState {
-            key: Some(key),
-            loading: false,
-            outcome: Some(PreviewOutcome::Unavailable(
-                "Encrypted files can be previewed after the E2EE unlock flow arrives.".to_string(),
-            )),
-        });
-        return;
-    }
     start_preview_fetch(key);
 }
 
@@ -2884,17 +3147,6 @@ fn sync_preview() {
     };
     let current = preview_ui().get_untracked();
     if current.key.as_ref() == Some(&key) {
-        return;
-    }
-    if key.encrypted {
-        global::<PreviewJob>().set(PreviewJob(next_preview_job()));
-        preview_ui().set(PreviewUiState {
-            key: Some(key),
-            loading: false,
-            outcome: Some(PreviewOutcome::Unavailable(
-                "Encrypted files can be previewed after the E2EE unlock flow arrives.".to_string(),
-            )),
-        });
         return;
     }
     start_preview_fetch(key);
@@ -3872,15 +4124,28 @@ fn copy_public_link(share_id: i64) {
     else {
         return;
     };
-    if share.encrypted {
-        store::error("Encrypted links need the E2EE unlock flow before copying a working URL");
-        return;
-    }
     let Some(full) = share_full_url(&shared.server, &share) else {
         store::error("This link has no URL");
         return;
     };
-    copy_text_to_clipboard(full, "Link copied to clipboard");
+    if !share.encrypted {
+        copy_text_to_clipboard(full, "Link copied to clipboard");
+        return;
+    }
+    if share.is_dir {
+        store::error("Encrypted folder links are not supported yet");
+        return;
+    }
+    spawn(async move {
+        match store::encrypted_link_fragment(shared.server, shared.username, share.path, share.name)
+            .await
+        {
+            Ok(fragment) => {
+                copy_text_to_clipboard(format!("{full}{fragment}"), "Link copied to clipboard")
+            }
+            Err(error) => store::error(format!("Could not build encrypted link: {error}")),
+        }
+    });
 }
 
 fn received_mount_row(entry: ReadSignal<ReceivedMount>) -> AnyElement {
@@ -4143,7 +4408,7 @@ fn link_share_row(entry: ReadSignal<ShareEntry>) -> AnyElement {
                         )
                         .when(encrypted, |v| {
                             v.child(
-                                text("Encrypted links need the E2EE unlock flow before their URL can be rebuilt.")
+                                text("Encrypted link key fragments are rebuilt locally when you copy the link.")
                                     .text_size(px(type_size::MICRO))
                                     .text_color(FAINT),
                             )
@@ -5481,22 +5746,16 @@ fn close_share_dialog() {
 }
 
 fn open_share_dialog(entry: &BrowseEntry) {
-    if entry.encrypted
-        || files_ui().with(|files| {
-            files
-                .response
-                .as_ref()
-                .is_some_and(|response| response.encrypted)
-        })
-    {
-        store::error("Encrypted sharing needs the E2EE unlock flow first");
-        return;
-    }
     let files = files_ui().get_untracked();
     if files.server.is_empty() || files.username.is_empty() {
         store::error("Sign in to an account before sharing");
         return;
     }
+    let encrypted = entry.encrypted
+        || files
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted);
     share_dialog().set(ShareDialogState {
         open: true,
         server: files.server,
@@ -5504,7 +5763,7 @@ fn open_share_dialog(entry: &BrowseEntry) {
         path: entry.path.clone(),
         name: entry.name.clone(),
         is_dir: entry.is_dir(),
-        encrypted: false,
+        encrypted,
         kind: "link".to_string(),
         recipient: String::new(),
         permission: "read".to_string(),
@@ -5529,12 +5788,6 @@ fn share_expiry_seconds(expiry: &str) -> i64 {
 fn submit_share_dialog() {
     let state = share_dialog().get_untracked();
     if !state.open || state.busy || state.result.is_some() {
-        return;
-    }
-    if state.encrypted {
-        share_dialog().update(|dialog| {
-            dialog.error = Some("Encrypted sharing needs the E2EE unlock flow first".to_string())
-        });
         return;
     }
     let kind = state.kind.clone();
@@ -5563,6 +5816,12 @@ fn submit_share_dialog() {
             return;
         }
     }
+    if kind == "link" && state.encrypted && state.is_dir {
+        share_dialog().update(|dialog| {
+            dialog.error = Some("Encrypted folder public links are not supported yet".to_string())
+        });
+        return;
+    }
     let password = if kind == "link" {
         if state.password_protect {
             if state.password.trim().is_empty() {
@@ -5584,6 +5843,11 @@ fn submit_share_dialog() {
     } else {
         format!("with {}", recipient.trim())
     };
+    let recipient_for_keys = if kind == "link" {
+        String::new()
+    } else {
+        recipient.clone()
+    };
     let request = api::NewShare {
         path: state.path.clone(),
         kind: kind.clone(),
@@ -5596,6 +5860,8 @@ fn submit_share_dialog() {
         password,
         expires_in_secs: (kind == "link").then(|| share_expiry_seconds(&state.expiry)),
     };
+    let share_encrypted = state.encrypted;
+    let kind_for_keys = kind.clone();
     share_dialog().update(|dialog| {
         dialog.busy = true;
         dialog.error = None;
@@ -5604,12 +5870,46 @@ fn submit_share_dialog() {
     let username = state.username.clone();
     let is_link = kind == "link";
     spawn(async move {
-        let result = async {
+        let result: Result<ShareEntry, String> = async {
+            let mut fragment: Option<String> = None;
+            if share_encrypted && kind_for_keys != "link" {
+                store::prepare_encrypted_share(
+                    server.clone(),
+                    username.clone(),
+                    share_path.clone(),
+                    share_is_dir,
+                    kind_for_keys.clone(),
+                    recipient_for_keys,
+                )
+                .await?;
+            } else if share_encrypted && kind_for_keys == "link" {
+                if share_is_dir {
+                    return Err("Encrypted folder public links are not supported yet".to_string());
+                }
+                fragment = Some(
+                    store::encrypted_link_fragment(
+                        server.clone(),
+                        username.clone(),
+                        share_path.clone(),
+                        share_name.clone(),
+                    )
+                    .await?,
+                );
+            }
             let client = store::api_client_for(server.clone(), username.clone()).await?;
-            client
+            let mut share = client
                 .create_share(&request)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if let Some(fragment) = fragment {
+                let base = share
+                    .url
+                    .clone()
+                    .or_else(|| share.token.as_ref().map(|token| format!("/s/{token}")))
+                    .unwrap_or_default();
+                share.url = Some(format!("{base}{fragment}"));
+            }
+            Ok(share)
         }
         .await;
         match result {
@@ -6910,16 +7210,6 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
         store::error("Sign in to an account first");
         return;
     }
-    if operation == MoveCopyOp::Copy
-        && (sources.iter().any(|source| source.encrypted)
-            || files
-                .response
-                .as_ref()
-                .is_some_and(|response| response.encrypted))
-    {
-        store::error("Encrypted items cannot be copied yet; download and upload instead");
-        return;
-    }
     let start = if files.path.is_empty() {
         "/".to_string()
     } else {
@@ -6932,6 +7222,7 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
         operation,
         sources,
         current_path: start,
+        encrypted: false,
         loading: true,
         busy: false,
         error: None,
@@ -6941,10 +7232,6 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
 }
 
 fn open_destination_picker(entry: &BrowseEntry, operation: MoveCopyOp) {
-    if operation == MoveCopyOp::Copy && entry.encrypted {
-        store::error("Encrypted items cannot be copied yet; download and upload instead");
-        return;
-    }
     open_destination_picker_for(
         vec![DestinationSource {
             path: entry.path.clone(),
@@ -6974,18 +7261,22 @@ fn fetch_destination_entries() {
         .map(|source| source.path.clone())
         .collect();
     spawn(async move {
-        let result: Result<Vec<BrowseEntry>, String> = async {
+        let result: Result<(Vec<BrowseEntry>, bool), String> = async {
             let client = store::api_client_for(server, username).await?;
             let response = client
                 .browse(&path)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(response
-                .entries
-                .into_iter()
-                .filter(|entry| entry.is_dir())
-                .filter(|entry| !excluded.contains(&entry.path))
-                .collect())
+            let encrypted = response.encrypted;
+            Ok((
+                response
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.is_dir())
+                    .filter(|entry| !excluded.contains(&entry.path))
+                    .collect(),
+                encrypted,
+            ))
         }
         .await;
         if global::<DestinationJob>().get_untracked().0 != job {
@@ -6997,7 +7288,8 @@ fn fetch_destination_entries() {
         }
         next.loading = false;
         match result {
-            Ok(entries) => {
+            Ok((entries, encrypted)) => {
+                next.encrypted = encrypted;
                 next.entries = Some(entries);
                 next.error = None;
             }
@@ -7051,18 +7343,54 @@ fn submit_destination_picker() {
     let folder = snapshot.current_path.clone();
     let server = snapshot.server.clone();
     let username = snapshot.username.clone();
+    let target_encrypted = snapshot.encrypted;
+    if target_encrypted && sources.iter().any(|source| !source.encrypted) {
+        destination_picker().update(|picker| {
+            picker.error = Some(
+                "Only encrypted items can move into an encrypted folder. Upload plaintext files to encrypt them."
+                    .to_string(),
+            );
+        });
+        return;
+    }
+    if operation == MoveCopyOp::Move
+        && !target_encrypted
+        && sources.iter().any(|source| source.encrypted)
+    {
+        destination_picker().update(|picker| {
+            picker.error =
+                Some("Encrypted items can only move between encrypted folders".to_string());
+        });
+        return;
+    }
     destination_picker().update(|picker| {
         picker.busy = true;
         picker.error = None;
     });
     spawn(async move {
         let result: Result<(), (usize, String)> = async {
+            let encoded_names = if target_encrypted {
+                store::encrypt_name_batch(
+                    server.clone(),
+                    username.clone(),
+                    folder.clone(),
+                    sources.iter().map(|source| source.name.clone()).collect(),
+                )
+                .await
+                .map_err(|error| (0, error))?
+            } else {
+                Vec::new()
+            };
             let client = store::api_client_for(server.clone(), username.clone())
                 .await
                 .map_err(|error| (0, error))?;
             let mut completed = 0_usize;
-            for source in &sources {
-                let target = api::join_remote_path(&folder, &source.name);
+            for (index, source) in sources.iter().enumerate() {
+                let target_name = encoded_names
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| source.name.clone());
+                let target = api::join_remote_path(&folder, &target_name);
                 let outcome = match operation {
                     MoveCopyOp::Move => client.move_node(&source.path, &target).await,
                     MoveCopyOp::Copy => client.copy_node(&source.path, &target).await,
