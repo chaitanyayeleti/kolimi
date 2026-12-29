@@ -26,6 +26,11 @@ follow [Semantic Versioning](https://semver.org/).
   `pin-project-lite`) and documented the AVX-512-only
   `RUSTSEC-2026-0620` advisory for the remaining `curve25519-dalek 4.1.3`.
 
+## [0.8.2] - 2026-12-29
+
+### Fixed
+- AUR `kolimi-desktop` PKGBUILD now enters `kolimi-desktop-v$pkgver/apps/kolimi-desktop`, matching the directory name extracted from GitHub's `desktop-v*` tag archive.
+
 ## [0.8.1] - 2026-12-29
 
 ### Added
