@@ -12,6 +12,7 @@
 //! The parent enforces a wall-clock timeout and `kill_on_drop`, so a
 //! crashed, hung, or exploited worker can never take the server down.
 
+pub mod document;
 pub mod sandbox;
 pub mod worker;
 

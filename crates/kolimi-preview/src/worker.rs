@@ -68,6 +68,9 @@ pub fn run(kind: &str, input: &Path, max_dim: u32) -> Result<(), PreviewError> {
     let output = match kind {
         "image" => decode_thumbnail(&data, max_dim)?,
         "text" => text_head(&data).into_bytes(),
+        "document" => crate::document::document_text(&data)
+            .ok_or(PreviewError::Unsupported)?
+            .into_bytes(),
         _ => return Err(PreviewError::Unsupported),
     };
     let mut stdout = std::io::stdout().lock();

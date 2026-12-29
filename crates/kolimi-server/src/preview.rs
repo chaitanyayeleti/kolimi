@@ -30,10 +30,22 @@ pub enum PreviewKind {
     Image,
     /// Plain-text head.
     Text,
+    /// Extracted text from a PDF or Office document.
+    Document,
 }
 
 /// Classifies a file name for preview support.
 pub fn classify(name: &str) -> Option<PreviewKind> {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        extension.as_str(),
+        "pdf" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp"
+    ) {
+        return Some(PreviewKind::Document);
+    }
     let mime = mime_guess::from_path(name).first()?;
     if mime.type_() == mime_guess::mime::IMAGE {
         return Some(PreviewKind::Image);
@@ -180,6 +192,42 @@ pub async fn handler(
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             );
             response
+        }
+        PreviewKind::Document => {
+            if access.node.size > MAX_PREVIEW_INPUT {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+            let data = match state.vfs.read_access(user.user_id, &query.path).await {
+                Ok((_, data)) => data,
+                Err(kolimi_vfs::VfsError::Forbidden) => {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                Err(_) => return StatusCode::NOT_FOUND.into_response(),
+            };
+            let started = Instant::now();
+            match run_worker(&state, "document", &data, 0).await {
+                Ok(text) => {
+                    state.metrics.preview("ok", started.elapsed().as_secs_f64());
+                    let mut response = Response::new(axum::body::Body::from(text));
+                    response.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                    response
+                }
+                Err(WorkerError::TooLarge) => {
+                    state
+                        .metrics
+                        .preview("unsupported", started.elapsed().as_secs_f64());
+                    StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                }
+                Err(WorkerError::Failed(_)) => {
+                    state
+                        .metrics
+                        .preview("error", started.elapsed().as_secs_f64());
+                    (StatusCode::UNPROCESSABLE_ENTITY, "preview failed").into_response()
+                }
+            }
         }
         PreviewKind::Image => {
             if access.node.size > MAX_PREVIEW_INPUT {

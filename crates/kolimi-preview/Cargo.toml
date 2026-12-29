@@ -11,6 +11,7 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
 landlock = "0.4"
 libc = "0.2"

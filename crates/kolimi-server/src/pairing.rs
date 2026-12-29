@@ -231,10 +231,10 @@ pub async fn poll(Json(req): Json<PollRequest>) -> Response {
     let outcome = with_pairs(|pairs| match pairs.get(&hash) {
         None => ("expired", None, None),
         Some(entry) if entry.approved.is_none() => ("pending", None, None),
-        Some(_) => {
-            let entry = pairs.remove(&hash).expect("entry exists");
-            ("approved", entry.approved, Some(entry.username))
-        }
+        Some(_) => match pairs.remove(&hash) {
+            Some(entry) => ("approved", entry.approved, Some(entry.username)),
+            None => ("expired", None, None),
+        },
     });
     match outcome {
         ("approved", Some(token), Some(username)) => Json(json!({
