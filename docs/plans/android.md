@@ -1,347 +1,307 @@
-# Android client (phase 2) — plan and design
+# Android client (NSH Rust) — plan and design
 
-Status: **plan refreshed 2026-11-16; implementation not started** · Tracks
-issue **#11**
-Builds on: [clients.md](clients.md), [decision 0002](../decisions/0002-client-stack.md),
-RFC 0006 (sync client), RFC 0007 (E2EE), RFC 0008 (device enrollment)
+Status: **plan refreshed 2026-12-29; implementation not started** · Tracks
+issue **#11** · Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi`
+plan. `crates/kolimi-ffi` remains for other consumers, but it is **not** the
+Android app architecture.
 
-The desktop client (phase 1) is shipped. This is the plan for a first-party
-Android app for **F-Droid**, built as a Kotlin/Compose shell over the existing
-Rust core (`kolimi-sync` + `kolimi-crypto`) through `kolimi-ffi`. No Android
-project exists in this checkout yet; this refresh records what is already
-ready in the core and the first implementation slice.
+Builds on: [clients.md](clients.md), [native-desktop.md](native-desktop.md),
+[decision 0002](../decisions/0002-client-stack.md), RFC 0006 (sync client),
+RFC 0007 (E2EE), RFC 0008 (device enrollment)
 
-## 0. Current state (2026-11-16)
+## Decision and hard rules
 
-The Rust core is further along than the original plan assumed:
+The Android app uses the **same NSH (Native Shell) Rust framework and native
+Rust component model as the desktop app**:
 
-| Piece | State |
-| --- | --- |
-| `kolimi-ffi` surface | `sync_once`, `e2ee_setup`, `start_enrollment`, `finish_enrollment`, `pending_enrollment`, `approve_device`, `forget_device` |
-| Auth | `FfiSyncConfig` already carries a bearer `token`; HTTP Basic also accepts **app passwords** |
-| E2EE options | `e2ee_passphrase`, `e2ee_recovery_code`, `e2ee_prf_secret`, `encrypted_roots`, `mls` |
-| Sync selection | `remote` can restrict a root to a server subfolder |
-| Errors | `FfiError::Locked` distinguishes “needs unlock” from a hard failure |
-| Bindings | CI generates Kotlin, Swift, and Python bindings from a Linux `.so` |
-| Android project | None yet; no NDK cross-compile or Gradle build in CI |
+- **Pure native Rust + NSH**: no WebView, no HTML/CSS/JS, no QuickJS, no
+  Compose UI, no Flutter. Android renders through NSH's Android backend
+  (ordinary Android views + `StaticLayout` text, API 26+).
+- **No local builds**: every compile, test, lint, package, emulator run and
+  release build runs in **GitHub Actions**, never on a developer machine or
+  the user's host. Local work is limited to editing/reviewing source and
+  documentation. Any debug APK or verification result is produced by a CI
+  workflow and downloaded as an artifact.
+- **Shared Rust core**: API/models/auth/E2EE/sync logic lives in Rust and is
+  shared with the desktop client rather than reimplemented per target.
+- **Minimal platform glue only where NSH/Android requires it** (Keystore,
+  background scheduling, content URIs/FileProvider). UI, screens, state,
+  navigation and components remain Rust/NSH.
+- Keep the server as the single authorization boundary; never weaken CSRF,
+  reauth or app-password scope rules for mobile.
 
-Two corrections to the original plan:
+## Feasibility in NSH 0.11.1
 
-1. **Background sync should use an app password, not the session token.**
-   The server accepts session tokens as Bearer, but sessions expire; app
-   passwords are revocable, long-lived, and work over HTTP Basic even when
-   TOTP is enabled. The Android login flow should create a named app password
-   after the first password+TOTP login, store it in the Android Keystore, and
-   use it for sync and API calls. The session cookie/token can be discarded.
-2. **Encrypted content needs an explicit UI path.** The sync engine can
-   encrypt/decrypt a synced folder, but the Kotlin browse/download/upload
-   path cannot decrypt by itself. v1 should treat encrypted roots as
-   **sync-managed**: browse the local mirror, open/share files from there,
-   and let `kolimi-sync` handle encryption. Direct streaming of encrypted
-   files through the UI is a v1.5 FFI addition, not a v1 promise.
+NSH 0.11.1 supports full Rust apps on Android via `nsh-platform-android`
+and `nsh package --target android` (APK directly with SDK build tools, no
+Gradle required). Verified in the pinned crates/docs:
 
-The remaining core work is small: optionally add `list_remote_tree` /
-`remote_changed_since` for a richer sync-status screen, and decide whether a
-direct `is_locked` helper is worth exposing. Enrollment, token auth, PRF, MLS,
-and the `Locked` error are already present.
-
-## 1. Goal and non-goals
-
-**Goal:** an F-Droid app that can log in, browse, upload/download, and run
-**background delta sync** of a local folder against a Kolimi server, including
-E2EE, with no Google Play Services and no trackers.
-
-**Non-goals (v1):** iOS, passkeys (WebAuthn on Android usually needs GMS),
-CalDAV/CardDAV UI, sharing-UI beyond read-only "Shared with me",
-arbitrary SAF folders, a full offline metadata cache, and completing
-first-login MFA setup or forced password rotation inside the app. Accounts in
-those states should finish setup in the web UI; the app can also accept a
-manually created app password.
-
-## 2. Architecture — one core, a thin shell
-
-```
-┌───────────────────────────── Android app (Kotlin, Compose) ─────────────────────────────┐
-│  UI (Compose)      Settings / Login / Browser / Transfers / Sync status / E2EE unlock     │
-│  Data layer        Ktor client → JSON API (browse, preview, upload UI, trash, shares)      │
-│  Platform glue     Android Keystore (app password + E2EE key) · WorkManager (scheduling)   │
-└───────────────▲──────────────────────────────────────────────────────────────────────────┘
-                │ UniFFI (JNA) — libkolimi_ffi.so
-┌───────────────┴───────────────────────────── Rust core (shared, unchanged) ───────────────┐
-│  kolimi-sync   delta sync, conflicts, device file, E2EE unlock                             │
-│  kolimi-crypto E2EE keyring, per-file keys, X25519 identities                              │
-│  kolimi-ffi    the small UniFFI surface (remaining helpers — see §5)                       │
-└───────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
-Two HTTP paths by design:
-
-- **Rust core** owns *sync* (chunked delta transfer, E2EE, conflict handling)
-  and *crypto*. This is the part that must be shared and is already written.
-- **Kotlin** owns the *interactive* UI calls (browse a folder, fetch a
-  thumbnail, rename, trash). These are plain JSON endpoints; doing them in
-  Kotlin keeps the UI native, paged, cacheable, and offline-tolerant, and
-  keeps the FFI surface small.
-
-## 3. Repo and module layout
-
-```
-apps/kolimi-android/            # own Gradle build (not a Cargo workspace member)
-  settings.gradle.kts
-  app/
-    src/main/java/xyz/yeleti/kolimi/…      # Compose UI, Ktor client, Keystore, WorkManager
-    src/main/jniLibs/{arm64-v8a,x86_64}/   # libkolimi_ffi.so (produced by cargo-ndk)
-    build.gradle.kts
-  rust/                                    # build glue: cargo-ndk invocation + bindings
-  fastlane/metadata/android/en-US/         # F-Droid listing
-crates/kolimi-ffi/                         # the shared UniFFI core (already exists)
-```
-
-The Rust side stays in the root Cargo workspace (`crates/kolimi-ffi`); the
-Android app is a Gradle project that *consumes* the built `.so` and the
-generated Kotlin bindings. CI already generates Kotlin/Swift/Python bindings
-today (`.github/workflows/ci.yml`, `ffi (bindings)`).
-
-## 4. Feature set for v1
-
-1. **Setup** — server URL, password + TOTP login, or paste an existing app
-   password; TLS trust. Accounts that still need first-login MFA setup or a
-   forced password change finish that in the web UI.
-2. **Browse** — list a folder, breadcrumbs, sort, file sizes, thumbnails for
-   images, download to device, upload, mkdir, rename, move, delete.
-3. **Trash / versions** — list trash, restore/purge; version list + restore.
-4. **Search** — server-side search box.
-5. **Shared with me** — read-only mounts (same `/api/browse` tree).
-6. **Sync** — pick a local folder (app-private for v1), periodic background
-   sync via `WorkManager`, manual "sync now", conflict + failure notifications.
-7. **E2EE** — unlock with passphrase / recovery code (or enroll this device,
-   RFC 0008) and sync encrypted roots; plaintext never reaches the server.
-
-## 5. FFI surface
-
-The original plan’s additions are now mostly implemented:
-
-| Addition | Status |
-| --- | --- |
-| `SyncAuth` (password or bearer token) | **Done** — `FfiSyncConfig.token`; Basic still accepts app passwords |
-| Device enrollment (`start`/`finish`/`pending`/`approve`) | **Done** |
-| `Locked` error | **Done** — `FfiError::Locked`; no separate `is_locked()` helper yet |
-| `list_remote_tree()` / `remote_changed_since()` | **Not done** — optional, for a richer sync-status screen |
-| Direct encrypted read/write for the UI | **Not done** — v1 uses the synced local mirror instead (§9) |
-
-Everything else (browse, preview, upload UI, trash, shares) stays in Kotlin's
-Ktor client. **Rule:** the FFI grows only where Rust already owns the logic;
-we do not re-expose the whole JSON API through UniFFI.
-
-## 6. Auth and credential storage
-
-The original plan recommended reusing the session token. Use a **named app
-password** instead:
-
-1. Log in in Kotlin with `POST /api/session` (password + TOTP). The fresh
-   session is allowed to create an app password without another re-auth.
-2. Create `POST /api/me/app-passwords` with a label such as
-   `Android — Pixel 8`.
-3. Store the returned app password in the **Android Keystore**
-   (hardware-backed AES-GCM), never in SharedPreferences plaintext, logs, or
-   auto-backup.
-4. Discard the session cookie. Use HTTP Basic (`username` + app password) for
-   sync and the Kotlin API client.
-5. On sign-out or “remove this device,” call
-   `DELETE /api/me/app-passwords/current` (or revoke by id) before deleting
-   local state.
-
-If the account cannot create an app password yet (first-login MFA setup,
-forced password rotation, or passkey-only), show a clear explanation and
-offer to paste an app password created in the web UI. Do not try to bypass the
-server’s restricted session surface.
-
-Why not the session token: sessions expire, while background sync needs a
-long-lived credential; app passwords are revocable and survive TOTP. The
-`token` field remains useful if a caller already has a session and wants to
-avoid Basic, but it is not the background-sync credential.
-
-**Open security item:** app passwords currently grant full account access.
-Until scoped app passwords exist (see [future.md](future.md)), the Android app
-must disclose that and rely on revocation. When scopes land, request only
-`sync` and the read/write surfaces the app actually uses.
-
-## 7. Local storage
-
-`kolimi-sync` operates on a real filesystem path (`std::fs`), so:
-
-- **v1:** an **app-private directory** (`context.filesDir/kolimi` or
-  `getExternalFilesDir`). No runtime permissions, no SAF complexity, and it
-  works with the existing sync engine unchanged.
-- **Later:** SAF / document-provider integration would need stream-based sync
-  (not `std::fs`), so it is explicitly out of v1. A "share to Kolimi" import
-  and an export action are the cheap middle ground.
-
-## 8. Background sync
-
-- `WorkManager` (`androidx.work`) periodic work, 15-minute minimum interval,
-  plus a unique expedited "sync now" job from the UI. No GMS/Firebase —
-  `WorkManager` uses the platform `JobScheduler`.
-- The worker builds the FFI client from the Keystore **app password** and calls
-  `sync_once`; overlapping runs are prevented with a unique work name and an
-  in-process mutex. A long first sync should run as a foreground worker with a
-  notification, not silently in the background.
-- Constraints: `NetworkType.CONNECTED`; retry with backoff on transient
-  failures; post a notification on conflicts/failures (a later
-  UnifiedPush/ntfy integration can replace polling).
-- Android 13+ needs `POST_NOTIFICATIONS` for conflict/failure notifications;
-  request it when sync is enabled, not at first launch.
-
-## 9. E2EE on mobile
-
-- Unlock with passphrase or recovery code (both already in the FFI), or
-  **enroll this device** so it can unlock without the passphrase (RFC 0008;
-  an already-unlocked device approves it).
-- The device key is stored via the same `keystore` path as the CLI where a
-  platform keystore exists — on Android the app owns this, so the app stores
-  the device file in its private dir and the key in the Android Keystore.
-- Encrypted roots are **sync-managed in v1**: the file browser shows the
-  local mirror, “Open” and “Share” use Android viewers via `FileProvider`,
-  and uploads into the mirror are encrypted by `kolimi-sync`. The Kotlin HTTP
-  path is never asked to decrypt ciphertext.
-- Direct encrypted streaming (tap a remote encrypted file without syncing it
-  first) is a v1.5 FFI addition: `download_decrypted` / `upload_encrypted`
-  with streaming, or an equivalent local-cache API. Do not fake it by
-  downloading ciphertext into Kotlin.
-- If the user does not store the passphrase/device key, background sync can
-  report `Locked` after a reboot; the UI must prompt for unlock rather than
-  retrying forever.
-- Encrypted thumbnails come from the local mirror, never from
-  `/api/preview` (the server cannot decrypt them).
-
-## 10. Build pipeline and CI
-
-- **Rust:** `cargo-ndk` builds `kolimi-ffi` (`cdylib`) for `arm64-v8a` and
-  `x86_64` into `app/src/main/jniLibs/<abi>/libkolimi_ffi.so`.
-- **Bindings:** CI already generates Kotlin/Swift/Python bindings from a Linux
-  `.so` (`ffi (bindings)` job). Android needs the same generation from each
-  Android `.so`, either committed or produced during the Gradle build.
-- **TLS crypto provider:** the current dependency tree pulls **`aws-lc-sys`**
-  through reqwest’s `rustls` feature. That may cross-compile with the NDK and
-  cmake, but it is unproven and adds build-server risk. **W0 must choose:**
-  either prove `aws-lc-sys` builds cleanly for both ABIs, or switch the sync
-  client to `rustls-no-provider` with the `ring` provider installed at
-  startup. Do not assume the `ring` path works until a device APK syncs over
-  TLS.
-- **CI job `android`** (new): install JDK, Android SDK/NDK and Rust Android
-  targets; run `cargo-ndk`; generate Kotlin bindings; run `./gradlew
-  assembleDebug`, unit tests, and lint. Keep it off the release critical path
-  until W6; add an emulator smoke test once the app can log in.
-
-## 11. F-Droid readiness (build for these from W0)
-
-- **FOSS only** — the repo is AGPL-3.0; no GMS, Firebase, analytics, or
-  trackers. `WorkManager`/`androidx` are fine.
-- **Offline/from-source build** — commit `Cargo.lock` (already done) and
-  **vendor** the Rust dependencies (`cargo vendor` + a `[source]` replacement
-  in `.cargo/config.toml`) so the build server needs no network.
-- **Toolchain** — pin the Rust version (`rustup-init -y --default-toolchain
-  <pinned>`); F-Droid allows Rust/Rustup and Maven Central as prebuilt
-  sources. Use `--remap-path-prefix` for reproducible paths.
-- **JNA** — UniFFI's Kotlin bindings need `net.java.dev.jna:jna:5.x@aar`
-  (from Maven Central, allowlisted) which bundles `jnidispatch.so`. Confirm
-  it passes F-Droid's scanner; fallback is a hand-written JNI shim over a
-  small C ABI (avoiding JNA entirely).
-- **Metadata** — app id, versionCode/Name, `fastlane` listing, any
-  `AntiFeatures`; F-Droid signs the APK.
-
-## 12. Week-by-week plan
-
-| Week | Deliverable | Exit criteria |
+| Need | NSH/Android support | Plan |
 | --- | --- | --- |
-| **W0 — feasibility (de-risk)** | `apps/kolimi-android` layout; CI cross-compiles the core for `arm64`/`x86_64` and links a trivial JNI call; decide TLS provider; prove JNA loads the `.so` | A debug APK on a device calls a Rust `hello` over UniFFI; CI green |
-| **W1 — skeleton + login** | Compose shell, Settings (server URL), password + TOTP login, token in Keystore, list the root folder | Logs in and shows the tree |
-| **W2 — files** | Browse/navigate, download/upload, mkdir/rename/move/delete, thumbnails, search | File management parity with the essentials |
-| **W3 — sync** | `kolimi-sync` in-app over an app-private folder, manual + `WorkManager` periodic sync, conflict handling, status screen | Round-trip + background sync; conflicts preserved |
-| **W4 — trash/versions + shares** | Trash list/restore/purge, version list/restore, "Shared with me" | Read-only shared mounts browse correctly |
-| **W5 — E2EE** | Unlock (passphrase/recovery) + device enrollment, encrypted roots, Keystore persistence | Encrypted sync end-to-end; plaintext never on the server |
-| **W6 — F-Droid prep + submit** | Material 3 polish, notifications, `fastlane` metadata, vendor crates, draft `fdroiddata` recipe, local VM build | Recipe builds cleanly offline; MR submitted |
+| Rust-only UI | `nsh.json` `"rust"` + `"root"`, `#[component]`, `#[native_module]`; NSH builds `libnsh.so` | Build Android screens in Rust with `nsh-core`/`nsh-base`; reuse desktop visual tokens and component approach. |
+| Native navigation/mobile patterns | `nsh-core` mobile APIs, `on_back_press`, safe areas, `NavStack`/`NavPage`, `nsh/mobile` TabBar, responsive layout | Mobile single-pane stack + bottom tabs/sheets; not a squeezed desktop sidebar. |
+| App identity | `nsh.json` `id`, version/build, icon, `android` manifest options | `dev.kolimi.android`, minSdk 26, targetSdk 36, `allowBackup: false`, `usesCleartextTraffic: false` by default. |
+| Networking | `reqwest`/Tokio Rust crates + existing Kolimi JSON/chunk APIs | Share the desktop typed API client and `kolimi-sync`; test TLS/NDK cross-compile in CI. |
+| Files/pickers/downloads | NSH picker/file requests, app-private `data_dir()`/`cache_dir()` | App-private sync folder in v1; local file import/export; later SAF only if needed. |
+| Open browser / links | `open_url` + Android `openUrl` capability; Android `ACTION_VIEW`/links | Browser-assisted pairing and external links work without WebView; respect capability grant. |
+| Notifications | NSH notifications + Android `POST_NOTIFICATIONS` declaration | Sync result/conflict notifications; ask permission when sync enabled. |
+| Keystore/secrets | No built-in cross-platform Keystore API; `ndk-context` + JNI (or a tiny Java helper library via `android.libraries`) | Implement Android Keystore AES-GCM behind the shared `SecretStore` trait. |
+| Background sync | NSH has `background` threads but no exposed WorkManager/JobScheduler API | Spike a minimal Android `JobScheduler`/`JobService` Java glue in CI (or JNI) to invoke `kolimi-sync`; fallback to foreground/manual sync in v1 if needed. |
+| Native media/previews | NSH image/text/video/audio views; Android `FileProvider`/content URIs | Server previews + local decrypted previews; open unknown types through Android intents. |
+| Testing | `nsh-testing` headless on Linux CI; `nsh check`; APK emulator smoke in Actions | All tests run in CI; no local Android SDK/NDK required. |
 
-### First implementation slice
+## Repo and crate layout
 
-Do not start the full app until W0 answers these:
+```
+crates/kolimi-client/              # new shared UI-free Rust client (root workspace)
+  api.rs / models.rs / auth.rs     # extracted from apps/kolimi-desktop/src
+  session.rs                       # temporary session client (admin/security)
+  e2ee.rs / sync_ops.rs            # shared encrypted ops over kolimi-crypto/sync
+  secrets.rs (trait)               # SecretStore abstraction, no platform code
+  config.rs (portable structs)     # Settings/Account/SyncPair models
+apps/kolimi-desktop/               # existing NSH desktop app; consumes kolimi-client
+  src/ui/...                       # desktop-specific shell/windows/tray
+  src/platform/...                 # desktop keychain, files, open-with/autostart
+apps/kolimi-android/               # new NSH Rust Android app (own Cargo workspace)
+  Cargo.toml
+  nsh.json                         # name Kolimi, id dev.kolimi.android, rust ".", root "App"
+  theme.json / icon assets
+  src/lib.rs                       # #[native_module("kolimi/native")] + App root
+  src/ui/                          # mobile shell/screens using shared design tokens
+  src/store.rs                     # NSH signals/state built over kolimi-client
+  src/platform/                    # Android Keystore, sync scheduler, intents/share
+  java/ (only if Phase 0 proves needed)  # tiny Java glue, built in CI
+crates/kolimi-sync, kolimi-crypto, kolimi-chunk, kolimi-mls  # unchanged shared core
+```
 
-1. Does `libkolimi_ffi.so` build for `arm64-v8a` and `x86_64`, load through
-   UniFFI/JNA, and complete a real TLS sync against a test server?
-2. Does the chosen TLS provider (`aws-lc-sys` or `ring`) build reproducibly
-   for Android without hand-installed tools?
-3. Is app-private storage enough for v1, with `FileProvider` for “open/share”
-   and an export action?
+- `apps/kolimi-android` is its own Cargo workspace (like desktop) with path
+  deps on `../../crates/kolimi-client`, `kolimi-sync`, `kolimi-crypto`,
+  `kolimi-chunk` and `nsh-platform-android = 0.11.1` pinned.
+- `crates/kolimi-client` stays in the root workspace so existing server
+  `cargo test --workspace` and clippy gates also cover it.
+- No UI kit dependency from server crates; NSH crates stay under `apps/`.
 
-If W0 passes, W1 is a thin vertical slice: **login with password + TOTP →
-create app password → store it in Keystore → browse the root folder**. No sync,
-no E2EE, no file editing. That slice proves the auth and HTTP path before the
-sync engine is wired in.
+## Shared Rust extraction (Phase 1, before Android screens)
 
-## 13. Risks and mitigations
+Extract UI-free code from `apps/kolimi-desktop` into `crates/kolimi-client`
+without behavior changes:
+
+1. `api.rs` + `api_session.rs` + `auth.rs`: typed API models, pagination,
+   timeouts, error mapping, chunked upload/download, session/reauth client.
+   These already have no NSH dependency beyond being called from UI tasks.
+2. Portable settings/account models from `config.rs`; keep OS paths/autostart
+   in each app's platform module.
+3. `SecretStore` trait and `Secrets` model from `secrets.rs`; desktop
+   implements keychain/session/file, Android implements Android Keystore.
+4. E2EE/name/preview/download/share/sync helpers currently in desktop
+   `store.rs` (the shared unlock helper, `kolimi-sync` config builders,
+   encrypted name coding, recipient pinning) into `kolimi-client`/direct
+   `kolimi-sync` calls.
+5. Desktop rewired to the shared crate; all existing desktop headless/live
+   tests and server workspace tests remain green in CI before Android work.
+
+Rules: `kolimi-client` has no `nsh_core`/`nsh_base`/desktop-only deps, no
+`std::env` config paths; platform capabilities are injected traits/types.
+
+## Mobile UX and visual system
+
+- Reuse the desktop token palette (design.rs) and icon set, adapted to
+  mobile density and touch targets (44–48dp minimum), ripple/elevation on
+  Android via NSH platform props where appropriate.
+- Information architecture for phones:
+  - Bottom navigation (where available): **Files**, **Shared**, **Recent**,
+    **Settings** (Admin/Security reachable from Settings; desktop-style
+    sidebar is not used).
+  - `NavStack`/`NavPage` for folder drilling and file detail/preview; system
+    back handling for dialogs/pages; safe-area padding and edge-to-edge.
+  - Files: list/grid, breadcrumb/up, sort/filter, multi-select bar, upload
+    FAB, transfer sheet; share/context actions in bottom sheets.
+  - File detail/inspector becomes a full page/sheet on phone, side pane on
+    wide tablets.
+  - Forms use native inputs/keyboards, masked password fields, inline
+    validation; encrypted folder names decoded exactly as desktop.
+- Tablets/foldables: responsive two-pane Files/sidebar layout when width >=
+  600dp; respect Android 16 orientation behavior and configuration changes
+  (NSH keeps state across size/theme/font changes).
+- Accessibility: roles/labels/states, TalkBack announcements, dynamic type,
+  focus order, reduced motion, high contrast.
+
+## Feature scope and phases
+
+| Phase | Deliverable | Exit criteria (all in GitHub Actions) |
+| --- | --- | --- |
+| **A0 — CI feasibility spike** | `apps/kolimi-android` skeleton (NSH Rust root), Android CI workflow, debug APK artifact, NDK/Rust/NSH/TLS/Keystore prototypes | CI produces APK for `arm64-v8a` + `x86_64`; emulator smoke launches the app; `aws-lc-sys`/rustls cross-compile proven or switch to `ring`; Keystore encrypt/decrypt sits behind a trait. No local builds. |
+| **A1 — shared core** | `crates/kolimi-client` extracted; desktop uses it | Server/desktop CI green; no duplicate API/auth/E2EE logic between apps. |
+| **A2 — shell + accounts** | Mobile shell/navigation/theme, onboarding, password+TOTP login + app-password creation, paste app password, browser-assisted pairing, account switcher, Keystore storage | Fresh install signs in against a test server, stores app password in Android Keystore, browses root, survives rotation; pairing opens browser. |
+| **A3 — files + transfers** | Files browser (list/grid, nav, sort/filter, multi-select), new folder/rename/move/copy/trash, uploads (chunked/resumable/cancel/retry), downloads, versions, previews (images/text/docs/media), search, recent | File workflows pass headless tests and emulator smoke; large transfer/cancel cleanup tests; no plaintext/key leaks in logs/temp. |
+| **A4 — sharing + E2EE + settings** | Shared page, shares/links, own encrypted folders (decode names, decrypt preview/download, encrypted upload, share wrapping), E2EE setup/unlock/recovery/device enrollment, security/settings, Admin (later sub-phase) | Encrypted Vault names/preview/upload work; reauth/admin mutations gated; offline/locked errors clear. |
+| **A5 — background sync** | `kolimi-sync` in app-private folder, JobScheduler/WorkManager bridge, notifications/conflict handling, retry/backoff, account switch | Periodic sync runs from background on emulator/device in CI; locked state prompts unlock instead of retrying; sync status screen matches desktop. |
+| **A6 — polish + release/F-Droid** | Material-native polish, accessibility sweep, performance, icon/launch screen, signing, GitHub release APK/AAB, F-Droid metadata/recipe | CI release workflow uploads signed APK/AAB + symbols; F-Droid source build (if pursued) reproduced in CI; docs/changelog updated. |
+
+## Android platform integration details
+
+### Auth and keys
+
+- Password+TOTP login uses `POST /api/session`, immediately creates a scoped
+  app password (`POST /api/me/app-passwords`, label `Android — <device>`),
+  stores it in Android Keystore, discards session token.
+- Password/passkey-only accounts can paste an app password or use the same
+  browser-assisted pairing as desktop (`/api/pair/*`, `open_url` with
+  capability `openUrl` limited to https/http). Passkeys/WebAuthn are out of
+  v1 (no GMS dependency).
+- `SecretStore` trait: Android implementation uses AndroidKeyStore AES-GCM
+  key (`KeyGenParameterSpec`, per-account alias), encrypts the serialized
+  secrets JSON in app-private storage; no plaintext in SharedPreferences,
+  logs, auto-backup or crash reports. `android.allowBackup=false`.
+- Device enrollment for E2EE: store `.kolimi/device.json` in app-private
+  data and wrap/resolve device secret through the same Android Keystore
+  mechanism (check `kolimi-sync` keystore hook in A0; avoid plaintext device
+  secret if Keystore is available).
+- Re-auth token stays in memory only; all response/error handling uses
+  shared `kolimi-client` semantics.
+
+### Background sync
+
+- NSH's `background` runs Rust threads inside the app process; Android may
+  kill idle apps, so periodic sync needs Android scheduling.
+- A0/A5 spike: evaluate a **tiny Java glue library** (declared with
+  `nsh.json` `android.libraries` and built in CI with JDK + Android SDK
+  tools) implementing a `JobService` (preferred, no AndroidX) that loads the
+  app's native bridge or starts a headless native entrypoint to call
+  `kolimi-sync::sync_once_rooted`. If NSH's activity/native loading cannot
+  run a headless Rust entrypoint from JobService, use a foreground
+  service/WorkManager route or v1 limits sync to app-open/manual while
+  documenting the limitation. No GMS/Firebase/push requirement.
+- Manual "Sync now", unique work name / lock file (already in sync crate),
+  network constraints, exponential backoff, conflict/failure notifications,
+  unlocked/locked state reporting; long first sync uses foreground
+  notification.
+
+### Files, picks and sharing
+
+- v1 sync folder is app-private (`data_dir()`), no runtime storage
+  permission needed; export/import through NSH picker/SAF or Android intents
+  via `FileProvider` `content://` URIs. Share/open-with uses NSH
+  `activity::content_uri`/intent helpers; temp decrypted files are 0600 and
+  cleaned after use.
+- Downloads go to app-private Downloads/cache and can be shared/exported;
+  server previews/text extraction reused through `kolimi-client`.
+- External links and pairing use `open_url` with manifest/browser intent;
+  no embedded WebView.
+
+### Notifications and lifecycle
+
+- Use NSH notifications API; declare `POST_NOTIFICATIONS` and request when
+  enabling sync, not first launch.
+- Back button handled by NSH dialogs/pages/`on_back_press`; activity handles
+  configuration changes via NSH packaged manifest defaults.
+- Android 13+ notification permission, Android 14+ foreground service rules,
+  Doze/network constraints documented in A5.
+
+## GitHub Actions build and release pipeline
+
+All Android builds are CI-only. No Android SDK/NDK/Gradle setup is required
+on the developer machine.
+
+### PR / main CI (`.github/workflows/android-ci.yml`, plus path filter)
+
+- Trigger: PR/push touching `apps/kolimi-android/**`,
+  `crates/kolimi-client/**`, `crates/kolimi-sync/**`,
+  `crates/kolimi-crypto/**`, `crates/kolimi-chunk/**`, workflow files; also
+  `workflow_dispatch` for artifact builds.
+- `ubuntu-24.04` runner:
+  1. `actions/checkout@v5`, JDK (Temurin 17/21), `android-actions/setup-android`
+     (or equivalent), install `platforms;android-36`, `build-tools;35.0.1`,
+     `platform-tools`, and pin Android NDK version via `sdkmanager` + env
+     `ANDROID_NDK_HOME`.
+  2. `dtolnay/rust-toolchain@stable` with targets
+     `aarch64-linux-android`, `armv7-linux-androideabi`,
+     `x86_64-linux-android`; `Swatinem/rust-cache@v2` for
+     `apps/kolimi-android` (and root workspace for `kolimi-client`).
+  3. `native-shell/setup-nsh@v1` with `version: "0.11.1"` and
+     `components: android`.
+  4. Fast checks: `cargo fmt --all --check`, `cargo clippy --locked
+     --all-targets -- -D warnings` (host/headless where applicable),
+     `nsh check`, `cargo test --locked` headless tests
+     (`nsh-testing::Headless`, no device required).
+  5. Android build: `nsh package --target android --abi arm64-v8a,x86_64
+     --format apk` (debug-signed or CI debug keystore) with bounded build
+     envs if runner memory requires (`CARGO_BUILD_JOBS`, profile overrides for
+     NSH runner LTO; prove release defaults first).
+  6. Upload `Kolimi-debug.apk` artifact (`actions/upload-artifact@v4`), plus
+     `libnsh.so` symbols; fail on missing artifacts.
+- Emulator smoke job (CI only): `reactivecircus/android-emulator-runner` with
+  API 34/36 x86_64 image (KVM on Ubuntu runner); install debug APK, launch
+  activity, capture logcat/screenshot, fail on crash. Keep optional/labeled
+  initially if emulator flakiness blocks PRs; required before release.
+- Root CI path filters also trigger `crates/kolimi-client` tests; existing
+  desktop Linux/Windows/macOS jobs verify sharing extraction didn't break
+  desktop. Never run Android builds locally.
+
+### Release workflow (`.github/workflows/android-release.yml`)
+
+- Trigger: tags `android-v*` and `workflow_dispatch` with tag/version/build.
+- Jobs: `build` on `ubuntu-24.04`:
+  - same SDK/NDK/NSH setup;
+  - decode release keystore from secrets to `$RUNNER_TEMP/release.jks`
+    (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+    `ANDROID_KEY_ALIAS`, optional `ANDROID_KEY_PASSWORD` mapping to NSH's
+    supported keystore env/flags), chmod 600;
+  - `nsh package --target android --app-version <ver> --build <n> --format
+    apk --abi arm64-v8a,armeabi-v7a,x86_64 --keystore ... --key-alias ...`
+    with `NSH_KEYSTORE_PASSWORD`;
+  - optional `--format aab` for Play Store; keep symbol archives
+    (`symbols/<abi>/libnsh.so`) as workflow artifacts;
+  - verify APK with `aapt2 dump badging` (id `dev.kolimi.android`, version,
+    min/target SDK) and `apksigner verify --verbose`.
+- `publish` job downloads artifacts and attaches to GitHub Release
+  (`Kolimi-android-<version>-arm64.apk`, `...-universal.apk`,
+  `Kolimi-android-<version>.aab`, symbols zip); body notes signing/build
+  provenance and desktop/server version unaffected.
+- `f-droid` job optional later: build recipe/metadata validation, never
+  local; F-Droid's reproducible source build needs vendored crates/pinned
+  toolchain/NDK/NSH CLI and must be proven in CI before claiming support.
+- Secrets/versioning: never commit keystore/passwords; tags immutable.
+  `android-v*` releases are independent of `desktop-v*` and server `v*`
+  (server remains 0.7.3 until its own release). VersionName starts `0.1.0`
+  for alpha or aligns with the current release train once beta; `versionCode`
+  strictly increments for every uploaded AAB/APK.
+
+## Testing and acceptance
+
+- Headless Rust UI tests in CI for every screen: navigation/back, forms,
+  auth/reauth, file navigation/actions, encrypted name decode, uploads/
+  downloads cancellation, sharing, settings/admin guards, E2EE unlock.
+- Shared-core unit tests for API pagination/timeouts/cancellation/secrets
+  traits in root workspace.
+- CI packaging assertions: APK contains `libnsh.so` for both ABIs, correct
+  package id/version/min/target SDK, no `INTERNET` missing, no cleartext by
+  default (`usesCleartextTraffic: false`), `allowBackup=false`, icon/label.
+- Emulator smoke in Actions: cold launch, sign in with throwaway server,
+  browse root, open `Vault`, preview image, open browser pairing, background
+  sync launch via scheduler; capture logcat on failure.
+- Security acceptance: no secrets in logs/APK, release keystore only from
+  GitHub secrets, app password revocation on sign-out/remove, reauth for
+  sensitive mutations, plaintext temp files cleaned, TLS verification on.
+
+## Risks and mitigations
 
 | Risk | Mitigation |
 | --- | --- |
-| **`aws-lc-sys` won't cross-compile cleanly for Android** | W0 spike: prove the NDK/cmake build, or switch sync to `rustls-no-provider` + the `ring` provider and install it at startup. |
-| **JNA AAR / prebuilt `jnidispatch.so` flagged by F-Droid** | Maven Central is allowlisted; verify in W0. Fallback: hand-written JNI over a C ABI (drop UniFFI's Kotlin/JNA layer). |
-| **UniFFI + Rust + NDK on F-Droid's offline builder** (highest risk) | Vendor crates, pin the toolchain, reproduce the build in a local VM before submitting (W6). |
-| **Encrypted files have no direct UI path in v1** | Treat encrypted roots as sync-managed; open/share from the local mirror. Direct streaming is a v1.5 FFI feature, not a hidden fallback. |
-| **SAF vs `std::fs`** | v1 uses an app-private folder (no SAF); SAF needs stream-based sync — out of scope. |
-| **Passkeys need GMS** | Password + TOTP for v1 (as planned). |
-| **Battery/Doze** | `WorkManager` periodic + a foreground "sync now"; no polling. |
-| **App-private storage is wiped on uninstall** | Document it; offer export / a later SAF folder. |
-| **Android auto-backup leaks credentials or device keys** | `android:allowBackup="false"`, or exclude the Keystore-wrapped files and sync state from backup rules. |
-| **Self-signed or private CA servers fail TLS** | v1 requires a publicly trusted certificate; document the constraint. A per-server certificate pin or user CA is a later, explicit trust feature — never a silent “ignore certificate” toggle. |
+| NDK/TLS cross-compile (aws-lc-sys) on CI | A0 proves it in GitHub Actions; fallback is `rustls` with `ring` provider; pin NDK/versions in workflow. |
+| NSH runner fat LTO OOM/slow Android builds | Tune runner profile envs (`CARGO_BUILD_JOBS`, LTO/codegen) in CI; use build cache; split jobs. |
+| Background sync requires Java glue | A0/A5 spike JobScheduler/JobService via `android.libraries` + JNI; if blocked, ship v1 with foreground/manual sync and document; no local build workaround. |
+| Keystore JNI complexity | Isolate behind `SecretStore`; prototype in CI/emulator; fallback app-private encrypted storage with clear security note only if Keystore impossible. |
+| F-Droid offline reproducibility | Vendor crates, pin NSH/Rust/NDK, build recipe in CI; F-Droid is a later gate, not a v1 blocker. |
+| Feature parity creep | Phase A2–A4 enforce phone-first essentials; admin/MLS/passkeys may follow; desktop/server unaffected. |
+| CI-only workflow slows feedback | Cache Rust/Android/NSH, run quick `nsh check`/headless tests first, package artifact job parallel; workflow_dispatch for debug APK artifacts. |
 
-## 14. v1 acceptance and test plan
+## First implementation slice (when work starts)
 
-The first release is acceptable when:
-
-- A fresh install logs in with password + TOTP, creates a named app password,
-  and browses the account root.
-- Plaintext upload, download, mkdir, rename, move, delete, trash/restore, and
-  search work through the Kotlin API client.
-- A selected remote subfolder syncs to the app-private mirror on demand and
-  via `WorkManager`; conflicts keep the local copy and surface a notification.
-- An encrypted root syncs end-to-end, opens from the local mirror, and the
-  server stores only ciphertext; a locked keyring shows an unlock prompt, not
-  an endless retry.
-- Revoking the app password stops sync on the next run; sign-out removes
-  local credentials.
-- No token, app password, passphrase, device key, or plaintext file name
-  appears in logs or Android auto-backup.
-- The F-Droid recipe builds from a clean, network-isolated environment.
-
-Test layers:
-
-| Layer | What it covers |
-| --- | --- |
-| Rust `kolimi-ffi` tests | Enrollment, token/app-password sync, E2EE setup, `Locked`, MLS |
-| Kotlin JVM tests | API client, Keystore abstraction, sync scheduling, error mapping |
-| Compose UI tests | Login, browse, transfer, sync status, unlock prompt |
-| Emulator instrumentation | Keystore, `WorkManager`, notification permission, background sync |
-| Real device | Doze/battery, large-file transfer, TLS, file open/share |
-| F-Droid VM | Offline build, vendored crates, JNA packaging, reproducible APK |
-
-## 15. Decisions
-
-Confirmed 2026-10-14:
-
-1. **App id** — `xyz.yeleti.kolimi`.
-2. **minSdk / targetSdk** — minSdk **24**, targetSdk latest stable.
-3. **ABIs** — `arm64-v8a` + `x86_64` (`armeabi-v7a` only if ever needed).
-4. **UI HTTP** — native Kotlin/Ktor; the FFI stays focused on sync + crypto.
-5. **Local folder** — app-private directory; SAF deferred.
-6. **Passkeys in v1** — no (needs GMS).
-
-Revised 2026-11-16:
-
-7. **Auth model** — log in with password + TOTP, create a named **app
-   password**, store it in the Android Keystore, and use HTTP Basic for sync
-   and API calls. Do not use the expiring session token for background sync.
-8. **Encrypted roots** — sync-managed in v1. Browse/open/share from the local
-   mirror; direct encrypted streaming is v1.5.
-9. **Distribution** — F-Droid first. A Play Store listing is a separate
-   decision and would not change the F-Droid constraints.
-10. **TLS** — publicly trusted certificate in v1; custom CA/pinning is a
-    later explicit trust feature, never a silent bypass.
+1. Open `docs/plans/android.md` as approved plan; create `apps/kolimi-android`
+   skeleton and `.github/workflows/android-ci.yml` only.
+2. Run Phase A0 through GitHub Actions: confirm `nsh package --target android`
+   builds a Rust app APK on Ubuntu runner, emulator smoke launches it, and
+   Keystore/TLS spikes pass. No local SDK/NDK/build commands.
+3. Then extract `crates/kolimi-client` and wire desktop + Android to it before
+   building full Android screens.
