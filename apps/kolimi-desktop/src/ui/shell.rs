@@ -28,7 +28,7 @@ use crate::ui::kit::file::{
 use crate::ui::kit::overlay::{CommandAction, command_palette, matching_actions};
 use crate::ui::kit::prelude::*;
 use crate::ui::toast;
-use crate::ui::{accounts, admin, gallery};
+use crate::ui::{accounts, admin, gallery, spawn_detached};
 
 /// Main navigation sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -740,7 +740,7 @@ fn start_upload_transfer(id: u64) {
         entry.progress = 0.0;
         entry.detail = "Preparing…".to_string();
     });
-    spawn(async move {
+    spawn_detached(async move {
         enum UploadFailure {
             Cancelled,
             Message(String),
@@ -1032,7 +1032,7 @@ fn fetch_usage() {
     global::<UsageJob>().set(UsageJob(job));
     let server = current.server.clone();
     let username = current.username.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = async {
             let client = store::api_client_for(server, username).await?;
             client.usage().await.map_err(|error| error.to_string())
@@ -1541,7 +1541,7 @@ fn submit_prompt() {
         state.busy = true;
         state.error = None;
     });
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<(String, ActivityKind, String, String, bool), String> = async {
             let client = store::api_client_for(server.clone(), username.clone()).await?;
             match &action {
@@ -1633,7 +1633,7 @@ fn fetch_files() {
     let server = current.server.clone();
     let username = current.username.clone();
     let path = current.path.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = match store::api_client_for(server, username).await {
             Ok(client) => client
                 .browse(&path)
@@ -1714,7 +1714,7 @@ fn move_entry_to_trash(entry: BrowseEntry) {
         .cancel("cancel", "Cancel")
         .destructive("trash", "Move to trash")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if !answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("trash"))
@@ -1814,7 +1814,7 @@ fn start_download_transfer(id: u64) {
         entry.progress = 0.0;
         entry.detail = "Preparing…".to_string();
     });
-    spawn(async move {
+    spawn_detached(async move {
         enum DownloadFailure {
             Cancelled,
             Message(String),
@@ -2181,7 +2181,7 @@ fn bulk_trash_selected() {
         .cancel("cancel", "Cancel")
         .destructive("trash", "Move to trash")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if !answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("trash"))
@@ -2254,7 +2254,7 @@ fn move_dragged_entry(source: DragFile, folder: String, folder_encrypted: bool) 
     }
     let server = files.server.clone();
     let username = files.username.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<String, String> = async {
             let target_name = if folder_encrypted {
                 store::encrypt_name_batch(
@@ -3078,7 +3078,7 @@ fn start_preview_fetch(key: PreviewKey) {
         loading: true,
         outcome: None,
     });
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<PreviewOutcome, PreviewFailure> = async {
             if key.encrypted {
                 let (name, bytes) = store::decrypt_encrypted_file_bytes(
@@ -3471,7 +3471,7 @@ fn fetch_trash() {
     global::<TrashJob>().set(TrashJob(job));
     let server = current.server.clone();
     let username = current.username.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = match store::api_client_for(server, username).await {
             Ok(client) => client
                 .list_trash()
@@ -3531,7 +3531,7 @@ fn restore_trash_entry(id: i64, name: String, original_path: String, is_dir: boo
     state.update(|state| state.busy_id = Some(id));
     let server = current.server.clone();
     let username = current.username.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = async {
             let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
@@ -3574,7 +3574,7 @@ fn purge_trash_entry(id: i64, name: String, original_path: String, is_dir: bool)
         .cancel("cancel", "Cancel")
         .destructive("delete", "Delete forever")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if !answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("delete"))
@@ -3847,7 +3847,7 @@ fn fetch_shared() {
     global::<SharedJob>().set(SharedJob(job));
     let server = current.server.clone();
     let username = current.username.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = async {
             let client = store::api_client_for(server, username).await?;
             let owned = client
@@ -3977,7 +3977,7 @@ fn remove_received_share(share_id: i64, name: String) {
         .cancel("cancel", "Cancel")
         .destructive("remove", "Remove")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if !answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("remove"))
@@ -4026,7 +4026,7 @@ fn revoke_owned_share(share_id: i64, name: String, is_link: bool) {
         .cancel("cancel", "Cancel")
         .destructive("revoke", "Revoke")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if !answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("revoke"))
@@ -4065,7 +4065,7 @@ fn update_share_permission(share_id: i64, permission: String, name: String) {
     shared_ui().update(|state| state.busy = true);
     let shared = shared_ui().get_untracked();
     let next = permission.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = async {
             let client = store::api_client_for(shared.server, shared.username).await?;
             client
@@ -4106,7 +4106,7 @@ fn share_full_url(server: &str, share: &ShareEntry) -> Option<String> {
 }
 
 fn copy_text_to_clipboard(text: String, message: &'static str) {
-    spawn(async move {
+    spawn_detached(async move {
         match set_clipboard_text(text).await {
             ClipboardWrite::Failed => store::error("The system clipboard refused the text"),
             _ => store::okay(message),
@@ -4136,7 +4136,7 @@ fn copy_public_link(share_id: i64) {
         store::error("Encrypted folder links are not supported yet");
         return;
     }
-    spawn(async move {
+    spawn_detached(async move {
         match store::encrypted_link_fragment(shared.server, shared.username, share.path, share.name)
             .await
         {
@@ -4769,7 +4769,7 @@ fn submit_search() {
     });
     let server = current.server.clone();
     let username = current.username.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result = async {
             let client = store::api_client_for(server, username).await?;
             client
@@ -5355,7 +5355,7 @@ fn clear_recent_activity() {
         .cancel("cancel", "Cancel")
         .destructive("clear", "Clear")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("clear"))
@@ -5632,7 +5632,7 @@ fn upload_tray() -> AnyElement {
                                         let Some(path) = entry.get().path else {
                                             return;
                                         };
-                                        spawn(async move {
+                                        spawn_detached(async move {
                                             if let Err(error) = open_path(path).await {
                                                 store::error(format!(
                                                     "Could not open file: {error}"
@@ -5644,7 +5644,7 @@ fn upload_tray() -> AnyElement {
                                         let Some(path) = entry.get().path else {
                                             return;
                                         };
-                                        spawn(async move {
+                                        spawn_detached(async move {
                                             if let Err(error) = reveal_path(path).await {
                                                 store::error(format!(
                                                     "Could not show the file: {error}"
@@ -5869,7 +5869,7 @@ fn submit_share_dialog() {
     let server = state.server.clone();
     let username = state.username.clone();
     let is_link = kind == "link";
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<ShareEntry, String> = async {
             let mut fragment: Option<String> = None;
             if share_encrypted && kind_for_keys != "link" {
@@ -6618,7 +6618,7 @@ fn submit_link_settings() {
         dialog.busy = true;
         dialog.error = None;
     });
-    spawn(async move {
+    spawn_detached(async move {
         let result = async {
             let client = store::api_client_for(server.clone(), username.clone()).await?;
             client
@@ -6898,7 +6898,7 @@ fn fetch_versions() {
     let server = current.server.clone();
     let username = current.username.clone();
     let path = current.path.clone();
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<Vec<VersionEntry>, String> = async {
             let client = store::api_client_for(server, username).await?;
             client
@@ -6950,7 +6950,7 @@ fn restore_version_entry(version_id: i64) {
         .cancel("cancel", "Cancel")
         .action("restore", "Restore")
         .show();
-    spawn(async move {
+    spawn_detached(async move {
         if !answer
             .await
             .is_ok_and(|answer| answer.action.as_deref() == Some("restore"))
@@ -7260,7 +7260,7 @@ fn fetch_destination_entries() {
         .filter(|source| source.is_dir)
         .map(|source| source.path.clone())
         .collect();
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<(Vec<BrowseEntry>, bool), String> = async {
             let client = store::api_client_for(server, username).await?;
             let response = client
@@ -7367,7 +7367,7 @@ fn submit_destination_picker() {
         picker.busy = true;
         picker.error = None;
     });
-    spawn(async move {
+    spawn_detached(async move {
         let result: Result<(), (usize, String)> = async {
             let encoded_names = if target_encrypted {
                 store::encrypt_name_batch(
@@ -7824,7 +7824,7 @@ fn palette_actions() -> Vec<CommandAction> {
 }
 
 fn choose_files() {
-    spawn(async move {
+    spawn_detached(async move {
         match file_dialog().open_files().await {
             Ok(paths) if !paths.is_empty() => {
                 let count = paths.len();

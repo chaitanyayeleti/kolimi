@@ -30,6 +30,7 @@ follow [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 - AUR `kolimi-desktop` builds no longer enable NSH's fat-LTO/one-codegen-unit runner profile, which could consume >12 GiB in one `rustc` process and OOM-kill the host. The PKGBUILD now builds with `CARGO_BUILD_JOBS=1`, `CARGO_PROFILE_RUNNER_LTO=off`, and 16 codegen units.
+- Folder navigation and other desktop actions no longer stall when the UI re-renders: async work started from file rows and Accounts & Sync controls now uses detached app-owned tasks, so opening `Images`, `Videos`, `Vault` and navigating folders loads the selected directory instead of staying on the previous listing.
 
 ## [0.8.2] - 2026-12-29
 

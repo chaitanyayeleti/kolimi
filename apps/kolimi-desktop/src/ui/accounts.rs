@@ -10,6 +10,7 @@ use crate::auth;
 use crate::config::{self, Account, SyncPair, SyncStatus, account_key, relative_time};
 use crate::store::{self, EnrollmentView, RecipientView};
 use crate::ui::kit::prelude::*;
+use crate::ui::spawn_detached;
 use crate::ui::toast;
 
 /// The Accounts & Sync window content.
@@ -624,7 +625,7 @@ fn account_card(account: ReadSignal<Account>) -> AnyElement {
                 button("Sign out", ButtonKind::Ghost, false, move || {
                     let server = server.clone();
                     let username = username.clone();
-                    spawn(async move {
+                    spawn_detached(async move {
                         store::sign_out(server.clone(), username.clone()).await;
                         store::okay(format!("Signed out of {username}"));
                     });
@@ -642,7 +643,7 @@ fn account_card(account: ReadSignal<Account>) -> AnyElement {
                     .cancel("cancel", "Cancel")
                     .destructive("remove", "Remove")
                     .show();
-                spawn(async move {
+                spawn_detached(async move {
                     if answer
                         .await
                         .is_ok_and(|answer| answer.action.as_deref() == Some("remove"))
@@ -692,7 +693,7 @@ fn signed_out_section(server: String, username: String) -> AnyElement {
         busy.set(true);
         let server = submit_server.clone();
         let username = submit_username.clone();
-        spawn(async move {
+        spawn_detached(async move {
             let result = store::sign_in(server, username.clone(), pass, Some(code_value)).await;
             busy.set(false);
             match result {
@@ -999,7 +1000,7 @@ fn pair_row(
                                     "user"
                                 };
                                 let write = share_write.get_untracked();
-                                spawn(async move {
+                                spawn_detached(async move {
                                     match store::share_mls(
                                         server,
                                         username,
@@ -1040,7 +1041,7 @@ fn pair_row(
                                 } else {
                                     "user"
                                 };
-                                spawn(async move {
+                                spawn_detached(async move {
                                     match store::unshare_mls(
                                         server,
                                         username,
@@ -1073,7 +1074,7 @@ fn pair_row(
                                 let username = share_username.clone();
                                 let dir = pair.get_untracked().local_dir;
                                 let path = share_path.get_untracked();
-                                spawn(async move {
+                                spawn_detached(async move {
                                     match store::mls_status(server, username, dir, path.clone())
                                         .await
                                     {
@@ -1106,7 +1107,7 @@ fn pair_row(
                                 let server = share_server.clone();
                                 let username = share_username.clone();
                                 let dir = pair.get_untracked().local_dir;
-                                spawn(async move {
+                                spawn_detached(async move {
                                     match store::migrate_mls(server, username, dir).await {
                                         Ok(migrated) => {
                                             let message = if migrated.is_empty() {
@@ -1322,7 +1323,7 @@ fn e2ee_section(
                                 busy.set(true);
                                 let server = setup_server.clone();
                                 let username = setup_username.clone();
-                                spawn(async move {
+                                spawn_detached(async move {
                                     let result =
                                         store::setup_e2ee(server, username, pass.clone()).await;
                                     busy.set(false);
@@ -1368,7 +1369,7 @@ fn e2ee_section(
                                 busy.set(true);
                                 let server = unlock_server.clone();
                                 let username = unlock_username.clone();
-                                spawn(async move {
+                                spawn_detached(async move {
                                     let result = store::set_e2ee_passphrase(
                                         server,
                                         username,
@@ -1451,7 +1452,7 @@ fn e2ee_section(
                                 busy.set(true);
                                 let server = forget_server.clone();
                                 let username = forget_username.clone();
-                                spawn(async move {
+                                spawn_detached(async move {
                                     let result = store::set_e2ee_passphrase(
                                         server,
                                         username,
@@ -1494,7 +1495,7 @@ fn spawn_refresh_devices(
     pending: Signal<Option<Vec<EnrollmentView>>>,
     pins: Signal<Option<Vec<RecipientView>>>,
 ) {
-    spawn(async move {
+    spawn_detached(async move {
         let list = store::list_enrollments(server.clone(), username.clone())
             .await
             .unwrap_or_default();
@@ -1565,7 +1566,7 @@ fn devices_section(
                         store::error("Enter a device name");
                         return;
                     }
-                    spawn(async move {
+                    spawn_detached(async move {
                         match store::enroll_device(server, username, name).await {
                             Ok(view) => enroll_out.set(Some(view)),
                             Err(err) => store::error(err),
@@ -1636,7 +1637,7 @@ fn devices_section(
                         button("Finish (wait for approval)", ButtonKind::Ghost, false, move || {
                             let server = finish_server.clone();
                             let username = finish_username.clone();
-                            spawn(async move {
+                            spawn_detached(async move {
                                 match store::finish_enrollment(server, username).await {
                                     Ok(_) => {
                                         enroll_out.set(None);
@@ -1774,7 +1775,7 @@ fn pending_row(
                     let username = username.clone();
                     let id = enrollment.get_untracked().id;
                     let code = code.get_untracked();
-                    spawn(async move {
+                    spawn_detached(async move {
                         match store::approve_device(server, username, id, code).await {
                             Ok(name) => {
                                 reload.update(|n| *n += 1);
@@ -1816,7 +1817,7 @@ fn pair_card() -> impl IntoElement {
         error.set(None);
         busy.set(true);
         status.set("Starting browser pairing…".to_string());
-        spawn(async move {
+        spawn_detached(async move {
             match auth::start_pairing(&normalized, &username_value, &device_value).await {
                 Ok(started) => {
                     busy.set(false);
@@ -1836,7 +1837,7 @@ fn pair_card() -> impl IntoElement {
                     let poll_server = normalized.clone();
                     let device_code = started.device_code.clone();
                     let polls = (started.expires_in_secs / 2).max(15);
-                    spawn(async move {
+                    spawn_detached(async move {
                         for _ in 0..polls {
                             timer(Duration::from_secs(2)).await;
                             if pair_job.get_untracked() != job || pairing.get_untracked().is_none()
@@ -2052,7 +2053,7 @@ fn invite_card() -> impl IntoElement {
         busy.set(true);
         error.set(None);
         accepted.set(None);
-        spawn(async move {
+        spawn_detached(async move {
             match auth::accept_invite(&server_value, &invite_value, &password_value).await {
                 Ok(result) => {
                     busy.set(false);
@@ -2145,7 +2146,7 @@ fn add_account_card() -> impl IntoElement {
             }
             busy.set(true);
             store::toast("Signing in…", false);
-            spawn(async move {
+            spawn_detached(async move {
                 let result = store::sign_in(
                     server_value,
                     username_value.clone(),
