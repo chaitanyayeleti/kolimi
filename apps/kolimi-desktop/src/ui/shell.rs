@@ -365,6 +365,7 @@ struct DestinationPickerState {
     operation: MoveCopyOp,
     sources: Vec<DestinationSource>,
     current_path: String,
+    encrypted: bool,
     loading: bool,
     busy: bool,
     error: Option<String>,
@@ -3883,15 +3884,28 @@ fn copy_public_link(share_id: i64) {
     else {
         return;
     };
-    if share.encrypted {
-        store::error("Encrypted links need the E2EE unlock flow before copying a working URL");
-        return;
-    }
     let Some(full) = share_full_url(&shared.server, &share) else {
         store::error("This link has no URL");
         return;
     };
-    copy_text_to_clipboard(full, "Link copied to clipboard");
+    if !share.encrypted {
+        copy_text_to_clipboard(full, "Link copied to clipboard");
+        return;
+    }
+    if share.is_dir {
+        store::error("Encrypted folder links are not supported yet");
+        return;
+    }
+    spawn(async move {
+        match store::encrypted_link_fragment(shared.server, shared.username, share.path, share.name)
+            .await
+        {
+            Ok(fragment) => {
+                copy_text_to_clipboard(format!("{full}{fragment}"), "Link copied to clipboard")
+            }
+            Err(error) => store::error(format!("Could not build encrypted link: {error}")),
+        }
+    });
 }
 
 fn received_mount_row(entry: ReadSignal<ReceivedMount>) -> AnyElement {
@@ -4154,7 +4168,7 @@ fn link_share_row(entry: ReadSignal<ShareEntry>) -> AnyElement {
                         )
                         .when(encrypted, |v| {
                             v.child(
-                                text("Encrypted links need the E2EE unlock flow before their URL can be rebuilt.")
+                                text("Encrypted link key fragments are rebuilt locally when you copy the link.")
                                     .text_size(px(type_size::MICRO))
                                     .text_color(FAINT),
                             )
@@ -5492,22 +5506,16 @@ fn close_share_dialog() {
 }
 
 fn open_share_dialog(entry: &BrowseEntry) {
-    if entry.encrypted
-        || files_ui().with(|files| {
-            files
-                .response
-                .as_ref()
-                .is_some_and(|response| response.encrypted)
-        })
-    {
-        store::error("Encrypted sharing needs the E2EE unlock flow first");
-        return;
-    }
     let files = files_ui().get_untracked();
     if files.server.is_empty() || files.username.is_empty() {
         store::error("Sign in to an account before sharing");
         return;
     }
+    let encrypted = entry.encrypted
+        || files
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted);
     share_dialog().set(ShareDialogState {
         open: true,
         server: files.server,
@@ -5515,7 +5523,7 @@ fn open_share_dialog(entry: &BrowseEntry) {
         path: entry.path.clone(),
         name: entry.name.clone(),
         is_dir: entry.is_dir(),
-        encrypted: false,
+        encrypted,
         kind: "link".to_string(),
         recipient: String::new(),
         permission: "read".to_string(),
@@ -5540,12 +5548,6 @@ fn share_expiry_seconds(expiry: &str) -> i64 {
 fn submit_share_dialog() {
     let state = share_dialog().get_untracked();
     if !state.open || state.busy || state.result.is_some() {
-        return;
-    }
-    if state.encrypted {
-        share_dialog().update(|dialog| {
-            dialog.error = Some("Encrypted sharing needs the E2EE unlock flow first".to_string())
-        });
         return;
     }
     let kind = state.kind.clone();
@@ -5574,6 +5576,12 @@ fn submit_share_dialog() {
             return;
         }
     }
+    if kind == "link" && state.encrypted && state.is_dir {
+        share_dialog().update(|dialog| {
+            dialog.error = Some("Encrypted folder public links are not supported yet".to_string())
+        });
+        return;
+    }
     let password = if kind == "link" {
         if state.password_protect {
             if state.password.trim().is_empty() {
@@ -5595,6 +5603,11 @@ fn submit_share_dialog() {
     } else {
         format!("with {}", recipient.trim())
     };
+    let recipient_for_keys = if kind == "link" {
+        String::new()
+    } else {
+        recipient.clone()
+    };
     let request = api::NewShare {
         path: state.path.clone(),
         kind: kind.clone(),
@@ -5607,6 +5620,8 @@ fn submit_share_dialog() {
         password,
         expires_in_secs: (kind == "link").then(|| share_expiry_seconds(&state.expiry)),
     };
+    let share_encrypted = state.encrypted;
+    let kind_for_keys = kind.clone();
     share_dialog().update(|dialog| {
         dialog.busy = true;
         dialog.error = None;
@@ -5615,12 +5630,46 @@ fn submit_share_dialog() {
     let username = state.username.clone();
     let is_link = kind == "link";
     spawn(async move {
-        let result = async {
+        let result: Result<ShareEntry, String> = async {
+            let mut fragment: Option<String> = None;
+            if share_encrypted && kind_for_keys != "link" {
+                store::prepare_encrypted_share(
+                    server.clone(),
+                    username.clone(),
+                    share_path.clone(),
+                    share_is_dir,
+                    kind_for_keys.clone(),
+                    recipient_for_keys,
+                )
+                .await?;
+            } else if share_encrypted && kind_for_keys == "link" {
+                if share_is_dir {
+                    return Err("Encrypted folder public links are not supported yet".to_string());
+                }
+                fragment = Some(
+                    store::encrypted_link_fragment(
+                        server.clone(),
+                        username.clone(),
+                        share_path.clone(),
+                        share_name.clone(),
+                    )
+                    .await?,
+                );
+            }
             let client = store::api_client_for(server.clone(), username.clone()).await?;
-            client
+            let mut share = client
                 .create_share(&request)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if let Some(fragment) = fragment {
+                let base = share
+                    .url
+                    .clone()
+                    .or_else(|| share.token.as_ref().map(|token| format!("/s/{token}")))
+                    .unwrap_or_default();
+                share.url = Some(format!("{base}{fragment}"));
+            }
+            Ok(share)
         }
         .await;
         match result {
@@ -6921,15 +6970,6 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
         store::error("Sign in to an account first");
         return;
     }
-    if operation == MoveCopyOp::Copy
-        && files
-            .response
-            .as_ref()
-            .is_some_and(|response| response.encrypted)
-    {
-        store::error("Copies into encrypted folders are not supported yet");
-        return;
-    }
     let start = if files.path.is_empty() {
         "/".to_string()
     } else {
@@ -6942,6 +6982,7 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
         operation,
         sources,
         current_path: start,
+        encrypted: false,
         loading: true,
         busy: false,
         error: None,
@@ -6951,10 +6992,6 @@ fn open_destination_picker_for(sources: Vec<DestinationSource>, operation: MoveC
 }
 
 fn open_destination_picker(entry: &BrowseEntry, operation: MoveCopyOp) {
-    if operation == MoveCopyOp::Copy && entry.encrypted {
-        store::error("Encrypted items cannot be copied yet; download and upload instead");
-        return;
-    }
     open_destination_picker_for(
         vec![DestinationSource {
             path: entry.path.clone(),
@@ -6984,18 +7021,22 @@ fn fetch_destination_entries() {
         .map(|source| source.path.clone())
         .collect();
     spawn(async move {
-        let result: Result<Vec<BrowseEntry>, String> = async {
+        let result: Result<(Vec<BrowseEntry>, bool), String> = async {
             let client = store::api_client_for(server, username).await?;
             let response = client
                 .browse(&path)
                 .await
                 .map_err(|error| error.to_string())?;
-            Ok(response
-                .entries
-                .into_iter()
-                .filter(|entry| entry.is_dir())
-                .filter(|entry| !excluded.contains(&entry.path))
-                .collect())
+            let encrypted = response.encrypted;
+            Ok((
+                response
+                    .entries
+                    .into_iter()
+                    .filter(|entry| entry.is_dir())
+                    .filter(|entry| !excluded.contains(&entry.path))
+                    .collect(),
+                encrypted,
+            ))
         }
         .await;
         if global::<DestinationJob>().get_untracked().0 != job {
@@ -7007,7 +7048,8 @@ fn fetch_destination_entries() {
         }
         next.loading = false;
         match result {
-            Ok(entries) => {
+            Ok((entries, encrypted)) => {
+                next.encrypted = encrypted;
                 next.entries = Some(entries);
                 next.error = None;
             }
@@ -7061,18 +7103,54 @@ fn submit_destination_picker() {
     let folder = snapshot.current_path.clone();
     let server = snapshot.server.clone();
     let username = snapshot.username.clone();
+    let target_encrypted = snapshot.encrypted;
+    if target_encrypted && sources.iter().any(|source| !source.encrypted) {
+        destination_picker().update(|picker| {
+            picker.error = Some(
+                "Only encrypted items can move into an encrypted folder. Upload plaintext files to encrypt them."
+                    .to_string(),
+            );
+        });
+        return;
+    }
+    if operation == MoveCopyOp::Move
+        && !target_encrypted
+        && sources.iter().any(|source| source.encrypted)
+    {
+        destination_picker().update(|picker| {
+            picker.error =
+                Some("Encrypted items can only move between encrypted folders".to_string());
+        });
+        return;
+    }
     destination_picker().update(|picker| {
         picker.busy = true;
         picker.error = None;
     });
     spawn(async move {
         let result: Result<(), (usize, String)> = async {
+            let encoded_names = if target_encrypted {
+                store::encrypt_name_batch(
+                    server.clone(),
+                    username.clone(),
+                    folder.clone(),
+                    sources.iter().map(|source| source.name.clone()).collect(),
+                )
+                .await
+                .map_err(|error| (0, error))?
+            } else {
+                Vec::new()
+            };
             let client = store::api_client_for(server.clone(), username.clone())
                 .await
                 .map_err(|error| (0, error))?;
             let mut completed = 0_usize;
-            for source in &sources {
-                let target = api::join_remote_path(&folder, &source.name);
+            for (index, source) in sources.iter().enumerate() {
+                let target_name = encoded_names
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| source.name.clone());
+                let target = api::join_remote_path(&folder, &target_name);
                 let outcome = match operation {
                     MoveCopyOp::Move => client.move_node(&source.path, &target).await,
                     MoveCopyOp::Copy => client.copy_node(&source.path, &target).await,

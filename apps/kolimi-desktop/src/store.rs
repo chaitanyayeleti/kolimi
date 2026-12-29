@@ -935,6 +935,265 @@ pub async fn api_client_for(server: String, username: String) -> Result<ApiClien
     .map_err(|error| format!("account credentials task failed: {error}"))?
 }
 
+fn query_path(path: &str, recipient: Option<&str>) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("path", path);
+    if let Some(recipient) = recipient {
+        query.append_pair("recipient", recipient);
+    }
+    query.finish()
+}
+
+async fn recipient_public_key(client: &ApiClient, username: &str) -> Result<[u8; 32], String> {
+    let encoded: String = url::form_urlencoded::byte_serialize(username.as_bytes()).collect();
+    let encoded = encoded.replace('+', "%20");
+    let value: serde_json::Value = client
+        .get_json(&format!("/api/e2ee/identity/{encoded}"))
+        .await
+        .map_err(|_| format!("{username} has not set up encryption yet"))?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(value["public_key"].as_str().unwrap_or_default())
+        .map_err(|_| format!("malformed public key for {username}"))?;
+    raw.try_into()
+        .map_err(|_| format!("malformed public key for {username}"))
+}
+
+#[derive(serde::Serialize)]
+struct ShareNamePayload {
+    v: u8,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+}
+
+async fn prepare_encrypted_for_recipient(
+    client: &ApiClient,
+    master: &kolimi_crypto::MasterKey,
+    path: &str,
+    is_dir: bool,
+    recipient: &str,
+) -> Result<usize, String> {
+    let public = recipient_public_key(client, recipient).await?;
+    let plaintext = kolimi_crypto::decode_name_path(master, path);
+    let name = plaintext
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("shared")
+        .to_string();
+    let key = if is_dir {
+        Some(
+            base64::engine::general_purpose::STANDARD.encode(
+                kolimi_crypto::name_key_for_path(master, &plaintext)
+                    .map_err(|_| "could not derive folder name key".to_string())?
+                    .to_bytes(),
+            ),
+        )
+    } else {
+        None
+    };
+    let payload = serde_json::to_vec(&ShareNamePayload { v: 1, name, key })
+        .map_err(|_| "could not encode share name".to_string())?;
+    let wrapped_name = kolimi_crypto::wrap_share_metadata_for(&public, &payload)
+        .map_err(|_| format!("could not wrap share name for {recipient}"))?;
+    client
+        .put_bytes(
+            &format!("/api/e2ee/share-name?{}", query_path(path, Some(recipient))),
+            &wrapped_name,
+        )
+        .await
+        .map_err(|error| format!("could not store share name for {recipient}: {error}"))?;
+
+    let mut files: Vec<String> = Vec::new();
+    if is_dir {
+        let mut stack = vec![path.to_string()];
+        while let Some(current) = stack.pop() {
+            let listing = client
+                .browse(&current)
+                .await
+                .map_err(|error| format!("could not list encrypted folder: {error}"))?;
+            for entry in listing.entries {
+                if entry.is_dir() {
+                    stack.push(entry.path);
+                } else if entry.encrypted {
+                    files.push(entry.path);
+                }
+            }
+        }
+    } else {
+        files.push(path.to_string());
+    }
+    let mut wrapped_count = 0_usize;
+    for file in files {
+        let key: serde_json::Value = client
+            .get_json(&format!("/api/files/key?{}", query_path(&file, None)))
+            .await
+            .map_err(|error| format!("could not load file key: {error}"))?;
+        let wrapped = base64::engine::general_purpose::STANDARD
+            .decode(key["wrapped_key"].as_str().unwrap_or_default())
+            .map_err(|_| "malformed wrapped file key".to_string())?;
+        let file_key = master
+            .unwrap_file_key(&wrapped)
+            .map_err(|_| "could not unwrap file key".to_string())?;
+        let ephemeral = kolimi_crypto::Identity::generate()
+            .map_err(|_| "could not generate wrapping key".to_string())?;
+        let wrapped_key = ephemeral
+            .wrap_file_key_for(&public, &file_key)
+            .map_err(|_| format!("could not wrap file key for {recipient}"))?;
+        client
+            .put_bytes(
+                &format!("/api/e2ee/share-key?{}", query_path(&file, Some(recipient))),
+                &wrapped_key,
+            )
+            .await
+            .map_err(|error| format!("could not store file key for {recipient}: {error}"))?;
+        wrapped_count += 1;
+    }
+    Ok(wrapped_count)
+}
+
+/// Encodes one or more plaintext names for a destination encrypted folder.
+pub async fn encrypt_name_batch(
+    server: String,
+    username: String,
+    folder_stored_path: String,
+    names: Vec<String>,
+) -> Result<Vec<String>, String> {
+    background(async move {
+        let key = account_key(&server, &username);
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "Sign in to move encrypted files".to_string())?;
+        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
+            "Encrypted folders need E2EE unlocked in Accounts & Sync first".to_string()
+        })?;
+        let client = ApiClient::new(&server, &username, secrets.sync_password())
+            .map_err(|error| format!("account credentials task failed: {error}"))?;
+        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let plaintext_folder = kolimi_crypto::decode_name_path(&master, &folder_stored_path);
+        let name_key = kolimi_crypto::name_key_for_path(&master, &plaintext_folder)
+            .map_err(|_| "could not derive folder name key".to_string())?;
+        names
+            .into_iter()
+            .map(|name| {
+                name_key
+                    .encode(&name)
+                    .map_err(|_| "could not encrypt the file name".to_string())
+            })
+            .collect()
+    })
+    .await
+    .map_err(|error| format!("encrypt name task failed: {error}"))?
+}
+
+/// Wraps encrypted share metadata and file keys for a user or every member
+/// of a group before the share row is created.
+pub async fn prepare_encrypted_share(
+    server: String,
+    username: String,
+    path: String,
+    is_dir: bool,
+    kind: String,
+    recipient: String,
+) -> Result<usize, String> {
+    background(async move {
+        let key = account_key(&server, &username);
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "Sign in to share files for this account".to_string())?;
+        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
+            "Encrypted sharing needs E2EE unlocked in Accounts & Sync first".to_string()
+        })?;
+        let client = ApiClient::new(&server, &username, secrets.sync_password())
+            .map_err(|error| format!("account credentials task failed: {error}"))?;
+        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let recipients: Vec<String> = if kind == "group" {
+            let encoded: String =
+                url::form_urlencoded::byte_serialize(recipient.as_bytes()).collect();
+            let encoded = encoded.replace('+', "%20");
+            let value: serde_json::Value = client
+                .get_json(&format!("/api/groups/{encoded}/members"))
+                .await
+                .map_err(|error| format!("could not load group members: {error}"))?;
+            value["members"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|member| member.as_str().map(str::to_string))
+                .filter(|member| member != &username)
+                .collect()
+        } else {
+            vec![recipient]
+        };
+        if recipients.is_empty() {
+            return Err("The group has no other members to share with".to_string());
+        }
+        let mut total = 0_usize;
+        for recipient in recipients {
+            total += prepare_encrypted_for_recipient(&client, &master, &path, is_dir, &recipient)
+                .await?;
+        }
+        Ok(total)
+    })
+    .await
+    .map_err(|error| format!("encrypted share task failed: {error}"))?
+}
+
+/// Builds the `#k=…&l=…&n=…` fragment for an encrypted file link.
+pub async fn encrypted_link_fragment(
+    server: String,
+    username: String,
+    path: String,
+    name: String,
+) -> Result<String, String> {
+    background(async move {
+        let key = account_key(&server, &username);
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "Sign in to share files for this account".to_string())?;
+        let passphrase = secrets.e2ee_passphrase.clone().ok_or_else(|| {
+            "Encrypted links need E2EE unlocked in Accounts & Sync first".to_string()
+        })?;
+        let client = ApiClient::new(&server, &username, secrets.sync_password())
+            .map_err(|error| format!("account credentials task failed: {error}"))?;
+        let master = unlock_e2ee_master(&client, &passphrase).await?;
+        let key_response: serde_json::Value = client
+            .get_json(&format!("/api/files/key?{}", query_path(&path, None)))
+            .await
+            .map_err(|error| format!("could not load file key: {error}"))?;
+        let wrapped = base64::engine::general_purpose::STANDARD
+            .decode(key_response["wrapped_key"].as_str().unwrap_or_default())
+            .map_err(|_| "malformed wrapped file key".to_string())?;
+        let file_key = master
+            .unwrap_file_key(&wrapped)
+            .map_err(|_| "could not unwrap file key".to_string())?;
+        let manifest: serde_json::Value = client
+            .get_json(&format!("/api/files/manifest?{}", query_path(&path, None)))
+            .await
+            .map_err(|error| format!("could not load file manifest: {error}"))?;
+        let lengths: Vec<String> = manifest["chunks"]
+            .as_array()
+            .map(|chunks| {
+                chunks
+                    .iter()
+                    .map(|chunk| chunk["len"].as_u64().unwrap_or(0).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let encoded_key =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(file_key.as_bytes());
+        let encoded_name: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let encoded_name = encoded_name.replace('+', "%20");
+        Ok(format!(
+            "#k={encoded_key}&l={}&n={encoded_name}",
+            lengths.join(",")
+        ))
+    })
+    .await
+    .map_err(|error| format!("encrypted link task failed: {error}"))?
+}
+
 /// Downloads and decrypts an own encrypted file to `destination` using the
 /// unlocked E2EE passphrase from the keychain. Writes only plaintext to the
 /// caller-provided private temp path; returns the decoded display file name.
