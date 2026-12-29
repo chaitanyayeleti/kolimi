@@ -270,10 +270,14 @@ is removed in Phase 1. Do not reintroduce a WebView or JS bridge.
 - **Screen tests (`nsh test`):** navigation, selection, context menus,
   command palette, forms, validation, toasts, upload tray, settings/admin
   tabs; local stub HTTP listener for deterministic API responses.
-- **Live E2E:** extend `tests/live.rs` to run the native flow against a
-  throwaway local `kolimi-server`: onboarding/login, folder list, create,
-  upload, download, search, rename/move, version, trash/restore, share,
-  E2EE/MLS unlock, cleanup.
+- **Live E2E:** `tests/live.rs` (run by `scripts/desktop-live.sh` and the
+  `desktop-live` CI job) drives the native flow against a throwaway local
+  `kolimi-server`: onboarding/login, sync, chunked upload/download,
+  create/rename/move/copy, trash/restore, versions, quota/usage, encrypted
+  upload/preview/download/move/link/share, user/group/link shares and
+  revocation, received-share browsing, browser-assisted pairing, admin
+  users/invites/groups/quota/audit with re-auth, profile/sessions/app
+  passwords/TOTP/password change, recent activity, and cleanup.
 - **Visual checks:** Linux Xvfb screenshots for main light/dark layouts,
   narrow/wide windows, dialogs and file states; review spacing/hierarchy/
   contrast before each phase exit.
