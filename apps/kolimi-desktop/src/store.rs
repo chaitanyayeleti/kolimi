@@ -1817,6 +1817,57 @@ pub async fn sign_in(
     }
 }
 
+/// Completes browser-assisted device pairing by storing the app password
+/// issued by the browser session and adding the account to settings.
+pub async fn complete_pairing(
+    server: String,
+    username: String,
+    token: String,
+) -> Result<(), String> {
+    let server = config::validate_server_url(&server)?
+        .as_str()
+        .trim_end_matches('/')
+        .to_string();
+    if username.trim().is_empty() {
+        return Err("paired account has no username".to_string());
+    }
+    if !auth::validate_basic_login(&server, &username, &token).await? {
+        return Err("The paired app password was not accepted by the server".to_string());
+    }
+    let key = account_key(&server, &username);
+    let previous = secrets::keyring_get(&key);
+    let e2ee_passphrase = previous.and_then(|secrets| secrets.e2ee_passphrase);
+    secrets::store_secrets(
+        &key,
+        &Secrets {
+            password: String::new(),
+            e2ee_passphrase,
+            app_password: Some(token),
+        },
+    );
+    mutate_settings(|settings| {
+        if !settings
+            .accounts
+            .iter()
+            .any(|account| account.server == server && account.username == username)
+        {
+            settings.accounts.push(Account {
+                server: server.clone(),
+                username: username.clone(),
+                pairs: Vec::new(),
+                auto_approve_devices: true,
+            });
+        }
+        Ok(())
+    })?;
+    if main_server().get_untracked().is_empty() {
+        main_server().set(server.clone());
+    }
+    refresh_account_meta();
+    run_sync();
+    Ok(())
+}
+
 /// Forgets an account's password (keeps its configuration and E2EE passphrase).
 pub async fn sign_out(server: String, username: String) {
     let server_clone = server.clone();

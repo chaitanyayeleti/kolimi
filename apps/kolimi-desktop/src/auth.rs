@@ -158,6 +158,104 @@ pub async fn create_app_password(
     Ok(token.to_string())
 }
 
+/// A pairing request started by a native client for browser approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub expires_in_secs: u64,
+}
+
+/// Poll outcome for a browser-assisted pairing request.
+pub enum PairPoll {
+    Pending,
+    Approved { token: String, username: String },
+    Expired,
+}
+
+/// Starts a short-lived browser-assisted pairing request.
+pub async fn start_pairing(
+    server: &str,
+    username: &str,
+    device_name: &str,
+) -> Result<PairStart, String> {
+    let url = format!("{}/api/pair/start", server.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({
+            "username": username,
+            "device_name": device_name,
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach server: {error}"))?;
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    if !(200..300).contains(&status) {
+        return Err(body["error"]
+            .as_str()
+            .unwrap_or("could not start browser pairing")
+            .to_string());
+    }
+    Ok(PairStart {
+        device_code: body["device_code"]
+            .as_str()
+            .ok_or_else(|| "server returned no device code".to_string())?
+            .to_string(),
+        user_code: body["user_code"]
+            .as_str()
+            .ok_or_else(|| "server returned no user code".to_string())?
+            .to_string(),
+        verification_uri: body["verification_uri"]
+            .as_str()
+            .unwrap_or("/pair")
+            .to_string(),
+        expires_in_secs: body["expires_in_secs"].as_u64().unwrap_or(300),
+    })
+}
+
+/// Polls a pairing request once.
+pub async fn poll_pairing(server: &str, device_code: &str) -> Result<PairPoll, String> {
+    let url = format!("{}/api/pair/poll", server.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent())
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .post(&url)
+        .json(&serde_json::json!({ "device_code": device_code }))
+        .send()
+        .await
+        .map_err(|error| format!("cannot reach server: {error}"))?;
+    let status = response.status().as_u16();
+    let body: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    match status {
+        200 if body["status"].as_str() == Some("approved") => {
+            let token = body["token"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "server returned no device token".to_string())?;
+            let username = body["username"].as_str().unwrap_or_default().to_string();
+            Ok(PairPoll::Approved {
+                token: token.to_string(),
+                username,
+            })
+        }
+        200 => Ok(PairPoll::Pending),
+        410 => Ok(PairPoll::Expired),
+        429 => Err("too many pairing attempts — wait a minute and try again".to_string()),
+        other => Err(body["error"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("server returned HTTP {other}"))),
+    }
+}
+
 /// Result of accepting a one-time invite link.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedInvite {

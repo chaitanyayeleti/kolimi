@@ -390,6 +390,40 @@ struct FilesSelecting(bool);
 struct FilesChecked(HashSet<String>);
 
 #[derive(Clone, Default, PartialEq)]
+struct FileContextMenu {
+    open: bool,
+    x: f32,
+    y: f32,
+    entry: Option<BrowseEntry>,
+}
+
+#[derive(Clone)]
+struct DragFile {
+    path: String,
+    name: String,
+    is_dir: bool,
+    encrypted: bool,
+}
+
+fn file_context_menu() -> Signal<FileContextMenu> {
+    global::<FileContextMenu>()
+}
+
+fn close_file_context_menu() {
+    file_context_menu().update(|menu| menu.open = false);
+}
+
+fn open_file_context_menu(entry: BrowseEntry, x: f32, y: f32) {
+    files_ui().update(|state| state.selected = Some(entry.path.clone()));
+    file_context_menu().set(FileContextMenu {
+        open: true,
+        x,
+        y,
+        entry: Some(entry),
+    });
+}
+
+#[derive(Clone, Default, PartialEq)]
 struct ShareDialogState {
     open: bool,
     server: String,
@@ -831,6 +865,8 @@ pub fn install_shortcuts() {
             close_versions_dialog();
         } else if destination_picker_is_open() {
             close_destination_picker();
+        } else if file_context_menu().get_untracked().open {
+            close_file_context_menu();
         }
     });
     let down = on_key_with_handle(
@@ -865,7 +901,12 @@ pub fn install_shortcuts() {
     effect(move || {
         let palette_open = palette_is_open();
         let pass_through = !palette_open;
-        escape.set_pass_through(!(palette_open || prompt_is_open() || admin::prompt_is_open()));
+        escape.set_pass_through(
+            !(palette_open
+                || prompt_is_open()
+                || admin::prompt_is_open()
+                || file_context_menu().get_untracked().open),
+        );
         down.set_pass_through(pass_through);
         up.set_pass_through(pass_through);
         enter.set_pass_through(pass_through);
@@ -938,6 +979,10 @@ pub fn screen() -> impl IntoElement {
         .child(when(link_dialog_is_open, link_dialog_overlay))
         .child(when(versions_dialog_is_open, versions_dialog_overlay))
         .child(when(destination_picker_is_open, destination_picker_overlay))
+        .child(when(
+            move || file_context_menu().get().open,
+            file_context_menu_overlay,
+        ))
         .child(when(
             move || global::<DragOver>().get().0,
             || {
@@ -2185,15 +2230,120 @@ fn bulk_trash_selected() {
     });
 }
 
+fn folder_encrypted_now() -> bool {
+    files_ui().with(|state| {
+        state
+            .response
+            .as_ref()
+            .is_some_and(|response| response.encrypted)
+    })
+}
+
+fn move_dragged_entry(source: DragFile, folder: String, folder_encrypted: bool) {
+    if source.path == folder || (source.is_dir && folder.starts_with(&format!("{}/", source.path)))
+    {
+        return;
+    }
+    if source.encrypted != folder_encrypted {
+        store::error("Drag items only between folders with the same encryption setting");
+        return;
+    }
+    let files = files_ui().get_untracked();
+    if files.server.is_empty() || files.username.is_empty() {
+        return;
+    }
+    let server = files.server.clone();
+    let username = files.username.clone();
+    spawn(async move {
+        let result: Result<String, String> = async {
+            let target_name = if folder_encrypted {
+                store::encrypt_name_batch(
+                    server.clone(),
+                    username.clone(),
+                    folder.clone(),
+                    vec![source.name.clone()],
+                )
+                .await?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| source.name.clone())
+            } else {
+                source.name.clone()
+            };
+            let client = store::api_client_for(server.clone(), username.clone()).await?;
+            client
+                .move_node(&source.path, &api::join_remote_path(&folder, &target_name))
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(target_name)
+        }
+        .await;
+        match result {
+            Ok(_) => {
+                store::record_activity(
+                    ActivityKind::Moved,
+                    &source.name,
+                    api::join_remote_path(&folder, &source.name),
+                    format!("to {folder}"),
+                    source.is_dir,
+                    &server,
+                    &username,
+                );
+                store::okay(format!("Moved {} to {folder}", source.name));
+                files_reload();
+            }
+            Err(error) => store::error(format!("Move failed: {error}")),
+        }
+    });
+}
+
+fn decorate_entry_element(
+    element: AnyElement,
+    entry: &BrowseEntry,
+    folder_encrypted: bool,
+) -> AnyElement {
+    let drag = DragFile {
+        path: entry.path.clone(),
+        name: entry.name.clone(),
+        is_dir: entry.is_dir(),
+        encrypted: entry.encrypted || folder_encrypted,
+    };
+    let context_entry = entry.clone();
+    let drop_target = entry.path.clone();
+    let drop_encrypted = entry.encrypted || folder_encrypted;
+    let drop_is_dir = entry.is_dir();
+    let mut decorated =
+        view()
+            .drag_value(DragValue::new(drag))
+            .on_context_menu(move |event: &ContextMenuEvent| {
+                open_file_context_menu(
+                    context_entry.clone(),
+                    event.page_position.x.0,
+                    event.page_position.y.0,
+                );
+            });
+    if drop_is_dir {
+        decorated = decorated
+            .can_drop(|value: &DragValue| value.downcast_ref::<DragFile>().is_some())
+            .on_drop(move |event: &DragEvent| {
+                if let Some(source) = event.value.downcast_ref::<DragFile>() {
+                    move_dragged_entry(source.clone(), drop_target.clone(), drop_encrypted);
+                }
+            });
+    }
+    decorated.child(element).into_element()
+}
+
 fn files_entry_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
     let initial = entry.get_untracked();
+    let folder_encrypted = folder_encrypted_now();
     let path = initial.path.clone();
     let is_dir = initial.is_dir();
     let glyph = if is_dir { Icon::Folder } else { Icon::File };
     let selected_path = path.clone();
     let check_path = path.clone();
     let press_path = path;
-    file_row(
+    let element = file_row(
         glyph,
         move || entry.get().name,
         move || entry_meta(&entry.get()),
@@ -2216,18 +2366,20 @@ fn files_entry_row(entry: ReadSignal<BrowseEntry>) -> AnyElement {
             }
         },
     )
-    .into_element()
+    .into_element();
+    decorate_entry_element(element, &initial, folder_encrypted)
 }
 
 fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
     let initial = entry.get_untracked();
+    let folder_encrypted = folder_encrypted_now();
     let path = initial.path.clone();
     let is_dir = initial.is_dir();
     let glyph = if is_dir { Icon::Folder } else { Icon::File };
     let selected_path = path.clone();
     let check_path = path.clone();
     let press_path = path;
-    file_tile(
+    let element = file_tile(
         glyph,
         move || entry.get().name,
         move || entry_meta(&entry.get()),
@@ -2250,7 +2402,95 @@ fn files_entry_tile(entry: ReadSignal<BrowseEntry>) -> AnyElement {
             }
         },
     )
-    .into_element()
+    .into_element();
+    decorate_entry_element(element, &initial, folder_encrypted)
+}
+
+fn context_menu_item(label: &'static str, action: impl Fn() + 'static) -> AnyElement {
+    base_button()
+        .on_press(move || {
+            close_file_context_menu();
+            action();
+        })
+        .w_full()
+        .h(px(32.0))
+        .px(px(space::SM))
+        .flex_row()
+        .items_center()
+        .rounded(px(radius::SMALL))
+        .hover(|style| style.bg(SURFACE_2))
+        .child(text(label).text_size(px(type_size::SMALL)).text_color(FG))
+        .into_element()
+}
+
+fn file_context_menu_overlay() -> AnyElement {
+    let menu = file_context_menu().get();
+    let Some(entry) = menu.entry.clone() else {
+        return view().into_element();
+    };
+    let open_entry = entry.clone();
+    let download_entry_value = entry.clone();
+    let share_entry = entry.clone();
+    let rename_entry = entry.clone();
+    let move_entry = entry.clone();
+    let copy_entry = entry.clone();
+    let versions_entry = entry.clone();
+    let trash_entry = entry.clone();
+    let is_dir = entry.is_dir();
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(1180)
+        .child(
+            base_button()
+                .on_press(close_file_context_menu)
+                .absolute()
+                .inset(px(0.0))
+                .bg(rgb_a(0x000000, 0.04)),
+        )
+        .child(
+            view()
+                .absolute()
+                .left(px(menu.x.min(980.0)))
+                .top(px(menu.y.min(640.0)))
+                .w(px(216.0))
+                .flex_col()
+                .gap(px(2.0))
+                .p(px(space::XS))
+                .rounded(px(radius::CONTROL))
+                .border_1()
+                .border_color(BORDER_STRONG)
+                .bg(OVERLAY)
+                .shadow_lg()
+                .child(context_menu_item("Open", move || {
+                    files_ui().update(|state| state.selected = Some(open_entry.path.clone()));
+                }))
+                .when(!is_dir, |menu_view| {
+                    menu_view
+                        .child(context_menu_item("Download", move || {
+                            download_entry(download_entry_value.clone())
+                        }))
+                        .child(context_menu_item("Versions", move || {
+                            open_versions_dialog(&versions_entry)
+                        }))
+                })
+                .child(context_menu_item("Share…", move || {
+                    open_share_dialog(&share_entry)
+                }))
+                .child(context_menu_item("Rename…", move || {
+                    open_rename_prompt(&rename_entry)
+                }))
+                .child(context_menu_item("Move…", move || {
+                    open_destination_picker(&move_entry, MoveCopyOp::Move)
+                }))
+                .child(context_menu_item("Copy…", move || {
+                    open_destination_picker(&copy_entry, MoveCopyOp::Copy)
+                }))
+                .child(context_menu_item("Move to trash", move || {
+                    move_entry_to_trash(trash_entry.clone())
+                })),
+        )
+        .into_element()
 }
 
 fn file_filter_matches(entry: &BrowseEntry, needle: &str) -> bool {

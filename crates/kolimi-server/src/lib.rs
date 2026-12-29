@@ -21,6 +21,7 @@ pub mod auth;
 pub mod hardening;
 pub mod janitor;
 pub mod metrics;
+pub mod pairing;
 pub mod preview;
 pub mod reauth;
 pub mod search_indexer;
@@ -258,6 +259,8 @@ pub fn build_app(state: AppState) -> Router {
             "/api/me/app-passwords/{id}",
             delete(api_app_passwords::revoke).patch(api_app_passwords::update),
         )
+        .route("/api/pair/lookup", post(pairing::lookup))
+        .route("/api/pair/approve", post(pairing::approve))
         .route("/api/session", delete(api::logout))
         .route("/api/users", get(api::list_users).post(api::create_user))
         .route(
@@ -438,6 +441,9 @@ pub fn build_app(state: AppState) -> Router {
         .route("/invite", get(ui::invite_page))
         .route("/s/{token}", get(ui::public_page))
         .route("/api/session", post(api::login))
+        .route("/api/pair/start", post(pairing::start))
+        .route("/api/pair/poll", post(pairing::poll))
+        .route("/pair", get(ui::pair_page))
         .route("/api/invites/lookup", post(api_invites::lookup_invite))
         .route("/api/invites/accept", post(api_invites::accept_invite))
         // Navigation logout: works without JS state and always clears the
