@@ -4,6 +4,16 @@ All notable changes are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.4] - 2026-12-29
+
+### Fixed
+- Browser-assisted pairing now opens the approval URL (added the NSH `openUrl` capability and shows a selectable fallback URL), and cancelling pairing ignores late poll/approval responses.
+- Account Security and Admin unlock flows discard stale in-flight results after the window closes, the session locks, or the target account changes; password confirmation is rechecked after reauth, and a failed auto-approve toggle rolls back.
+- Desktop E2EE now uses the sync engine's shared unlock path (passphrase, recovery code, PRF or enrolled device key, with keyring integrity and epoch rollback checks), decodes encrypted file/folder names for display/search/paths, encrypts names for new folders, renames and moves, rejects unsupported encrypted-folder moves/copies, fixes encrypted link filenames and copying, enables server-flagged encrypted folders for default pairs, pins recipient keys, sends `path` on encrypted shared-folder chunks, caps encrypted previews and verifies chunk hashes.
+- Bounded chunked-upload buffering so large uploads cannot queue the whole file in memory; navigation clears stale listings and blocks uploads until the folder loads.
+- Fixed clearing profile fields, disabling whole-folder encryption when editing a pair, duplicate local/remote pair validation, pair state cleanup after settings save succeeds, remove-account/pair device-key cleanup, monotonic keyring epoch propagation, account-keyed pending enrollments, and sync notification deduplication.
+- Fixed stale file listings while navigating and cleared cached file state when accounts change.
+
 ## [Unreleased]
 
 ### Changed

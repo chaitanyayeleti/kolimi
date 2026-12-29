@@ -54,7 +54,7 @@ impl MockServer {
                                 "entries": [
                                     {"name":"Images","path":"/Images","kind":"dir","size":0,"modified_at":1700000000,"etag":"","shared":false,"encrypted":false},
                                     {"name":"Videos","path":"/Videos","kind":"dir","size":0,"modified_at":1700000000,"etag":"","shared":false,"encrypted":false},
-                                    {"name":"Vault","path":"/Vault","kind":"dir","size":0,"modified_at":1700000000,"etag":"","shared":false,"encrypted":true}
+                                    {"name":"Vault","path":"/Vault","kind":"dir","size":0,"modified_at":1700000000,"etag":"","shared":false,"encrypted":false}
                                 ],
                                 "has_more": false
                             })
@@ -75,10 +75,10 @@ impl MockServer {
                             "200 OK",
                             serde_json::json!({
                                 "path": "/Vault",
-                                "encrypted": true,
+                                "encrypted": false,
                                 "parent": "/",
                                 "entries": [
-                                    {"name":"k1_secret","path":"/Vault/k1_secret","kind":"file","size":123,"modified_at":1700000001,"etag":"e1","shared":false,"encrypted":true}
+                                    {"name":"Vault note.txt","path":"/Vault/Vault note.txt","kind":"file","size":123,"modified_at":1700000001,"etag":"e1","shared":false,"encrypted":false}
                                 ],
                                 "has_more": false
                             })
@@ -188,7 +188,10 @@ fn clicking_folder_rows_navigates_and_loads_the_folder() -> Result<(), String> {
     app.wait_for("Vault")?;
     app.press("Vault")?;
     app.wait_until("Vault opens", timeout, |screen| {
-        screen.texts().iter().any(|text| text.contains("k1_secret"))
+        screen
+            .texts()
+            .iter()
+            .any(|text| text.contains("Vault note.txt"))
     })?;
     Ok(())
 }

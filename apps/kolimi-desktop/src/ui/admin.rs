@@ -48,6 +48,20 @@ fn next_admin_job() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Incremented whenever the admin session locks, the target account changes,
+/// or a new unlock starts; async completions from an older state are ignored.
+static ADMIN_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn current_admin_generation() -> u64 {
+    ADMIN_GENERATION.load(Ordering::SeqCst)
+}
+
+fn bump_admin_generation() -> u64 {
+    ADMIN_GENERATION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
 fn admin_state() -> Signal<AdminState> {
     global::<AdminState>()
 }
@@ -195,11 +209,28 @@ fn current_target() -> Option<(String, String)> {
 }
 
 fn sync_target() {
+    let state = admin_state().get_untracked();
     let Some((server, username)) = current_target() else {
+        if state.token.is_some()
+            || !state.server.is_empty()
+            || !state.username.is_empty()
+            || state.loading
+            || state.error.is_some()
+        {
+            bump_admin_generation();
+            if let Some(token) = state.token {
+                let old_server = state.server.clone();
+                spawn_bg(async move {
+                    auth::revoke_session(&old_server, &token).await;
+                });
+            }
+            admin_prompt().set(AdminPrompt::default());
+            admin_state().set(AdminState::default());
+        }
         return;
     };
-    let state = admin_state().get_untracked();
     if state.server != server || state.username != username {
+        bump_admin_generation();
         if let Some(token) = state.token.clone() {
             let old_server = state.server.clone();
             spawn_bg(async move {
@@ -221,6 +252,7 @@ fn sync_target() {
 /// Locks the admin session and clears all loaded data. Called when leaving
 /// the Admin screen.
 pub fn lock_session() {
+    bump_admin_generation();
     let state = admin_state().get_untracked();
     if let Some(token) = state.token.clone() {
         let server = state.server.clone();
@@ -424,35 +456,47 @@ async fn unlock_work(
     password_signal: Signal<String>,
     code_signal: Signal<String>,
 ) {
-    match auth::session_login(&server, &username, &password, &code).await {
+    let generation = bump_admin_generation();
+    let login = auth::session_login(&server, &username, &password, &code).await;
+    if current_admin_generation() != generation {
+        if let Ok(SessionLogin::Success { token, .. }) = login {
+            auth::revoke_session(&server, &token).await;
+        }
+        return;
+    }
+    match login {
         Ok(SessionLogin::Success { token, is_admin }) => {
             password_signal.set(String::new());
             code_signal.set(String::new());
             if !is_admin {
                 auth::revoke_session(&server, &token).await;
                 admin_state().update(|s| {
-                    s.loading = false;
-                    s.error = Some(format!("{username} is not a server administrator"));
+                    if s.server == server && s.username == username {
+                        s.loading = false;
+                        s.error = Some(format!("{username} is not a server administrator"));
+                    }
                 });
                 return;
             }
             let mut accepted = false;
-            admin_state().update(|s| {
-                if s.server == server && s.username == username {
-                    s.token = Some(token.clone());
-                    s.tab = "users".to_string();
-                    s.users = None;
-                    s.invites = None;
-                    s.groups = None;
-                    s.audit = None;
-                    s.audit_verify = None;
-                    s.flash = None;
-                    s.invite_url = None;
-                    s.loading = true;
-                    s.error = None;
-                    accepted = true;
-                }
-            });
+            if current_admin_generation() == generation {
+                admin_state().update(|s| {
+                    if s.server == server && s.username == username {
+                        s.token = Some(token.clone());
+                        s.tab = "users".to_string();
+                        s.users = None;
+                        s.invites = None;
+                        s.groups = None;
+                        s.audit = None;
+                        s.audit_verify = None;
+                        s.flash = None;
+                        s.invite_url = None;
+                        s.loading = true;
+                        s.error = None;
+                        accepted = true;
+                    }
+                });
+            }
             if accepted {
                 admin_reload();
             } else {
@@ -460,25 +504,38 @@ async fn unlock_work(
             }
         }
         Ok(SessionLogin::TotpRequired) => {
-            admin_state().update(|s| {
-                s.loading = false;
-                s.error = Some(format!(
-                    "Enter the two-factor or recovery code for {username}"
-                ));
-            });
+            if current_admin_generation() == generation {
+                admin_state().update(|s| {
+                    if s.server == server && s.username == username {
+                        s.loading = false;
+                        s.error = Some(format!(
+                            "Enter the two-factor or recovery code for {username}"
+                        ));
+                    }
+                });
+            }
         }
         Ok(SessionLogin::MfaSetupRequired) => {
-            admin_state().update(|s| {
-                s.loading = false;
-                s.error =
-                    Some("Finish two-factor or passkey setup in the browser app first.".into());
-            });
+            if current_admin_generation() == generation {
+                admin_state().update(|s| {
+                    if s.server == server && s.username == username {
+                        s.loading = false;
+                        s.error = Some(
+                            "Finish two-factor or passkey setup in the browser app first.".into(),
+                        );
+                    }
+                });
+            }
         }
         Err(error) => {
-            admin_state().update(|s| {
-                s.loading = false;
-                s.error = Some(error);
-            });
+            if current_admin_generation() == generation {
+                admin_state().update(|s| {
+                    if s.server == server && s.username == username {
+                        s.loading = false;
+                        s.error = Some(error);
+                    }
+                });
+            }
         }
     }
 }
@@ -507,6 +564,7 @@ fn admin_reload() {
     };
     let job = next_admin_job();
     global::<AdminJob>().set(AdminJob(job));
+    let generation = current_admin_generation();
     admin_state().update(|s| {
         s.loading = true;
         s.error = None;
@@ -520,7 +578,8 @@ fn admin_reload() {
                 .map_err(|error| error.to_string())
         }
         .await;
-        if global::<AdminJob>().get_untracked().0 != job {
+        if current_admin_generation() != generation || global::<AdminJob>().get_untracked().0 != job
+        {
             return;
         }
         admin_state().update(|s| {
@@ -1494,6 +1553,7 @@ fn audit_tab() -> impl IntoElement {
         let subject_value = subject.get_untracked().trim().to_string();
         let job = next_admin_job();
         global::<AdminJob>().set(AdminJob(job));
+        let generation = current_admin_generation();
         admin_state().update(|s| {
             s.loading = true;
             s.error = None;
@@ -1514,7 +1574,9 @@ fn audit_tab() -> impl IntoElement {
                     .map_err(|error| error.to_string())
             }
             .await;
-            if global::<AdminJob>().get_untracked().0 != job {
+            if current_admin_generation() != generation
+                || global::<AdminJob>().get_untracked().0 != job
+            {
                 return;
             }
             admin_state().update(|s| {
@@ -1533,8 +1595,13 @@ fn audit_tab() -> impl IntoElement {
         let Ok(client) = admin_client() else {
             return;
         };
+        let generation = current_admin_generation();
         spawn_bg(async move {
-            match client.verify_audit().await {
+            let result = client.verify_audit().await;
+            if current_admin_generation() != generation {
+                return;
+            }
+            match result {
                 Ok(result) => admin_state().update(|s| s.audit_verify = Some(result)),
                 Err(error) => admin_state().update(|s| s.error = Some(error.to_string())),
             }
@@ -1774,6 +1841,7 @@ fn admin_prompt_card() -> impl IntoElement {
         let Some(token) = state.token.clone() else {
             return;
         };
+        let generation = current_admin_generation();
         admin_prompt().update(|p| {
             p.busy = true;
             p.error = None;
@@ -1786,9 +1854,12 @@ fn admin_prompt_card() -> impl IntoElement {
                     .reauth(&password_value, &code_value)
                     .await
                     .map_err(|error| error.to_string())?;
-                run_admin_action(&client.with_reauth(&reauth), &action).await
+                run_admin_action(&client.with_reauth(&reauth), &action, generation).await
             }
             .await;
+            if current_admin_generation() != generation {
+                return;
+            }
             match result {
                 Ok(message) => {
                     admin_prompt().set(AdminPrompt::default());
@@ -1885,7 +1956,11 @@ fn admin_prompt_card() -> impl IntoElement {
         .into_element()
 }
 
-async fn run_admin_action(client: &SessionClient, action: &AdminAction) -> Result<String, String> {
+async fn run_admin_action(
+    client: &SessionClient,
+    action: &AdminAction,
+    generation: u64,
+) -> Result<String, String> {
     match action {
         AdminAction::SetDisabled { username, disabled } => {
             client
@@ -1940,7 +2015,9 @@ async fn run_admin_action(client: &SessionClient, action: &AdminAction) -> Resul
             if let Some(password) = result.password {
                 message.push_str(&format!("\nTemporary password: {password}"));
             }
-            admin_state().update(|s| s.flash = Some(message));
+            if current_admin_generation() == generation {
+                admin_state().update(|s| s.flash = Some(message));
+            }
             Ok(format!("Recovered account {username}"))
         }
         AdminAction::LogoutUser { username } => {
@@ -1994,7 +2071,9 @@ async fn run_admin_action(client: &SessionClient, action: &AdminAction) -> Resul
                 .await
                 .map_err(|error| error.to_string())?;
             let url = invite_full_url(client.base_url(), &created);
-            admin_state().update(|s| s.invite_url = Some(url));
+            if current_admin_generation() == generation {
+                admin_state().update(|s| s.invite_url = Some(url));
+            }
             Ok(format!("Invite created for {}", created.username))
         }
         AdminAction::RevokeInvite { id, username } => {

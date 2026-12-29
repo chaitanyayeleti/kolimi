@@ -2027,6 +2027,16 @@ async fn reauthenticate(http: &Http, config: &SyncConfig) -> Result<String, Sync
         .ok_or_else(|| SyncError::E2ee("reauth response has no token".to_string()))
 }
 
+/// Unlocks the account master key using the configured passphrase, recovery
+/// code, PRF secret or an enrolled device key. This runs the same integrity
+/// and keyring-epoch rollback checks as file sync and advances the local
+/// seen-epoch marker, so shells can reuse the sync crate's E2EE unlock policy.
+/// Returns `None` when `config.e2ee` is not configured.
+pub async fn unlock_master_key(config: &SyncConfig) -> Result<Option<MasterKey>, SyncError> {
+    let http = Http::new(config)?;
+    Ok(unlock_e2ee(&http, config).await?.map(|e2ee| e2ee.master))
+}
+
 /// Whether the account has a keyring on the server yet (E2EE set up).
 pub async fn keyring_exists(config: &SyncConfig) -> Result<bool, SyncError> {
     let http = Http::new(config)?;
@@ -2223,7 +2233,11 @@ fn pin_fingerprint(pinned_hex: &str) -> String {
 /// Trust-on-first-use check for a recipient's published key: pin it on first
 /// use, and refuse a share when a pinned key changes (a possible server-side
 /// key substitution) until the user re-pins it.
-fn check_recipient_key(local: &Path, member: &str, public_key: &[u8; 32]) -> Result<(), SyncError> {
+pub fn check_recipient_key(
+    local: &Path,
+    member: &str,
+    public_key: &[u8; 32],
+) -> Result<(), SyncError> {
     let mut keys = load_known_keys(local)?;
     let hex = hex_encode(public_key);
     match keys.get(member) {
