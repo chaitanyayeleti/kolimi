@@ -91,6 +91,37 @@ fn submit(app: &mut Headless, selector: &str) -> Result<(), String> {
         .map_err(|error| format!("submit `{selector}`: {error}"))
 }
 
+/// Selects a file row and waits until the inspector shows file actions. If an
+/// in-flight folder reload replaces the row nodes and swallows the press, the
+/// press is retried after the reload lands.
+fn select_file(app: &mut Headless, name: &str) -> Result<(), String> {
+    let mut last = format!("could not select {name}");
+    for _ in 0..20 {
+        match press(app, name) {
+            Ok(()) => {}
+            Err(error) => {
+                last = error;
+                app.wait(Duration::from_millis(100))
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
+        }
+        if app
+            .wait_until("file selection", Duration::from_millis(250), |screen| {
+                screen.shows("Move…")
+            })
+            .is_ok()
+        {
+            app.wait(Duration::from_millis(100))
+                .map_err(|error| error.to_string())?;
+            if app.screen().shows("Move…") {
+                return Ok(());
+            }
+        }
+    }
+    Err(last)
+}
+
 fn clear_transfers(app: &mut Headless) -> Result<(), String> {
     if app.screen().matches("text:Clear")? {
         press(app, "Clear")?;
@@ -400,7 +431,16 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text(&mut app, "Recovery phrase", "recovery phrase")?;
     press(&mut app, "I saved it")?;
     wait_text(&mut app, "E2EE unlocked", "E2EE unlocked")?;
-    app.wait_for("Automatically approve new devices")?;
+    app.wait_for("role:switch[Automatically approve new devices]")?;
+    // Disable default auto-approval so the sync loop cannot race the manual
+    // approval exercised below (it would approve first and the UI request
+    // would fail with `enrollment is not pending`).
+    press(&mut app, "role:switch[Automatically approve new devices]")?;
+    wait_text(
+        &mut app,
+        "New devices need manual approval",
+        "manual device approval enabled",
+    )?;
 
     press(&mut app, "Forget passphrase")?;
     wait_text(&mut app, "E2EE locked", "E2EE locked")?;
@@ -531,7 +571,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
             "chunked upload expected multiple chunks, got {chunk_count}"
         ));
     }
-    press(&mut app, "chunked.bin")?;
+    select_file(&mut app, "chunked.bin")?;
     press(&mut app, "Download")?;
     let downloaded_chunk = home.join("Downloads/chunked.bin");
     app.wait_until("chunked download saved", LONG, |_| {
@@ -572,7 +612,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_shows(&mut app, "LiveB", "LiveB row")?;
 
     upload_file(&mut app, &ops_path, "ops.txt").await?;
-    press(&mut app, "ops.txt")?;
+    select_file(&mut app, "ops.txt")?;
     press(&mut app, "Rename")?;
     wait_text(&mut app, "Rename item", "rename prompt")?;
     fill(&mut app, "text:ops.txt", "renamed.txt")?;
@@ -580,7 +620,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     wait_text_gone(&mut app, "Rename item", "rename prompt closed")?;
     wait_shows(&mut app, "renamed.txt", "renamed file")?;
 
-    press(&mut app, "renamed.txt")?;
+    select_file(&mut app, "renamed.txt")?;
     press(&mut app, "Copy…")?;
     wait_text(&mut app, "Copy “renamed.txt”", "copy picker")?;
     wait_text(&mut app, "Destination: /renamed.txt", "copy picker loaded")?;
@@ -617,7 +657,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         ));
     }
 
-    press(&mut app, "renamed.txt")?;
+    select_file(&mut app, "renamed.txt")?;
     press(&mut app, "Move…")?;
     wait_text(&mut app, "Move “renamed.txt”", "move picker")?;
     wait_text(&mut app, "Destination: /renamed.txt", "move picker loaded")?;
@@ -640,7 +680,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     press(&mut app, "LiveB")?;
     wait_shows(&mut app, "renamed.txt", "moved file inside LiveB")?;
 
-    press(&mut app, "renamed.txt")?;
+    select_file(&mut app, "renamed.txt")?;
     press(&mut app, "Move to trash")?;
     answer_dialog(
         &mut app,
@@ -676,7 +716,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
             put_response.status()
         ));
     }
-    press(&mut app, "version.txt")?;
+    select_file(&mut app, "version.txt")?;
     press(&mut app, "Versions")?;
     wait_text(&mut app, "Versions of “version.txt”", "versions dialog")?;
     app.wait_until("versions loaded", LONG, |screen| {
@@ -710,7 +750,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "Versions of “version.txt”",
         "versions dialog closed",
     )?;
-    press(&mut app, "version.txt")?;
+    select_file(&mut app, "version.txt")?;
     press(&mut app, "Download")?;
     let downloaded_version = home.join("Downloads/version.txt");
     app.wait_until("version download saved", LONG, |_| {
@@ -803,7 +843,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     {
         return Err("plaintext marker was stored on the server".to_string());
     }
-    press(&mut app, "encrypted-note.txt")?;
+    select_file(&mut app, "encrypted-note.txt")?;
     wait_text(
         &mut app,
         "encrypted preview marker 9f3c",
@@ -850,7 +890,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     )?;
 
     // Encrypted user share (wraps the file key for the recipient).
-    press(&mut app, "encrypted-note.txt")?;
+    select_file(&mut app, "encrypted-note.txt")?;
     press(&mut app, "Share")?;
     wait_text(
         &mut app,
@@ -884,7 +924,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "new folder prompt closed",
     )?;
     wait_shows(&mut app, "Archive", "encrypted Archive folder")?;
-    press(&mut app, "encrypted-note.txt")?;
+    select_file(&mut app, "encrypted-note.txt")?;
     press(&mut app, "Copy…")?;
     wait_text(
         &mut app,
@@ -914,7 +954,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "Choose a destination folder.",
         "encrypted copy picker closed",
     )?;
-    press(&mut app, "encrypted-note.txt")?;
+    select_file(&mut app, "encrypted-note.txt")?;
     press(&mut app, "Move…")?;
     wait_text(
         &mut app,
@@ -1063,7 +1103,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     upload_file(&mut app, &share_group_path, "share-group.txt").await?;
     upload_file(&mut app, &share_link_path, "share-link.txt").await?;
 
-    press(&mut app, "share-user.txt")?;
+    select_file(&mut app, "share-user.txt")?;
     press(&mut app, "Share")?;
     wait_text(&mut app, "Share “share-user.txt”", "user share dialog")?;
     press(&mut app, "label:Person")?;
@@ -1082,7 +1122,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "user share dialog closed",
     )?;
 
-    press(&mut app, "share-group.txt")?;
+    select_file(&mut app, "share-group.txt")?;
     press(&mut app, "Share")?;
     wait_text(&mut app, "Share “share-group.txt”", "group share dialog")?;
     press(&mut app, "label:Group")?;
@@ -1119,7 +1159,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "folder share dialog closed",
     )?;
 
-    press(&mut app, "share-link.txt")?;
+    select_file(&mut app, "share-link.txt")?;
     press(&mut app, "Share")?;
     wait_text(&mut app, "Share “share-link.txt”", "link share dialog")?;
     press(&mut app, "Create link")?;
@@ -1179,7 +1219,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     // Open the folder share (fourth received mount) and download its file.
     press(&mut app, "Open >> nth=3")?;
     wait_shows(&mut app, "inside.txt", "inside shared folder")?;
-    press(&mut app, "inside.txt")?;
+    select_file(&mut app, "inside.txt")?;
     press(&mut app, "Download")?;
     let shared_download = home.join("Downloads/inside.txt");
     app.wait_until("shared download saved", LONG, |_| {
