@@ -26,6 +26,14 @@ follow [Semantic Versioning](https://semver.org/).
   `pin-project-lite`) and documented the AVX-512-only
   `RUSTSEC-2026-0620` advisory for the remaining `curve25519-dalek 4.1.3`.
 
+## [0.8.1] - 2026-12-29
+
+### Added
+- **Encrypted previews and sharing**: decrypt encrypted text/image previews, wrap share names and file keys for encrypted user/group shares, copy re-encoded names for encrypted moves/copies, and include `#k=…&l=…&n=…` fragments on encrypted file links.
+- **Browser-assisted pairing**: native desktop pairing flow with short-lived server codes, `/pair` browser approval page, polling, and scoped app-password storage for passkey-only accounts.
+- **Document previews**: sandboxed PDF and Office/OpenDocument text extraction (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP).
+- **File interactions**: native file context menu (Open, Download, Versions, Share, Rename, Move, Copy, Trash) and drag-to-folder move with encryption-boundary checks.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added
