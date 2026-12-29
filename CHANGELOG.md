@@ -29,6 +29,10 @@ follow [Semantic Versioning](https://semver.org/).
 
 ### Added
 - **Browser passkey-PRF keyring wrap (issue #16):** browser passkey registration requests the WebAuthn PRF extension, and **Settings → Encryption** can add/replace a passkey PRF wrap (salt and credential ID stored in the MAC-protected keyring wrap) and unlock with the passkey later or from a fresh tab, without plaintext key storage. Authenticators/browsers without PRF show a clear fallback message, the PRF output is never sent to the server, and Playwright E2E covers enroll/lock/passkey unlock. `GET /api/passkeys` now includes public credential IDs so the browser can target the assertion.
+- **Full desktop live E2E (issue #57):** `apps/kolimi-desktop/tests/live.rs` now drives a throwaway server through chunked files, folder ops, versions, quota, encrypted upload/preview/download/move/link/share, user/group/link shares and revoke, received shares, browser-assisted pairing, admin users/invites/groups/quota/audit with re-auth, account security (sessions/app passwords/TOTP/password change), recent activity and cleanup. `scripts/desktop-live.sh` and a new `desktop-live` CI job build the server/sync fixtures, isolate config/secrets and remove all temp data.
+
+### Fixed
+- Desktop detached async work now enters the Tokio runtime for polling and drops (fixing reqwest/hyper connection panics), encrypted upload/download progress callbacks run on the UI task instead of a background thread, Accounts & Sync device refresh/E2EE unlock completions use disposed-safe signal writes, and the native UI E2E no longer leaks/panics when windows close or accounts change.
 
 ### Changed
 - Desktop client cut over from Tauri to a pure-Rust Native Shell (NSH) app

@@ -42,8 +42,10 @@ nsh-platform-macos = { version = "0.11.1", default-features = false, features = 
 nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["svg", "net"] }
 
 [dev-dependencies]
+hmac = "0.12"
 nsh-engine = { version = "0.11.1", default-features = false }
 nsh-testing = { version = "0.11.1", default-features = false }
+sha1 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 

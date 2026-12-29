@@ -19,9 +19,7 @@ use crate::ui::toast;
 /// Runs a task owned by the app rather than the calling task or view, so
 /// nested refreshes survive after the triggering action finishes.
 fn spawn_bg(future: impl std::future::Future<Output = ()> + 'static) {
-    Owner::detached().run(|| {
-        drop(spawn(future));
-    });
+    crate::ui::spawn_detached(future);
 }
 
 /// Incremented whenever the security window is closed, locked, retargeted or

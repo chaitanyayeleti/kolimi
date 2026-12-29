@@ -24,6 +24,7 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       desktop_app: ${{ steps.filter.outputs.desktop_app }}
       desktop_deps: ${{ steps.filter.outputs.desktop_deps }}
+      desktop_live: ${{ steps.filter.outputs.desktop_live }}
       browser: ${{ steps.filter.outputs.browser }}
       ui: ${{ steps.filter.outputs.ui }}
       packaging: ${{ steps.filter.outputs.packaging }}
@@ -56,6 +57,11 @@ jobs:
               - 'crates/kolimi-crypto/**'
               - 'crates/kolimi-mls/**'
               - 'crates/kolimi-chunk/**'
+            desktop_live:
+              - 'apps/kolimi-desktop/**'
+              - 'crates/**'
+              - 'scripts/desktop-live.sh'
+              - '.github/workflows/ci.yml'
             browser:
               - 'crates/kolimi-ui/**'
               - 'crates/kolimi-kdf/**'
@@ -303,6 +309,32 @@ jobs:
         run: |
           nsh check
           cargo test --locked
+
+  # Full live E2E: starts a throwaway local server, creates fixture accounts
+  # (including the second account's E2EE identity), then drives the native
+  # desktop test through files, encrypted flows, sharing, admin, security,
+  # pairing, recent activity and cleanup.
+  desktop-live:
+    name: desktop (live E2E)
+    needs: changes
+    if: needs.changes.outputs.desktop_live == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/kolimi-desktop
+          key: desktop-live
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install Linux NSH dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev clang pkgconf
+      - name: Live E2E against a throwaway server
+        run: chmod +x scripts/desktop-live.sh && scripts/desktop-live.sh
 
   # Every desktop PR runs the fast Linux gate: format/lint, NSH manifest
   # check and the headless test suite. Windows/macOS test runs are opt-in on

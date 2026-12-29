@@ -18,9 +18,7 @@ use crate::ui::shell::{Section, navigate};
 /// Runs a task owned by the app rather than the calling task or view, so
 /// nested refreshes survive after the triggering action finishes.
 fn spawn_bg(future: impl std::future::Future<Output = ()> + 'static) {
-    Owner::detached().run(|| {
-        drop(spawn(future));
-    });
+    crate::ui::spawn_detached(future);
 }
 
 #[derive(Clone, Default, PartialEq)]

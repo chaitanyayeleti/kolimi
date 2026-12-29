@@ -79,15 +79,34 @@ nsh run
 main window, matching the autostart entry. `--settings` opens Accounts & Sync
 directly.
 
-An optional live test drives the real Accounts & Sync UI against a running
-server (ignored by default; use a throwaway server data dir):
+The full live E2E test is ignored by default. The easiest reliable way to
+run it is the script, which starts a throwaway `kolimi-server`, creates the
+fixture accounts, runs the native UI flows and removes all temporary data:
+
+```sh
+scripts/desktop-live.sh
+```
+
+To run the ignored test by hand against your own throwaway server (use a
+fresh data directory and an isolated config dir; the second account needs an
+E2EE keyring/identity, which `kolimi-sync --e2ee-setup` creates):
 
 ```sh
 KOLIMI_LIVE_SERVER=http://localhost:18098 \
 KOLIMI_LIVE_USER=pilot KOLIMI_LIVE_PASSWORD=... \
+KOLIMI_LIVE_SECOND_USER=bob KOLIMI_LIVE_SECOND_PASSWORD=... \
+KOLIMI_LIVE_SECOND_E2EE_PASSWORD=... \
 DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/no-bus \
 cargo test --test live -- --ignored --nocapture
 ```
+
+It covers sign-in and sync, chunked upload/download, file create/rename/move/
+copy/trash/restore, versions, quota/usage, encrypted upload/preview/download/
+move/link/share (including the encrypted-copy refusal), user/group/link
+shares and revocation, received-share browsing, browser-assisted pairing,
+admin users/invites/groups/quota/audit with re-auth, profile/session/app
+password/TOTP/password-change security flows, recent activity, and local
+account/secret plus server-file cleanup. CI runs it in `desktop-live`.
 
 ## Packaging
 

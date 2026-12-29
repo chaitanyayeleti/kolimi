@@ -1291,7 +1291,9 @@ where
     F: Fn(u64, Option<u64>) + Send + Sync + 'static,
 {
     let account = e2ee_account(&server, &username)?;
-    background(async move {
+    let (progress_tx, mut progress_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u64, Option<u64>)>();
+    let mut task = background(async move {
         if cancel.is_cancelled() {
             return Err("download cancelled".to_string());
         }
@@ -1329,7 +1331,7 @@ where
                 )
             })
             .unwrap_or(0);
-        on_progress(0, (total > 0).then_some(total));
+        let _ = progress_tx.send((0, (total > 0).then_some(total)));
         let mut ciphertext = Vec::new();
         let mut written = 0_u64;
         for chunk in &chunks {
@@ -1351,7 +1353,7 @@ where
             }
             written = written.saturating_add(bytes.len() as u64);
             ciphertext.extend_from_slice(&bytes);
-            on_progress(written.min(total), (total > 0).then_some(total));
+            let _ = progress_tx.send((written.min(total), (total > 0).then_some(total)));
         }
         if cancel.is_cancelled() {
             return Err("download cancelled".to_string());
@@ -1388,9 +1390,16 @@ where
             .unwrap_or("download")
             .to_string();
         Ok(name)
-    })
-    .await
-    .map_err(|error| format!("decrypt task failed: {error}"))?
+    });
+    loop {
+        tokio::select! {
+            result = &mut task => {
+                return result
+                    .map_err(|error| format!("decrypt task failed: {error}"))?;
+            }
+            Some((sent, total)) = progress_rx.recv() => on_progress(sent, total),
+        }
+    }
 }
 
 /// Decrypts an own encrypted file into memory and returns its decoded name
@@ -1516,7 +1525,8 @@ where
     F: Fn(u64, u64) + Send + Sync + 'static,
 {
     let account = e2ee_account(&server, &username)?;
-    background(async move {
+    let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+    let mut task = background(async move {
         if cancel.is_cancelled() {
             return Err("upload cancelled".to_string());
         }
@@ -1538,7 +1548,7 @@ where
             .encode(&name)
             .map_err(|_| "Could not encrypt the file name".to_string())?;
         let target_path = crate::api::join_remote_path(&folder_stored_path, &encoded_name);
-        on_progress(0, total);
+        let _ = progress_tx.send((0, total));
         let mut chunks = Vec::new();
         let mut ciphertext_total = 0_u64;
         let mut completed = 0_u64;
@@ -1559,7 +1569,7 @@ where
             chunks.push(kolimi_chunk::ChunkRef { hash, len });
             ciphertext_total = ciphertext_total.saturating_add(u64::from(len));
             completed = completed.saturating_add(chunk.data.len() as u64);
-            on_progress(completed.min(total), total);
+            let _ = progress_tx.send((completed.min(total), total));
         }
         if cancel.is_cancelled() {
             return Err("upload cancelled".to_string());
@@ -1577,11 +1587,18 @@ where
             .commit_manifest(&target_path, &manifest, Some(&wrapped_b64))
             .await
             .map_err(|error| format!("could not commit encrypted file: {error}"))?;
-        on_progress(total, total);
+        let _ = progress_tx.send((total, total));
         Ok(())
-    })
-    .await
-    .map_err(|error| format!("encrypt upload task failed: {error}"))?
+    });
+    loop {
+        tokio::select! {
+            result = &mut task => {
+                return result
+                    .map_err(|error| format!("encrypt upload task failed: {error}"))?;
+            }
+            Some((sent, total)) = progress_rx.recv() => on_progress(sent, total),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

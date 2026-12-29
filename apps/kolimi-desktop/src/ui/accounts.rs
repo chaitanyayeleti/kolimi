@@ -1332,12 +1332,12 @@ fn e2ee_section(
                                 spawn_detached(async move {
                                     let result =
                                         store::setup_e2ee(server, username, pass.clone()).await;
-                                    busy.set(false);
+                                    let _ = busy.try_set(false);
                                     match result {
                                         Ok(code) => {
-                                            passphrase.set(String::new());
-                                            confirm.set(String::new());
-                                            recovery.set(Some(code));
+                                            let _ = passphrase.try_set(String::new());
+                                            let _ = confirm.try_set(String::new());
+                                            let _ = recovery.try_set(Some(code));
                                             store::okay("Save your recovery phrase (24 words), then click “I saved it”.");
                                         }
                                         Err(err) => store::error(err),
@@ -1382,10 +1382,10 @@ fn e2ee_section(
                                         pass,
                                     )
                                     .await;
-                                    busy.set(false);
+                                    let _ = busy.try_set(false);
                                     match result {
                                         Ok(()) => {
-                                            passphrase.set(String::new());
+                                            let _ = passphrase.try_set(String::new());
                                             store::okay("Encryption unlocked");
                                         }
                                         Err(err) => store::error(err),
@@ -1468,10 +1468,10 @@ fn e2ee_section(
                                         String::new(),
                                     )
                                     .await;
-                                    busy.set(false);
+                                    let _ = busy.try_set(false);
                                     match result {
                                         Ok(()) => {
-                                            passphrase.set(String::new());
+                                            let _ = passphrase.try_set(String::new());
                                             store::okay("Encryption passphrase forgotten");
                                         }
                                         Err(err) => store::error(err),
@@ -1509,8 +1509,8 @@ fn spawn_refresh_devices(
             .await
             .unwrap_or_default();
         let key_list = store::recipient_fingerprints(&server, &username).unwrap_or_default();
-        pending.set(Some(list));
-        pins.set(Some(key_list));
+        let _ = pending.try_set(Some(list));
+        let _ = pins.try_set(Some(key_list));
     });
 }
 
@@ -1577,7 +1577,9 @@ fn devices_section(
                     }
                     spawn_detached(async move {
                         match store::enroll_device(server, username, name).await {
-                            Ok(view) => enroll_out.set(Some(view)),
+                            Ok(view) => {
+                                let _ = enroll_out.try_set(Some(view));
+                            }
                             Err(err) => store::error(err),
                         }
                     });
@@ -1649,8 +1651,8 @@ fn devices_section(
                             spawn_detached(async move {
                                 match store::finish_enrollment(server, username).await {
                                     Ok(_) => {
-                                        enroll_out.set(None);
-                                        reload.update(|n| *n += 1);
+                                        let _ = enroll_out.try_set(None);
+                                        if let Some(n) = reload.try_get() { let _ = reload.try_set(n + 1); }
                                         store::okay("This machine is enrolled");
                                     }
                                     Err(err) => store::error(err),
