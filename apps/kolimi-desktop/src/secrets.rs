@@ -2,6 +2,9 @@
 //! `user@server`. The keychain service and key format match earlier desktop
 //! releases, so existing accounts work without re-entering anything.
 
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 
 use crate::config::{V1Config, account_key};
@@ -17,6 +20,9 @@ pub struct Secrets {
     /// Long-lived per-device app password used for background sync.
     #[serde(default)]
     pub app_password: Option<String>,
+    /// Monotonic write marker so newer copies win if a backend is stale.
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 impl Secrets {
@@ -32,27 +38,120 @@ impl Secrets {
 /// Keychain service name for secret entries.
 pub const KEYRING_SERVICE: &str = "kolimi-desktop";
 
-/// Read stored secrets: OS keychain first, then the session keyring.
-pub fn keyring_get(key: &str) -> Option<Secrets> {
-    let raw = secret_service_get(key).or_else(|| session_get(key))?;
-    serde_json::from_str(&raw).ok()
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
-/// Store secrets: OS keychain, else session keyring, else the file.
+fn parse_secret(raw: &str) -> Option<Secrets> {
+    serde_json::from_str::<Secrets>(raw).ok()
+}
+
+fn secrets_file_path() -> std::path::PathBuf {
+    crate::config::config_base()
+        .join("kolimi")
+        .join("secrets.json")
+}
+
+fn read_secrets_file() -> BTreeMap<String, Secrets> {
+    let path = secrets_file_path();
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn write_secrets_file(map: &BTreeMap<String, Secrets>) -> bool {
+    let path = secrets_file_path();
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let Ok(json) = serde_json::to_vec_pretty(map) else {
+        return false;
+    };
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    if std::fs::write(&tmp, &json).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn file_secret_get(key: &str) -> Option<Secrets> {
+    read_secrets_file().remove(key)
+}
+
+fn file_secret_set(key: &str, secrets: Option<&Secrets>) -> bool {
+    let mut map = read_secrets_file();
+    match secrets {
+        Some(value) => {
+            map.insert(key.to_string(), value.clone());
+        }
+        None => {
+            if map.remove(key).is_none() && !secrets_file_path().exists() {
+                return false;
+            }
+        }
+    }
+    write_secrets_file(&map)
+}
+
+/// Read stored secrets, preferring the most recently written backend.
+pub fn keyring_get(key: &str) -> Option<Secrets> {
+    let from_keychain = secret_service_get(key).and_then(|raw| parse_secret(&raw));
+    let from_session = session_get(key).and_then(|raw| parse_secret(&raw));
+    let from_file = file_secret_get(key);
+    // Later candidates win ties, preserving keychain-first preference for
+    // legacy entries that predate `updated_at_ms`.
+    from_file
+        .into_iter()
+        .chain(from_session)
+        .chain(from_keychain)
+        .max_by_key(|secrets| secrets.updated_at_ms)
+}
+
+/// Store secrets: OS keychain, else session keyring, else a private file.
 pub fn store_secrets(key: &str, secrets: &Secrets) -> SecretStorage {
-    let Ok(raw) = serde_json::to_string(secrets) else {
+    let mut stamped = secrets.clone();
+    stamped.updated_at_ms = now_ms().max(secrets.updated_at_ms);
+    let Ok(raw) = serde_json::to_string(&stamped) else {
         return SecretStorage::File;
     };
     if secret_service_set(key, &raw) {
+        keyctl::session_delete(&session_description(key));
+        // Drop a stale file fallback copy once the keychain is authoritative.
+        let _ = file_secret_set(key, None);
         return SecretStorage::Keychain;
     }
     if session_set(key, &raw) {
         return SecretStorage::Session;
     }
+    let _ = file_secret_set(key, Some(&stamped));
     SecretStorage::File
 }
 
-/// Delete one account's secrets from the keychain and session keyring.
+/// Delete one account's secrets from all storage backends.
 pub fn delete_secrets(key: &str) {
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key)
         && let Err(error) = entry.delete_credential()
@@ -60,6 +159,7 @@ pub fn delete_secrets(key: &str) {
         eprintln!("kolimi-desktop: failed to delete keychain entry for {key}: {error}");
     }
     keyctl::session_delete(&session_description(key));
+    let _ = file_secret_set(key, None);
 }
 
 /// Forgets an account's password while **preserving its E2EE passphrase**, so
@@ -107,22 +207,21 @@ fn session_get(key: &str) -> Option<String> {
 /// inline secrets if the v1 file held them.
 pub fn migrate_v1(v1: &V1Config) {
     let secrets = keyring_get(&v1.server).or_else(|| {
-        (!v1.password.is_empty()).then(|| Secrets {
+        (!v1.password.is_empty() || v1.e2ee_passphrase.is_some()).then(|| Secrets {
             password: v1.password.clone(),
             e2ee_passphrase: v1.e2ee_passphrase.clone(),
             app_password: None,
+            updated_at_ms: 0,
         })
     });
     let Some(secrets) = secrets else {
         return;
     };
     let new_key = account_key(&v1.server, &v1.username);
-    let stored = store_secrets(&new_key, &secrets);
-    if new_key != v1.server && stored != SecretStorage::File {
+    store_secrets(&new_key, &secrets);
+    // Only remove the legacy key once the new entry is actually readable.
+    if new_key != v1.server && keyring_get(&new_key).is_some() {
         delete_secrets(&v1.server);
-    }
-    if stored == SecretStorage::File {
-        delete_secrets(&new_key);
     }
 }
 
@@ -255,6 +354,7 @@ mod tests {
             password: String::new(),
             e2ee_passphrase: None,
             app_password: Some("app-password".to_string()),
+            updated_at_ms: 0,
         };
         assert!(app_only.signed_in());
         assert_eq!(app_only.sync_password(), "app-password");
@@ -263,6 +363,7 @@ mod tests {
             password: "account-password".to_string(),
             e2ee_passphrase: None,
             app_password: None,
+            updated_at_ms: 0,
         };
         assert!(password_only.signed_in());
         assert_eq!(password_only.sync_password(), "account-password");
@@ -271,6 +372,7 @@ mod tests {
             password: String::new(),
             e2ee_passphrase: Some("pp".to_string()),
             app_password: None,
+            updated_at_ms: 0,
         };
         assert!(!signed_out.signed_in());
     }

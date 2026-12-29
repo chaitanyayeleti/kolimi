@@ -1,6 +1,8 @@
 //! HTTP authentication helpers: session login (with TOTP), Basic validation,
 //! app-password creation and revocation.
 
+use std::time::Duration;
+
 use reqwest::header::{HeaderMap, SET_COOKIE};
 
 /// Outcome of a session login attempt.
@@ -50,6 +52,8 @@ pub async fn session_login(
     let url = format!("{}/api/session", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let mut payload = serde_json::json!({
@@ -90,7 +94,14 @@ pub async fn session_login(
 /// Revoke a session token best-effort.
 pub async fn revoke_session(server: &str, token: &str) {
     let url = format!("{}/api/session", server.trim_end_matches('/'));
-    let client = match reqwest::Client::builder().user_agent(user_agent()).build() {
+    let client = match reqwest::Client::builder()
+        .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
         Ok(client) => client,
         Err(error) => {
             log::warn!("could not build session client: {error}");
@@ -111,6 +122,8 @@ pub async fn validate_basic_login(
     let url = format!("{}/api/me/usage", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let response = client
@@ -135,6 +148,8 @@ pub async fn create_app_password(
     let url = format!("{}/api/me/app-passwords", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let response = client
@@ -183,6 +198,8 @@ pub async fn start_pairing(
     let url = format!("{}/api/pair/start", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let response = client
@@ -224,6 +241,8 @@ pub async fn poll_pairing(server: &str, device_code: &str) -> Result<PairPoll, S
     let url = format!("{}/api/pair/poll", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let response = client
@@ -296,6 +315,8 @@ pub async fn accept_invite(
     let url = format!("{}/api/invites/accept", server.trim_end_matches('/'));
     let client = reqwest::Client::builder()
         .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
     let response = client
@@ -335,7 +356,14 @@ pub async fn revoke_app_password(server: &str, username: &str, password: &str) {
         "{}/api/me/app-passwords/current",
         server.trim_end_matches('/')
     );
-    let client = match reqwest::Client::builder().user_agent(user_agent()).build() {
+    let client = match reqwest::Client::builder()
+        .user_agent(user_agent())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
         Ok(client) => client,
         Err(error) => {
             log::warn!("could not build app-password client: {error}");

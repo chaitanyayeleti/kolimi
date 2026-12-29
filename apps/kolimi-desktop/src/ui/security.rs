@@ -985,11 +985,25 @@ fn app_password_meta(password: &AppPasswordInfo) -> String {
     )
 }
 
+#[derive(Clone, PartialEq)]
+enum AppPasswordPending {
+    Create { name: String, expires: Option<i64> },
+    Revoke { id: i64, name: String },
+}
+
+enum AppPasswordOutcome {
+    Created(Box<CreatedAppPassword>),
+    Revoked(i64),
+}
+
 fn app_passwords_card() -> impl IntoElement {
     let name = signal(String::new());
     let lifetime = signal("90d".to_string());
     let error = signal(Option::<String>::None);
     let busy = signal(false);
+    let reauth_password = signal(String::new());
+    let reauth_code = signal(String::new());
+    let pending = signal(Option::<AppPasswordPending>::None);
     let lifetime_options = [
         ("30d".to_string(), "30 days"),
         ("90d".to_string(), "90 days"),
@@ -1009,6 +1023,33 @@ fn app_passwords_card() -> impl IntoElement {
             "never" => Some(0),
             _ => Some(90 * 86_400),
         };
+        error.set(None);
+        reauth_password.set(String::new());
+        reauth_code.set(String::new());
+        pending.set(Some(AppPasswordPending::Create {
+            name: name_value,
+            expires,
+        }));
+    };
+    let cancel_reauth = move || {
+        pending.set(None);
+        reauth_password.set(String::new());
+        reauth_code.set(String::new());
+        error.set(None);
+    };
+    let confirm = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(action) = pending.get_untracked() else {
+            return;
+        };
+        let password_value = reauth_password.get_untracked();
+        let code_value = reauth_code.get_untracked();
+        if password_value.is_empty() {
+            error.set(Some("Enter your account password".to_string()));
+            return;
+        }
         let Ok(client) = session_client() else {
             return;
         };
@@ -1016,19 +1057,58 @@ fn app_passwords_card() -> impl IntoElement {
         busy.set(true);
         let generation = current_security_generation();
         spawn_bg(async move {
-            let result = client.create_app_password(&name_value, expires).await;
+            let result: Result<AppPasswordOutcome, String> = async {
+                let token = client
+                    .reauth(&password_value, &code_value)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let authed = client.with_reauth(&token);
+                match &action {
+                    AppPasswordPending::Create { name, expires } => authed
+                        .create_app_password(name, *expires)
+                        .await
+                        .map(|created| AppPasswordOutcome::Created(Box::new(created)))
+                        .map_err(|error| error.to_string()),
+                    AppPasswordPending::Revoke { id, .. } => authed
+                        .revoke_app_password(*id)
+                        .await
+                        .map(|()| AppPasswordOutcome::Revoked(*id))
+                        .map_err(|error| error.to_string()),
+                }
+            }
+            .await;
             if current_security_generation() != generation {
                 return;
             }
             busy.set(false);
             match result {
-                Ok(created) => {
-                    name.set(String::new());
-                    update_security_state(generation, |s| s.created_app_password = Some(created));
-                    store::okay("App password created");
+                Ok(outcome) => {
+                    pending.set(None);
+                    reauth_password.set(String::new());
+                    reauth_code.set(String::new());
+                    match outcome {
+                        AppPasswordOutcome::Created(created) => {
+                            name.set(String::new());
+                            update_security_state(generation, |s| {
+                                s.created_app_password = Some(*created)
+                            });
+                            store::okay("App password created");
+                        }
+                        AppPasswordOutcome::Revoked(id) => {
+                            update_security_state(generation, |s| {
+                                if s.created_app_password
+                                    .as_ref()
+                                    .is_some_and(|created| created.info.id == id)
+                                {
+                                    s.created_app_password = None;
+                                }
+                            });
+                            store::okay("App password revoked");
+                        }
+                    }
                     refresh_app_passwords();
                 }
-                Err(error_value) => error.set(Some(error_value.to_string())),
+                Err(error_value) => error.set(Some(error_value)),
             }
         });
     };
@@ -1075,6 +1155,65 @@ fn app_passwords_card() -> impl IntoElement {
                         )),
                 ),
         )
+        .child(when(
+            move || pending.get().is_some(),
+            move || {
+                let summary = match pending.get_untracked() {
+                    Some(AppPasswordPending::Create { name, .. }) => {
+                        format!("Create app password “{name}”")
+                    }
+                    Some(AppPasswordPending::Revoke { name, .. }) => {
+                        format!("Revoke app password “{name}”")
+                    }
+                    None => String::new(),
+                };
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(radius::INSET))
+                    .bg(BG_SOFT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        text("Confirm it's you")
+                            .text_size(px(type_size::SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FG),
+                    )
+                    .child(
+                        text(summary)
+                            .text_size(px(type_size::SMALL))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        text("App password changes require a fresh password and two-factor confirmation. If you just unlocked this window, wait for the next 30-second code.")
+                            .text_size(px(type_size::MICRO))
+                            .text_color(MUTED),
+                    )
+                    .child(field(
+                        "Account password",
+                        text_input(reauth_password, "Current password").masked(true),
+                    ))
+                    .child(field(
+                        "Two-factor / recovery code (if enabled)",
+                        text_input(reauth_code, "6-digit or recovery code"),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(button("Cancel", ButtonKind::Ghost, false, cancel_reauth))
+                            .child(button(
+                                "Confirm",
+                                ButtonKind::Primary,
+                                busy,
+                                confirm,
+                            )),
+                    )
+            },
+        ))
         .child(dynamic(move || {
             let passwords = security_state().with(|s| s.app_passwords.clone().unwrap_or_default());
             if passwords.is_empty() {
@@ -1130,6 +1269,7 @@ fn app_passwords_card() -> impl IntoElement {
                                 .destructive("revoke", "Revoke")
                                 .show();
                             let generation = current_security_generation();
+                            let name_for_pending = name.clone();
                             spawn_bg(async move {
                                 if !answer
                                     .await
@@ -1142,33 +1282,13 @@ fn app_passwords_card() -> impl IntoElement {
                                 if current_security_generation() != generation {
                                     return;
                                 }
-                                let Ok(client) = session_client() else {
-                                    return;
-                                };
-                                busy.set(true);
                                 error.set(None);
-                                let result = client.revoke_app_password(id).await;
-                                if current_security_generation() != generation {
-                                    return;
-                                }
-                                busy.set(false);
-                                match result {
-                                    Ok(()) => {
-                                        update_security_state(generation, |s| {
-                                            if s.created_app_password
-                                                .as_ref()
-                                                .is_some_and(|created| created.info.id == id)
-                                            {
-                                                s.created_app_password = None;
-                                            }
-                                        });
-                                        store::okay("App password revoked");
-                                        refresh_app_passwords();
-                                    }
-                                    Err(error_value) => {
-                                        error.set(Some(error_value.to_string()))
-                                    }
-                                }
+                                reauth_password.set(String::new());
+                                reauth_code.set(String::new());
+                                pending.set(Some(AppPasswordPending::Revoke {
+                                    id,
+                                    name: name_for_pending,
+                                }));
                             });
                         }))
                         .into_element()

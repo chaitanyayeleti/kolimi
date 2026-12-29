@@ -1,5 +1,6 @@
 //! Badges, status dots, progress, spinners, skeletons and toasts.
 
+use nsh_core::AccessibilityValue;
 use nsh_core::element::SharedString;
 use nsh_core::prelude::*;
 
@@ -78,7 +79,19 @@ pub fn dot(tone: impl IntoReactive<Tone>, size: f32) -> impl IntoElement {
 pub fn progress_bar(value: impl IntoReactive<f32>) -> impl IntoElement {
     let value = value.into_reactive();
     let fill = value.clone();
+    let accessible = value.clone();
     view()
+        .role(AccessibilityRole::Progressbar)
+        .label("Progress")
+        .accessibility_value(move || {
+            let now = accessible.get().clamp(0.0, 100.0);
+            Some(AccessibilityValue {
+                min: Some(0.0),
+                max: Some(100.0),
+                now: Some(now),
+                ..AccessibilityValue::default()
+            })
+        })
         .h(px(6.0))
         .w_full()
         .rounded(px(radius::PILL))

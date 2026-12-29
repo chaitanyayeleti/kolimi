@@ -142,6 +142,36 @@ pub fn main_server() -> Signal<String> {
     global::<String>()
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub struct ActiveAccount(pub Option<(String, String)>);
+
+pub fn active_account() -> Signal<ActiveAccount> {
+    global::<ActiveAccount>()
+}
+
+/// The active account, falling back to the first account on the active server
+/// (or the first account overall) if the remembered one was removed.
+pub fn current_account() -> Option<(String, String)> {
+    let active = active_account().get().0;
+    settings().with(|settings| {
+        if let Some((server, username)) = active
+            && settings
+                .accounts
+                .iter()
+                .any(|account| account.server == server && account.username == username)
+        {
+            return Some((server, username));
+        }
+        let server = main_server().get();
+        settings
+            .accounts
+            .iter()
+            .find(|account| account.server == server)
+            .or_else(|| settings.accounts.first())
+            .map(|account| (account.server.clone(), account.username.clone()))
+    })
+}
+
 pub fn security_target() -> Signal<SecurityTarget> {
     global::<SecurityTarget>()
 }
@@ -216,6 +246,12 @@ pub fn init() {
     settings().set(loaded.clone());
     activity_log().set(activity::load());
     main_server().set(first_server.clone());
+    active_account().set(ActiveAccount(
+        loaded
+            .accounts
+            .first()
+            .map(|account| (account.server.clone(), account.username.clone())),
+    ));
     status().set(SyncStatus::default());
 
     let start_hidden = std::env::args().any(|arg| arg == "--hidden")
@@ -1646,9 +1682,11 @@ pub fn open_security_window(server: &str, username: &str) {
     security_open().set(true);
 }
 
-pub fn open_account_window(server: &str) -> Result<(), String> {
+pub fn open_account_window(server: &str, username: &str) -> Result<(), String> {
     let url = config::validate_server_url(server)?;
-    main_server().set(config::normalize_server(url.as_str()));
+    let normalized = config::normalize_server(url.as_str());
+    main_server().set(normalized.clone());
+    active_account().set(ActiveAccount(Some((normalized, username.to_string()))));
     if !(main_open().get_untracked() && focus_main_window()) {
         main_open().set(true);
     }
@@ -1686,10 +1724,10 @@ pub fn open_first_account() {
         .get_untracked()
         .accounts
         .first()
-        .map(|account| account.server.clone());
+        .map(|account| (account.server.clone(), account.username.clone()));
     match first {
-        Some(server) => {
-            if let Err(err) = open_account_window(&server) {
+        Some((server, username)) => {
+            if let Err(err) = open_account_window(&server, &username) {
                 error(err);
                 open_settings_window();
             }
@@ -1788,6 +1826,7 @@ async fn sign_in_work(
             password: account_password.clone(),
             e2ee_passphrase,
             app_password: app_password.clone(),
+            updated_at_ms: 0,
         },
     );
     let _ = (account_password, app_password);
@@ -1841,6 +1880,9 @@ pub async fn sign_in(
             if main_server().get_untracked().is_empty() {
                 main_server().set(server.clone());
             }
+            if active_account().get_untracked().0.is_none() {
+                active_account().set(ActiveAccount(Some((server.clone(), username.clone()))));
+            }
             refresh_account_meta();
             run_sync();
             Ok(false)
@@ -1867,6 +1909,10 @@ pub async fn complete_pairing(
     }
     let key = account_key(&server, &username);
     let previous = secrets::keyring_get(&key);
+    let old_app_password = previous
+        .as_ref()
+        .and_then(|secrets| secrets.app_password.clone())
+        .filter(|old| old != &token);
     let e2ee_passphrase = previous.and_then(|secrets| secrets.e2ee_passphrase);
     secrets::store_secrets(
         &key,
@@ -1874,8 +1920,16 @@ pub async fn complete_pairing(
             password: String::new(),
             e2ee_passphrase,
             app_password: Some(token),
+            updated_at_ms: 0,
         },
     );
+    if let Some(old) = old_app_password {
+        let revoke_server = server.clone();
+        let revoke_username = username.clone();
+        drop(background(async move {
+            auth::revoke_app_password(&revoke_server, &revoke_username, &old).await;
+        }));
+    }
     mutate_settings(|settings| {
         if !settings
             .accounts
@@ -1894,6 +1948,9 @@ pub async fn complete_pairing(
     if main_server().get_untracked().is_empty() {
         main_server().set(server.clone());
     }
+    if active_account().get_untracked().0.is_none() {
+        active_account().set(ActiveAccount(Some((server.clone(), username.clone()))));
+    }
     refresh_account_meta();
     run_sync();
     Ok(())
@@ -1905,12 +1962,15 @@ pub async fn sign_out(server: String, username: String) {
     let username_clone = username.clone();
     let result = background(async move {
         let key = account_key(&server_clone, &username_clone);
-        if let Some(secrets) = secrets::keyring_get(&key)
-            && let Some(password) = secrets.app_password.as_deref()
-        {
-            auth::revoke_app_password(&server_clone, &username_clone, password).await;
-        }
+        let old_password = secrets::keyring_get(&key).and_then(|secrets| secrets.app_password);
         secrets::forget_password(&key);
+        if let Some(password) = old_password {
+            // Best-effort server revocation must not hold local sign-out
+            // hostage when the server is unreachable.
+            drop(background(async move {
+                auth::revoke_app_password(&server_clone, &username_clone, &password).await;
+            }));
+        }
     })
     .await;
     if let Err(error) = result {
@@ -1943,36 +2003,48 @@ pub async fn remove_account(server: String, username: String) -> Result<(), Stri
     };
     background(async move {
         let key = account_key(&server_clone, &username_clone);
-        if let Some(secrets) = secrets::keyring_get(&key)
-            && let Some(password) = secrets.app_password.as_deref()
-        {
-            auth::revoke_app_password(&server_clone, &username_clone, password).await;
-        }
+        let old_password = secrets::keyring_get(&key).and_then(|secrets| secrets.app_password);
         for dir in &local_dirs {
             let _ = kolimi_sync::forget_device(dir);
         }
         secrets::delete_secrets(&key);
+        if let Some(password) = old_password {
+            drop(background(async move {
+                auth::revoke_app_password(&server_clone, &username_clone, &password).await;
+            }));
+        }
     })
     .await
     .map_err(|error| format!("remove account task failed: {error}"))?;
+    let was_active = active_account()
+        .get_untracked()
+        .0
+        .as_ref()
+        .is_some_and(|(s, u)| s == &server && u == &username);
     mutate_settings(|settings| {
         settings
             .accounts
             .retain(|account| !(account.server == server && account.username == username));
-        if settings
-            .accounts
-            .iter()
-            .all(|account| account.server != main_server().get_untracked())
-        {
-            let next = settings
-                .accounts
-                .first()
-                .map(|account| account.server.clone())
-                .unwrap_or_default();
-            main_server().set(next);
-        }
         Ok(())
     })?;
+    let remaining = settings().get_untracked().accounts;
+    if was_active || active_account().get_untracked().0.is_none() {
+        active_account().set(ActiveAccount(
+            remaining
+                .first()
+                .map(|account| (account.server.clone(), account.username.clone())),
+        ));
+    }
+    if remaining
+        .iter()
+        .all(|account| account.server != main_server().get_untracked())
+    {
+        let next = remaining
+            .first()
+            .map(|account| account.server.clone())
+            .unwrap_or_default();
+        main_server().set(next);
+    }
     refresh_account_meta();
     run_sync();
     Ok(())
@@ -2163,14 +2235,11 @@ pub async fn set_e2ee_passphrase(
     let pass = passphrase.clone();
     background(async move {
         let key = account_key(&server_clone, &username_clone);
-        let mut secrets = secrets::keyring_get(&key)
+        let secrets = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
             .ok_or_else(|| "sign in to this account first".to_string())?;
         if !pass.trim().is_empty() {
-            let local = account
-                .pairs
-                .first()
-                .map(|pair| PathBuf::from(&pair.local_dir))
-                .unwrap_or_else(|| account_state_dir(&account.server, &account.username));
+            let local = e2ee_local_dir(&account);
             let mut config = account_config(&account, &secrets, local);
             config.e2ee = Some(kolimi_sync::E2eeOptions {
                 passphrase: Some(pass.clone()),
@@ -2183,8 +2252,17 @@ pub async fn set_e2ee_passphrase(
                 .await
                 .map_err(|error| error.to_string())?;
         }
-        secrets.e2ee_passphrase = if pass.is_empty() { None } else { Some(pass) };
-        let stored = secrets::store_secrets(&key, &secrets);
+        // Re-read after the await so a concurrent sign-out/removal is not
+        // undone by writing back a stale secrets snapshot.
+        let mut latest = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "account signed out or was removed".to_string())?;
+        latest.e2ee_passphrase = if pass.trim().is_empty() {
+            None
+        } else {
+            Some(pass)
+        };
+        let stored = secrets::store_secrets(&key, &latest);
         if stored == SecretStorage::File {
             log::warn!("E2EE passphrase could not be stored in a keychain");
         }
@@ -2226,9 +2304,11 @@ pub async fn setup_e2ee(
         let recovery = kolimi_sync::setup_keyring(&config, &pass)
             .await
             .map_err(|error| error.to_string())?;
-        let mut secrets = secrets;
-        secrets.e2ee_passphrase = Some(pass);
-        secrets::store_secrets(&key, &secrets);
+        let mut latest = secrets::keyring_get(&key)
+            .filter(Secrets::signed_in)
+            .ok_or_else(|| "account signed out or was removed".to_string())?;
+        latest.e2ee_passphrase = Some(pass);
+        secrets::store_secrets(&key, &latest);
         Ok(recovery)
     })
     .await

@@ -56,6 +56,15 @@ pub fn checkbox_row(
 ) -> impl IntoElement {
     base_button()
         .role(AccessibilityRole::Checkbox)
+        .accessibility_label(label)
+        .accessibility_state(move || AccessibilityState {
+            checked: Some(if checked.get() {
+                nsh_core::Checked::True
+            } else {
+                nsh_core::Checked::False
+            }),
+            ..AccessibilityState::default()
+        })
         .on_press(move || {
             let next = !checked.get_untracked();
             checked.set(next);

@@ -197,12 +197,14 @@ pub fn file_tile(
 }
 
 /// One row in the upload/download transfer tray.
+#[allow(clippy::too_many_arguments)]
 pub fn transfer_item(
     glyph: Icon,
     name: impl IntoReactive<SharedString>,
     detail: impl IntoReactive<SharedString>,
     progress: impl IntoReactive<f32>,
     retryable: impl IntoReactive<bool>,
+    retry_label: &'static str,
     on_retry: impl Fn() + 'static,
     on_close: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -248,7 +250,7 @@ pub fn transfer_item(
                         let on_retry = Rc::clone(&on_retry);
                         icon_button(
                             Icon::Refresh,
-                            "Retry upload",
+                            retry_label,
                             ButtonKind::Ghost,
                             false,
                             move || on_retry(),

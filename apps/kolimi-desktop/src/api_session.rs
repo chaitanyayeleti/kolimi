@@ -319,10 +319,46 @@ impl SessionClient {
     // -- admin ------------------------------------------------------------
 
     pub async fn list_users(&self, limit: u32) -> Result<UsersPage, ApiError> {
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("limit", &limit.to_string())
-            .finish();
-        self.get(&format!("/api/users?{query}")).await
+        let page_limit = limit.clamp(1, 1000);
+        let make_query = |cursor: Option<i64>| {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("limit", &page_limit.to_string());
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", &cursor.to_string());
+            }
+            query.finish()
+        };
+        let first: UsersPage = self
+            .get(&format!("/api/users?{}", make_query(None)))
+            .await?;
+        let mut users = first.users;
+        let mut cursor = first.next_cursor;
+        let mut has_more = first.has_more;
+        let mut pages = 0_usize;
+        while has_more {
+            let Some(next_cursor) = cursor else {
+                break;
+            };
+            pages += 1;
+            if pages > 1000 {
+                break;
+            }
+            let page: UsersPage = self
+                .get(&format!("/api/users?{}", make_query(Some(next_cursor))))
+                .await?;
+            let moved = !page.users.is_empty();
+            users.extend(page.users);
+            cursor = page.next_cursor;
+            has_more = page.has_more;
+            if !moved && !has_more {
+                break;
+            }
+        }
+        Ok(UsersPage {
+            users,
+            next_cursor: None,
+            has_more: false,
+        })
     }
 
     pub async fn create_user(&self, new_user: &NewAdminUser) -> Result<AdminUser, ApiError> {
