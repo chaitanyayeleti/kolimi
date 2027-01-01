@@ -344,7 +344,13 @@ fn toolbar() -> impl IntoElement {
             when(
                 move || files_state.with(|state| state.selecting),
                 move || {
-                    let count = files_state.with(|state| state.selected.len());
+                    let count_label = move || {
+                        format!(
+                            "{} selected",
+                            files_state.with(|state| state.selected.len())
+                        )
+                    };
+                    let none_selected = move || files_state.with(|state| state.selected.is_empty());
                     view()
                         .flex_row()
                         .items_center()
@@ -356,7 +362,7 @@ fn toolbar() -> impl IntoElement {
                         .border_1()
                         .border_color(BORDER)
                         .child(
-                            text(format!("{count} selected"))
+                            text(count_label)
                                 .text_size(px(type_size::SMALL))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(FG),
@@ -364,19 +370,19 @@ fn toolbar() -> impl IntoElement {
                         .child(button(
                             "Move",
                             ButtonKind::Secondary,
-                            move || count == 0,
+                            none_selected,
                             files::move_selected,
                         ))
                         .child(button(
                             "Copy",
                             ButtonKind::Secondary,
-                            move || count == 0,
+                            none_selected,
                             files::copy_selected,
                         ))
                         .child(button(
                             "Move to trash",
                             ButtonKind::Danger,
-                            move || count == 0,
+                            none_selected,
                             files::trash_selected,
                         ))
                 },
