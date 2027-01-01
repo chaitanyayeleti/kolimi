@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# AOSP (no Google APIs) emulator smoke for the Phase A0 Android APK.
+# AOSP (no Google APIs) emulator smoke for the Android APK (A0 pipeline + A3 app).
 # Run by .github/workflows/android-ci.yml on a CI emulator only.
 set -euo pipefail
 
@@ -59,7 +59,7 @@ for expected in "Connect your self-hosted server" "Server URL" "Username" "Sign 
   fi
 done
 adb shell screencap -p /data/local/tmp/kolimi.png
-adb pull /data/local/tmp/kolimi.png "$OUT/kolimi-a2.png"
+adb pull /data/local/tmp/kolimi.png "$OUT/kolimi-a3.png"
 
 # Rotate the emulator and verify the activity survives and still renders.
 adb shell settings put system accelerometer_rotation 0

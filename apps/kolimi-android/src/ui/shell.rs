@@ -1,20 +1,25 @@
-//! Android mobile shell: top bar, tabbed content and bottom navigation.
+//! Android mobile shell: top bar, tabbed content, full-screen pages and
+//! bottom navigation.
 
+use nsh_base::{alert_dialog, button as base_button};
 use nsh_core::prelude::*;
 
 use kolimi_nsh_ui::kit::prelude::*;
 
-use super::notice_bar;
+use super::{files, notice_bar, pages, transfers};
+use crate::store::files::{self as files_store, OpenPage};
+use crate::store::recent::{self, RecentEntry};
 use crate::store::{self, Section};
 
 pub fn screen() -> impl IntoElement {
+    let page = files_store::open_page();
     view().flex_1().bg(BACKGROUND).text_color(FG).child(
         view()
             .flex_col()
             .flex_1()
-            .child(top_bar())
+            .child(when(move || page.get() == OpenPage::None, top_bar).otherwise(view))
             .child(content())
-            .child(bottom_nav()),
+            .child(when(move || page.get() == OpenPage::None, bottom_nav).otherwise(view)),
     )
 }
 
@@ -35,6 +40,7 @@ fn top_bar() -> impl IntoElement {
             view()
                 .flex_col()
                 .flex_1()
+                .min_w(px(0.0))
                 .gap(px(2.0))
                 .child(
                     text("Kolimi")
@@ -59,201 +65,168 @@ fn top_bar() -> impl IntoElement {
 }
 
 fn content() -> impl IntoElement {
+    let page = files_store::open_page();
     let section = store::ui_state();
     view()
         .flex_col()
         .flex_1()
-        .child(
-            when(
-                move || section.with(|state| state.section) == Section::Files,
-                files_screen,
-            )
-            .otherwise(view),
-        )
-        .child(
-            when(
-                move || section.with(|state| state.section) == Section::Shared,
-                shared_screen,
-            )
-            .otherwise(view),
-        )
-        .child(
-            when(
-                move || section.with(|state| state.section) == Section::Recent,
-                recent_screen,
-            )
-            .otherwise(view),
-        )
-        .child(
-            when(
-                move || section.with(|state| state.section) == Section::Settings,
-                settings_screen,
-            )
-            .otherwise(view),
-        )
-}
-
-fn muted_card(title: &'static str, body: &'static str) -> impl IntoElement {
-    card()
-        .gap(px(space::SM))
-        .child(section_header(title, body))
-        .child(muted_text("Coming in a later Android phase."))
+        .min_h(px(0.0))
+        .child(dynamic(move || match page.get() {
+            OpenPage::Preview => pages::preview_screen().into_element(),
+            OpenPage::Destination => pages::destination_screen().into_element(),
+            OpenPage::Trash => pages::trash_screen().into_element(),
+            OpenPage::Versions => pages::versions_screen().into_element(),
+            OpenPage::Search => pages::search_screen().into_element(),
+            OpenPage::None => match section.with(|state| state.section) {
+                Section::Files => files::screen().into_element(),
+                Section::Shared => shared_screen().into_element(),
+                Section::Recent => recent_screen().into_element(),
+                Section::Settings => settings_screen().into_element(),
+            },
+        }))
 }
 
 fn shared_screen() -> impl IntoElement {
-    scroll()
-        .flex_1()
-        .child(view().p(px(space::LG)).gap(px(space::LG)).child(muted_card(
-            "Shared",
-            "Received shares, owned shares and public links will appear here in Phase A4.",
-        )))
+    scroll().flex_1().child(
+        view()
+            .p(px(space::LG))
+            .gap(px(space::LG))
+            .child(notice_bar())
+            .child(
+                card()
+                    .gap(px(space::SM))
+                    .child(section_header(
+                        "Shared",
+                        "Received shares, owned shares and public links will appear here in Phase A4.",
+                    ))
+                    .child(muted_text("Coming in a later Android phase.")),
+            ),
+    )
+}
+
+fn clear_recent_prompt() {
+    let answer = alert_dialog()
+        .title("Clear recent files?")
+        .description("Removes the local list of recently opened files.")
+        .cancel("cancel", "Cancel")
+        .destructive("clear", "Clear")
+        .show();
+    store::spawn_detached(async move {
+        if answer
+            .await
+            .is_ok_and(|answer| answer.action.as_deref() == Some("clear"))
+        {
+            recent::clear();
+        }
+    });
+}
+
+fn recent_row(entry: RecentEntry) -> impl IntoElement {
+    let is_dir = entry.is_dir();
+    let name = entry.name.clone();
+    let press_entry = entry.clone();
+    base_button()
+        .accessibility_label(format!("Open recent {name}"))
+        .on_press(move || files_store::open_recent(press_entry.clone()))
+        .w_full()
+        .h(px(54.0))
+        .px(px(space::MD))
+        .flex_row()
+        .items_center()
+        .gap(px(space::MD))
+        .rounded(px(radius::CONTROL))
+        .bg(SURFACE_2)
+        .border_1()
+        .border_color(BORDER)
+        .hover(|style| style.bg(SURFACE_3))
+        .child(
+            icon(if is_dir { Icon::Folder } else { Icon::File }, 18.0).text_color(if is_dir {
+                ACCENT
+            } else {
+                MUTED
+            }),
+        )
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text(name)
+                        .text_size(px(type_size::BODY))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(FG)
+                        .number_of_lines(1),
+                )
+                .child(
+                    text(entry.path.clone())
+                        .text_size(px(type_size::MICRO))
+                        .text_color(MUTED)
+                        .number_of_lines(1),
+                ),
+        )
+        .child(
+            text(kolimi_client::config::relative_time(Some(entry.opened_at)))
+                .text_size(px(type_size::MICRO))
+                .text_color(MUTED),
+        )
 }
 
 fn recent_screen() -> impl IntoElement {
-    scroll()
-        .flex_1()
-        .child(view().p(px(space::LG)).gap(px(space::LG)).child(muted_card(
-            "Recent",
-            "Recent activity and transfers will appear here in Phase A3.",
-        )))
-}
-
-fn files_screen() -> impl IntoElement {
-    let files = store::files_state();
-    let loading = move || files.with(|state| state.loading);
-    view()
-        .flex_col()
-        .flex_1()
-        .child(
+    let recent_signal = recent::recent();
+    view().flex_col().flex_1().child(
+        scroll().flex_1().child(
             view()
                 .px(px(space::LG))
-                .py(px(space::SM))
-                .flex_row()
-                .items_center()
-                .gap(px(space::SM))
-                .child(button(
-                    "Up",
-                    ButtonKind::Ghost,
-                    move || files.with(|state| state.path.is_empty() || state.path == "/"),
-                    crate::store::parent_folder,
-                ))
+                .py(px(space::MD))
+                .gap(px(space::LG))
+                .child(notice_bar())
                 .child(
-                    text(move || {
-                        let path = files.with(|state| state.path.clone());
-                        if path.is_empty() {
-                            "/".to_string()
-                        } else {
-                            path
-                        }
-                    })
-                    .text_size(px(type_size::SMALL))
-                    .text_color(MUTED)
-                    .flex_1()
-                    .number_of_lines(1),
+                    card()
+                        .gap(px(space::SM))
+                        .child(section_header(
+                            "Transfers",
+                            "Uploads and downloads on this device.",
+                        ))
+                        .child(transfers::panel(true)),
                 )
-                .child(button(
-                    "Refresh",
-                    ButtonKind::Ghost,
-                    loading,
-                    crate::store::refresh_files,
-                )),
-        )
-        .child(
-            scroll().flex_1().child(
-                view()
-                    .px(px(space::LG))
-                    .pb(px(space::LG))
-                    .gap(px(space::SM))
-                    .child(notice_bar())
-                    .child(when(
-                        move || files.with(|state| state.loading && !state.loaded),
-                        || card().child(muted_text("Loading files…")),
-                    ))
-                    .child(when(
-                        move || files.with(|state| !state.error.is_empty()),
-                        move || {
-                            card().child(notice(
-                                Tone::Danger,
-                                files.with(|state| state.error.clone()),
-                            ))
-                        },
-                    ))
-                    .child(when(
-                        move || {
-                            files.with(|state| {
-                                state.loaded && state.entries.is_empty() && state.error.is_empty()
-                            })
-                        },
-                        || card().child(muted_text("This folder is empty.")),
-                    ))
-                    .child(dynamic(move || {
-                        view().flex_col().gap(px(space::SM)).children(
-                            files
-                                .with(|state| state.entries.clone())
-                                .into_iter()
-                                .map(|entry| {
-                                    let is_dir = entry.kind == "dir";
-                                    let path = entry.path.clone();
-                                    let name = entry.name.clone();
-                                    let detail = if is_dir {
-                                        "Folder".to_string()
-                                    } else {
-                                        format!("{} · {} bytes", entry.kind, entry.size)
-                                    };
-                                    let badge = entry.encrypted;
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(space::SM))
-                                        .p(px(space::MD))
-                                        .rounded(px(radius::CONTROL))
-                                        .bg(SURFACE)
-                                        .border_1()
-                                        .border_color(BORDER)
-                                        .role(AccessibilityRole::Button)
-                                        .label(format!("Open {name}"))
-                                        .on_press(move || {
-                                            if is_dir {
-                                                crate::store::load_files(path.clone());
-                                            }
-                                        })
-                                        .child(
-                                            icon(
-                                                if is_dir { Icon::Folder } else { Icon::File },
-                                                20.0,
-                                            )
-                                            .text_color(if is_dir { ACCENT } else { MUTED }),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .flex_1()
-                                                .gap(px(2.0))
-                                                .child(
-                                                    text(name)
-                                                        .text_size(px(type_size::BODY))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(FG)
-                                                        .number_of_lines(1),
-                                                )
-                                                .child(
-                                                    text(detail)
-                                                        .text_size(px(type_size::MICRO))
-                                                        .text_color(MUTED),
-                                                ),
-                                        )
-                                        .when(badge, |v| {
-                                            v.child(badge_component("Encrypted", Tone::Accent))
-                                        })
-                                }),
+                .child(
+                    card()
+                        .gap(px(space::SM))
+                        .child(section_header(
+                            "Recent files",
+                            "Files and folders you opened recently.",
+                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(button(
+                                    "Clear recent",
+                                    ButtonKind::Ghost,
+                                    false,
+                                    clear_recent_prompt,
+                                )),
                         )
-                    })),
-            ),
-        )
-}
-
-fn badge_component(label: &'static str, tone: Tone) -> impl IntoElement {
-    badge(label, tone)
+                        .child(dynamic(move || {
+                            let _ = recent_signal.get();
+                            let entries = recent::visible();
+                            if entries.is_empty() {
+                                return view()
+                                    .child(muted_text("Nothing opened yet."))
+                                    .into_element();
+                            }
+                            view()
+                                .flex_col()
+                                .gap(px(space::SM))
+                                .children(entries.into_iter().map(recent_row))
+                                .into_element()
+                        })),
+                ),
+        ),
+    )
 }
 
 fn settings_screen() -> impl IntoElement {
@@ -282,11 +255,10 @@ fn settings_screen() -> impl IntoElement {
                                     let server = account.server.clone();
                                     let username = account.username.clone();
                                     let is_active = active.with(|active| {
-                                        active.0.as_ref()
-                                            == Some(&(
-                                                account.server.clone(),
-                                                account.username.clone(),
-                                            ))
+                                        active.0.as_ref().is_some_and(|(server, username)| {
+                                            server == &account.server
+                                                && username == &account.username
+                                        })
                                     });
                                     view()
                                         .flex_row()
@@ -302,7 +274,7 @@ fn settings_screen() -> impl IntoElement {
                                             let username = username.clone();
                                             move || {
                                                 if !is_active {
-                                                    crate::store::switch_account(
+                                                    store::switch_account(
                                                         server.clone(),
                                                         username.clone(),
                                                     );
@@ -314,6 +286,7 @@ fn settings_screen() -> impl IntoElement {
                                             view()
                                                 .flex_col()
                                                 .flex_1()
+                                                .min_w(px(0.0))
                                                 .gap(px(2.0))
                                                 .child(
                                                     text(username.clone())
@@ -328,15 +301,14 @@ fn settings_screen() -> impl IntoElement {
                                                         .number_of_lines(1),
                                                 ),
                                         )
-                                        .when(is_active, |v| v.child(badge("Active", Tone::Ok)))
+                                        .when(is_active, |view| {
+                                            view.child(badge("Active", Tone::Ok))
+                                        })
                                         .child(button("Sign out", ButtonKind::Ghost, false, {
                                             let server = server.clone();
                                             let username = username.clone();
                                             move || {
-                                                crate::store::sign_out(
-                                                    server.clone(),
-                                                    username.clone(),
-                                                )
+                                                store::sign_out(server.clone(), username.clone())
                                             }
                                         }))
                                 }),

@@ -1,6 +1,6 @@
 # Android client (NSH Rust) — plan and design
 
-Status: **Phase A2 complete; Phase A3 next** · Tracks issue **#11** ·
+Status: **Phase A3 complete; Phase A4 next** · Tracks issue **#11** ·
 Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi` plan.
 `crates/kolimi-ffi` remains for other consumers, but it is **not** the
 Android app architecture.
@@ -24,6 +24,15 @@ account switching/sign-out, Android Keystore-backed settings/secrets storage
 and root browsing with folder navigation. Headless tests cover sign-in
 against a stub server, Keystore-backed secret storage and tab navigation; the
 AOSP emulator smoke checks onboarding render and rotation survival.
+
+Phase A3 adds file workflows: list/grid views, sorting/filtering, selection,
+new folder, rename, move/copy destination picker, trash restore/purge, file
+versions and restore, text/image previews with external open for media,
+server search, locally persisted recent activity, chunked uploads with
+progress/cancel/retry and staging temp cleanup, and downloads with
+progress/cancel/open into app-private storage. Headless tests drive the UI
+against a stub server, including cancel cleanup and `0600` download
+permissions.
 
 Builds on: [clients.md](clients.md), [native-desktop.md](native-desktop.md),
 [decision 0002](../decisions/0002-client-stack.md), RFC 0006 (sync client),

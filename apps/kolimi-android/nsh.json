@@ -21,6 +21,7 @@
     ]
   },
   "capabilities": {
+    "picker": true,
     "openUrl": {
       "schemes": [
         "https",
