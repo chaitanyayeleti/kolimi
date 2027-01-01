@@ -1,6 +1,6 @@
 # Android client (NSH Rust) — plan and design
 
-Status: **Phase A1 complete; Phase A2 next** · Tracks issue **#11** ·
+Status: **Phase A2 complete; Phase A3 next** · Tracks issue **#11** ·
 Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi` plan.
 `crates/kolimi-ffi` remains for other consumers, but it is **not** the
 Android app architecture.
@@ -15,8 +15,15 @@ Phase A1 extracted `crates/kolimi-client` from the desktop app: typed API and
 session clients, auth helpers, portable account/config models, the
 `SecretStore`/`Secrets` contract and shared E2EE unlock/name/preview/download/
 upload/share helpers. Desktop consumes it through re-exports; Android consumes
-the shared secret-store contract today and enables the HTTP/E2EE features as
-its screens arrive.
+the shared secret-store contract and HTTP client.
+
+Phase A2 adds the Android mobile shell (Files/Shared/Recent/Settings tabs,
+safe-area shell), onboarding with password + TOTP sign-in and app-password
+creation, pasted app-password login, browser-assisted pairing via `openUrl`,
+account switching/sign-out, Android Keystore-backed settings/secrets storage
+and root browsing with folder navigation. Headless tests cover sign-in
+against a stub server, Keystore-backed secret storage and tab navigation; the
+AOSP emulator smoke checks onboarding render and rotation survival.
 
 Builds on: [clients.md](clients.md), [native-desktop.md](native-desktop.md),
 [decision 0002](../decisions/0002-client-stack.md), RFC 0006 (sync client),

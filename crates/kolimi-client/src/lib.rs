@@ -14,6 +14,8 @@ pub mod api;
 pub mod api_session;
 #[cfg(feature = "http")]
 pub mod auth;
+#[cfg(feature = "http")]
+mod http;
 
 #[cfg(feature = "e2ee")]
 pub mod e2ee;

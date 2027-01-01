@@ -51,15 +51,33 @@ fi
 if grep -q 'Kolimi' "$OUT/window.xml"; then
   echo "UI hierarchy shows Kolimi text"
 fi
-for expected in "TLS: ok" "Keystore: ok (Android Keystore" "Sync job: scheduled (id 1001)"; do
+for expected in "Connect your self-hosted server" "Server URL" "Username" "Sign in"; do
   if ! grep -q "$expected" "$OUT/window.xml"; then
-    echo "UI probe missing: $expected" >&2
+    echo "onboarding UI missing: $expected" >&2
     cat "$OUT/window.xml" >&2 || true
     exit 1
   fi
 done
 adb shell screencap -p /data/local/tmp/kolimi.png
-adb pull /data/local/tmp/kolimi.png "$OUT/kolimi-a0.png"
+adb pull /data/local/tmp/kolimi.png "$OUT/kolimi-a2.png"
+
+# Rotate the emulator and verify the activity survives and still renders.
+adb shell settings put system accelerometer_rotation 0
+adb shell settings put system user_rotation 1
+sleep 2
+PID_ROTATED="$(adb shell pidof "$PACKAGE" || true)"
+if [ -z "$PID_ROTATED" ]; then
+  echo "app process died on rotation" >&2
+  exit 1
+fi
+adb shell uiautomator dump /data/local/tmp/window-rotated.xml || true
+adb pull /data/local/tmp/window-rotated.xml "$OUT/window-rotated.xml" || true
+if [ ! -s "$OUT/window-rotated.xml" ] || ! grep -q "Connect your self-hosted server" "$OUT/window-rotated.xml"; then
+  echo "onboarding UI lost after rotation" >&2
+  cat "$OUT/window-rotated.xml" >&2 || true
+  exit 1
+fi
+adb shell settings put system user_rotation 0
 
 # Force-run the A0 JobScheduler job and prove the Java JobService reaches Rust.
 if ! adb shell cmd jobscheduler run -f dev.kolimi.android 1001; then
@@ -70,6 +88,18 @@ fi
 sleep 2
 adb shell dumpsys jobscheduler > "$OUT/jobscheduler.txt" || true
 adb logcat -d > "$OUT/logcat.txt" || true
+if ! grep -q 'tls=ok (rustls + ring)' "$OUT/logcat.txt"; then
+  echo "TLS probe missing in logcat" >&2
+  exit 1
+fi
+if ! grep -q 'keystore=ok (Android Keystore AES-GCM)' "$OUT/logcat.txt"; then
+  echo "Keystore probe missing in logcat" >&2
+  exit 1
+fi
+if ! grep -q 'sync_job=scheduled (id 1001)' "$OUT/logcat.txt"; then
+  echo "JobScheduler probe missing in logcat" >&2
+  exit 1
+fi
 if ! grep -q 'SyncJobService.onStartJob' "$OUT/logcat.txt"; then
   echo "Java JobService did not start" >&2
   tail -n 120 "$OUT/logcat.txt" || true

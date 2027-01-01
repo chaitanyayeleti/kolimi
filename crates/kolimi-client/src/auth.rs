@@ -50,7 +50,7 @@ pub async fn session_login(
     code: &str,
 ) -> Result<SessionLogin, String> {
     let url = format!("{}/api/session", server.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()?
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -94,15 +94,21 @@ pub async fn session_login(
 /// Revoke a session token best-effort.
 pub async fn revoke_session(server: &str, token: &str) {
     let url = format!("{}/api/session", server.trim_end_matches('/'));
-    let client = match reqwest::Client::builder()
-        .user_agent(user_agent())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-    {
-        Ok(client) => client,
+    let client = match crate::http::client_builder() {
+        Ok(builder) => {
+            match builder
+                .user_agent(user_agent())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+            {
+                Ok(client) => client,
+                Err(error) => {
+                    log::warn!("could not build session client: {error}");
+                    return;
+                }
+            }
+        }
         Err(error) => {
             log::warn!("could not build session client: {error}");
             return;
@@ -120,7 +126,7 @@ pub async fn validate_basic_login(
     password: &str,
 ) -> Result<bool, String> {
     let url = format!("{}/api/me/usage", server.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()?
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -146,7 +152,7 @@ pub async fn create_app_password(
     name: &str,
 ) -> Result<String, String> {
     let url = format!("{}/api/me/app-passwords", server.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()?
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -196,7 +202,7 @@ pub async fn start_pairing(
     device_name: &str,
 ) -> Result<PairStart, String> {
     let url = format!("{}/api/pair/start", server.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()?
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -239,7 +245,7 @@ pub async fn start_pairing(
 /// Polls a pairing request once.
 pub async fn poll_pairing(server: &str, device_code: &str) -> Result<PairPoll, String> {
     let url = format!("{}/api/pair/poll", server.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()?
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -313,7 +319,7 @@ pub async fn accept_invite(
         return Err("Password must be at least 10 characters".to_string());
     }
     let url = format!("{}/api/invites/accept", server.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()?
         .user_agent(user_agent())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
@@ -356,15 +362,21 @@ pub async fn revoke_app_password(server: &str, username: &str, password: &str) {
         "{}/api/me/app-passwords/current",
         server.trim_end_matches('/')
     );
-    let client = match reqwest::Client::builder()
-        .user_agent(user_agent())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(30))
-        .build()
-    {
-        Ok(client) => client,
+    let client = match crate::http::client_builder() {
+        Ok(builder) => {
+            match builder
+                .user_agent(user_agent())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(30))
+                .build()
+            {
+                Ok(client) => client,
+                Err(error) => {
+                    log::warn!("could not build app-password client: {error}");
+                    return;
+                }
+            }
+        }
         Err(error) => {
             log::warn!("could not build app-password client: {error}");
             return;

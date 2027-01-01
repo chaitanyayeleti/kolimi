@@ -401,7 +401,7 @@ impl fmt::Debug for ApiClient {
 impl ApiClient {
     /// Creates a client for `server` using an app-password `token`.
     pub fn new(server: &str, username: &str, token: &str) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+        let http = crate::http::client_builder()?
             .user_agent(format!("Kolimi Desktop/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(60))
