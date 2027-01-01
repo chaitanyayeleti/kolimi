@@ -9,7 +9,7 @@ inactive AVX-512 backend. The explicitly ignored ones are listed in
 
 ## Unmaintained warnings reported by cargo-audit
 
-`cargo audit` also reports these five unmaintained crates as warnings. They
+`cargo audit` also reports these six unmaintained crates as warnings. They
 are not vulnerabilities and are not ignored in `.cargo/audit.toml`; keep
 them visible and revisit when the upstream dependency moves.
 
@@ -17,7 +17,8 @@ them visible and revisit when the upstream dependency moves.
 | --- | --- | --- | --- |
 | RUSTSEC-2026-0374 | `basic-toml` 0.1.10 | `askama_derive` → `uniffi_bindgen` (build-time FFI binding generation) | uniffi/askama updates |
 | RUSTSEC-2026-0173 | `proc-macro-error2` 2.0.1 | `hax-lib-macros` → `libcrux-sha3` → `hpke-rs` → `openmls_rust_crypto` (MLS build graph) | upstream updates the macro |
-| RUSTSEC-2026-0370 | `zvariant` 5.15.0 | `keyring` keystore feature (Secret Service); glibc releases/desktop, not server core | keyring/zbus updates |
+| RUSTSEC-2026-0543 | `chrono` 0.4.45 | `icalendar` 0.17 → `kolimi-webdav` (CalDAV date handling) | icalendar/chrono updates |
+| RUSTSEC-2026-0370 | `zvariant` 5.15.3 | `keyring` keystore feature (Secret Service); glibc releases/desktop, not server core | keyring/zbus updates |
 | RUSTSEC-2026-0371 | `zbus_names` 4.3.4 | same keystore path | keyring/zbus updates |
 | RUSTSEC-2026-0372 | `zvariant_derive` 5.15.0 | same keystore path (proc-macro) | keyring/zbus updates |
 
