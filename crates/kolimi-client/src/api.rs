@@ -1351,6 +1351,7 @@ pub fn join_remote_path(parent: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;

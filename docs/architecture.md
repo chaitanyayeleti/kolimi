@@ -1,7 +1,7 @@
 # Architecture
 
 Kolimi ships **one server binary** on purpose — no PHP-FPM, nginx, Redis or
-MySQL chain. The workspace has **15 crates** with a strict dependency
+MySQL chain. The workspace has **16 crates** with a strict dependency
 direction; `apps/kolimi-desktop` (Native Shell / NSH) and `fuzz` are separate
 workspaces with their own lockfiles.
 
@@ -30,6 +30,10 @@ workspaces with their own lockfiles.
 - **The desktop client is a separate workspace.** The Native Shell (NSH)/GTK
   dependency tree never touches the server build. The desktop UI is native
   Rust with no WebView.
+- **UI-free client logic is shared.** `kolimi-client` holds the HTTP/auth
+  client, portable account settings, `SecretStore` contract and E2EE helpers
+  used by the desktop and Android clients; it never depends on NSH or OS
+  paths/keychains.
 
 ## Crate map
 
@@ -49,8 +53,9 @@ workspaces with their own lockfiles.
 | `kolimi-ui` | Leptos web UI, compiled to wasm and embedded as assets | `chunk`, `crypto`, `mls` (wasm only) |
 | `kolimi-sync` | Desktop sync core + `kolimi-sync` CLI | `chunk`, `crypto`, `mls` |
 | `kolimi-ffi` | UniFFI bindings for mobile shells | `crypto`, `sync` |
+| `kolimi-client` | Shared UI-free client core: API/auth, portable config, secret-store trait and E2EE helpers | `chunk`, `crypto`, `sync` (feature-gated HTTP/E2EE) |
 | `kolimi-server` | HTTP routes, `AppState`, janitor, metrics, binary | all workspace crates |
-| `apps/kolimi-desktop` | NSH Rust desktop client (separate workspace) | `sync`, `kolimi-nsh-ui` + OS keychain |
+| `apps/kolimi-desktop` | NSH Rust desktop client (separate workspace) | `client`, `sync`, `kolimi-nsh-ui` + OS keychain |
 | `apps/kolimi-nsh-ui` | Shared NSH design tokens and component kit (separate workspace) | `nsh-core`, `nsh-base` |
 | `fuzz` | cargo-fuzz targets (separate nightly workspace) | selected crates |
 

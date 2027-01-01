@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/kolimi-auth",
     "crates/kolimi-chunk",
+    "crates/kolimi-client",
     "crates/kolimi-crypto",
     "crates/kolimi-db",
     "crates/kolimi-ffi",

@@ -13,6 +13,7 @@ publish = false
 [workspace]
 
 [dependencies]
+kolimi-client = { path = "../../crates/kolimi-client", default-features = false }
 kolimi-nsh-ui = { path = "../kolimi-nsh-ui" }
 nsh-base = { version = "0.12.0", default-features = false }
 nsh-core = "0.12.0"

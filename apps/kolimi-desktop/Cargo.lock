@@ -2865,6 +2865,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kolimi-client"
+version = "0.7.3"
+dependencies = [
+ "base64 0.23.1",
+ "fastcdc",
+ "futures-util",
+ "kolimi-chunk",
+ "kolimi-crypto",
+ "kolimi-sync",
+ "log",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "kolimi-crypto"
 version = "0.7.3"
 dependencies = [
@@ -2894,6 +2913,7 @@ dependencies = [
  "hmac 0.12.1",
  "keyring",
  "kolimi-chunk",
+ "kolimi-client",
  "kolimi-crypto",
  "kolimi-nsh-ui",
  "kolimi-sync",

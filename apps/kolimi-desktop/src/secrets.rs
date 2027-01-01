@@ -5,35 +5,9 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
-
 use crate::config::{V1Config, account_key};
 
-/// Secrets kept in the OS keychain.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Secrets {
-    /// Empty when the account is signed out but the E2EE passphrase is kept.
-    #[serde(default)]
-    pub password: String,
-    #[serde(default)]
-    pub e2ee_passphrase: Option<String>,
-    /// Long-lived per-device app password used for background sync.
-    #[serde(default)]
-    pub app_password: Option<String>,
-    /// Monotonic write marker so newer copies win if a backend is stale.
-    #[serde(default)]
-    pub updated_at_ms: i64,
-}
-
-impl Secrets {
-    pub fn signed_in(&self) -> bool {
-        !self.password.is_empty() || self.app_password.is_some()
-    }
-
-    pub fn sync_password(&self) -> &str {
-        self.app_password.as_deref().unwrap_or(&self.password)
-    }
-}
+pub use kolimi_client::secrets::{SecretStore, Secrets};
 
 /// Keychain service name for secret entries.
 pub const KEYRING_SERVICE: &str = "kolimi-desktop";
@@ -203,6 +177,33 @@ fn session_get(key: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Desktop `SecretStore` implementation backed by the OS keychain, session
+/// keyring and `0600` fallback file (JSON-encoded `Secrets` payloads).
+pub struct DesktopSecretStore;
+
+impl SecretStore for DesktopSecretStore {
+    fn put(&self, alias: &str, secret: &[u8]) -> Result<(), String> {
+        let value: Secrets = serde_json::from_slice(secret)
+            .map_err(|error| format!("invalid desktop secret payload: {error}"))?;
+        store_secrets(alias, &value);
+        Ok(())
+    }
+
+    fn get(&self, alias: &str) -> Result<Option<Vec<u8>>, String> {
+        match keyring_get(alias) {
+            Some(value) => serde_json::to_vec(&value)
+                .map(Some)
+                .map_err(|error| format!("encode desktop secret: {error}")),
+            None => Ok(None),
+        }
+    }
+
+    fn remove(&self, alias: &str) -> Result<(), String> {
+        delete_secrets(alias);
+        Ok(())
+    }
+}
+
 /// Moves v1 secrets from the bare server URL key to `user@server`, or adopts
 /// inline secrets if the v1 file held them.
 pub fn migrate_v1(v1: &V1Config) {
@@ -346,36 +347,6 @@ mod keyctl {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn secrets_accept_an_app_password_without_a_password() {
-        let app_only = Secrets {
-            password: String::new(),
-            e2ee_passphrase: None,
-            app_password: Some("app-password".to_string()),
-            updated_at_ms: 0,
-        };
-        assert!(app_only.signed_in());
-        assert_eq!(app_only.sync_password(), "app-password");
-
-        let password_only = Secrets {
-            password: "account-password".to_string(),
-            e2ee_passphrase: None,
-            app_password: None,
-            updated_at_ms: 0,
-        };
-        assert!(password_only.signed_in());
-        assert_eq!(password_only.sync_password(), "account-password");
-
-        let signed_out = Secrets {
-            password: String::new(),
-            e2ee_passphrase: Some("pp".to_string()),
-            app_password: None,
-            updated_at_ms: 0,
-        };
-        assert!(!signed_out.signed_in());
-    }
 
     #[test]
     #[cfg(target_os = "linux")]

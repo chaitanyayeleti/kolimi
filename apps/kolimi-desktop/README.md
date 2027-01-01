@@ -148,9 +148,8 @@ PR labelled `desktop-package`.
 src/
   main.rs           nsh_platform_* run_app entry
   lib.rs            App root: native windows, tray, shortcuts
-  config.rs         desktop.json, v1 migration, paths, autostart, status model
-  secrets.rs        keychain / session keyring / fallback, v1 secret migration
-  auth.rs           /api/session login, Basic validation, app passwords
+  config.rs         desktop paths/settings I/O/status; portable models re-exported
+  secrets.rs        keychain / session keyring / fallback implementing shared SecretStore
   store.rs          reactive state + commands (sync, accounts, E2EE, MLS, devices)
   ui/
     shell.rs        main native shell: sidebar, header, palette, tray, status
@@ -169,3 +168,7 @@ nsh.json            app metadata, capabilities and store/package metadata
 `apps/kolimi-nsh-ui` is a standalone NSH crate (its own workspace, excluded
 from the server workspace) holding the adaptive design tokens and component
 kit shared by the desktop, Android and web NSH clients.
+
+The UI-free API/session/auth clients, portable account settings, `SecretStore`
+contract and E2EE helpers live in the root workspace crate
+`crates/kolimi-client`, shared with Android and future clients.

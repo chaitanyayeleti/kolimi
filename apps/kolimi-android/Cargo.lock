@@ -1191,6 +1191,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "jni 0.21.1",
+ "kolimi-client",
  "kolimi-nsh-ui",
  "log",
  "ndk-context",
@@ -1199,6 +1200,15 @@ dependencies = [
  "nsh-engine",
  "nsh-testing",
  "rustls",
+]
+
+[[package]]
+name = "kolimi-client"
+version = "0.7.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]
