@@ -110,7 +110,7 @@ fn e2ee_and_sharing_flows_pass_headless() -> Result<(), String> {
         "encrypted upload notice",
     )?;
     app.wait_for("text:secret-note.txt")?;
-    let encrypted_remote = {
+    let mut encrypted_remote = {
         let state = server.state.lock().unwrap();
         let node = state
             .nodes
@@ -186,6 +186,15 @@ fn e2ee_and_sharing_flows_pass_headless() -> Result<(), String> {
         "Renamed to renamed-secret.txt",
         "encrypted rename notice",
     )?;
+    {
+        let state = server.state.lock().unwrap();
+        encrypted_remote = state
+            .nodes
+            .iter()
+            .find(|node| node.path.starts_with("/Vault/") && node.kind == "file")
+            .map(|node| node.path.clone())
+            .ok_or_else(|| "renamed encrypted node missing".to_string())?;
+    }
 
     // Encrypted public link share with password; link includes key fragment.
     press(&mut app, "Share")?;
