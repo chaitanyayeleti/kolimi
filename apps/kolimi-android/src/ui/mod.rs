@@ -1,7 +1,11 @@
-//! Mobile NSH UI: onboarding, tabbed shell, files browser and settings.
+//! Mobile NSH UI: onboarding, tabbed shell, files browser, previews and
+//! settings.
 
+mod files;
 mod onboarding;
+mod pages;
 mod shell;
+mod transfers;
 
 use nsh_core::prelude::*;
 

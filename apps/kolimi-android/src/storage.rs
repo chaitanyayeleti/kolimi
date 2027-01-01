@@ -4,13 +4,15 @@
 //! secrets are JSON-encoded and sealed through the platform `SecretStore`
 //! (Android Keystore on devices, an in-memory stub in host tests).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use kolimi_client::config::Settings;
 use kolimi_client::secrets::Secrets;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
-fn root() -> PathBuf {
+pub(crate) fn root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
         nsh_core::data_dir()
@@ -22,6 +24,71 @@ fn root() -> PathBuf {
 
 fn settings_path() -> PathBuf {
     root().join("settings.json")
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|error| format!("create {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn set_private_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("protect {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// App-private temp directory for staged uploads (created with 0700).
+pub(crate) fn temp_dir() -> Result<PathBuf, String> {
+    let dir = root().join("tmp");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// App-private Downloads directory for downloaded files (created with 0700).
+pub(crate) fn downloads_dir() -> Result<PathBuf, String> {
+    let dir = root().join("downloads");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Writes `bytes` to `path` with owner-only permissions.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    std::fs::write(path, bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
+    set_private_file(path)
+}
+
+/// Tightens permissions on a file downloaded into app-private storage.
+pub(crate) fn protect_file(path: &Path) -> Result<(), String> {
+    set_private_file(path)
+}
+
+/// Loads a small auxiliary JSON document from the data directory.
+pub(crate) fn read_aux<T: DeserializeOwned>(name: &str) -> Option<T> {
+    let bytes = std::fs::read(root().join(name)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Saves a small auxiliary JSON document atomically with `0600` permissions.
+pub(crate) fn write_aux<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
+    let dir = root();
+    ensure_private_dir(&dir)?;
+    let json = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    let tmp = dir.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, json).map_err(|error| format!("write {name}: {error}"))?;
+    set_private_file(&tmp)?;
+    std::fs::rename(&tmp, dir.join(name)).map_err(|error| format!("replace {name}: {error}"))
 }
 
 /// Loads `settings.json` from the app data directory (empty settings if

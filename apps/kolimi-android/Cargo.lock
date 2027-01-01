@@ -1383,8 +1383,11 @@ dependencies = [
  "nsh-engine",
  "nsh-testing",
  "rustls",
+ "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
