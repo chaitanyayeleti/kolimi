@@ -467,13 +467,10 @@ pub fn sign_out(server: String, username: String) {
         state.notice = format!("Signed out {username}");
         state.notice_error = false;
     });
-    match old_app_password {
-        Some(token) => {
-            spawn(async move {
-                auth::revoke_app_password(&server, &username, &token).await;
-            });
-        }
-        None => {}
+    if let Some(token) = old_app_password {
+        spawn(async move {
+            auth::revoke_app_password(&server, &username, &token).await;
+        });
     }
 }
 

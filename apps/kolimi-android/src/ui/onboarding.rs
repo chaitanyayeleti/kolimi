@@ -203,7 +203,7 @@ pub fn screen() -> impl IntoElement {
                                                         "Cancel",
                                                         ButtonKind::Ghost,
                                                         false,
-                                                        move || store::cancel_pairing(),
+                                                        store::cancel_pairing,
                                                     ))
                                             },
                                         ))

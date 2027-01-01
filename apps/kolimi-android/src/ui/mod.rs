@@ -31,5 +31,5 @@ pub(crate) fn notice_bar() -> impl IntoElement {
             notice(tone, message)
         },
     )
-    .otherwise(|| view())
+    .otherwise(view)
 }

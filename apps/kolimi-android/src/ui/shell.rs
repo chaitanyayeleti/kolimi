@@ -68,28 +68,28 @@ fn content() -> impl IntoElement {
                 move || section.with(|state| state.section) == Section::Files,
                 files_screen,
             )
-            .otherwise(|| view()),
+            .otherwise(view),
         )
         .child(
             when(
                 move || section.with(|state| state.section) == Section::Shared,
                 shared_screen,
             )
-            .otherwise(|| view()),
+            .otherwise(view),
         )
         .child(
             when(
                 move || section.with(|state| state.section) == Section::Recent,
                 recent_screen,
             )
-            .otherwise(|| view()),
+            .otherwise(view),
         )
         .child(
             when(
                 move || section.with(|state| state.section) == Section::Settings,
                 settings_screen,
             )
-            .otherwise(|| view()),
+            .otherwise(view),
         )
 }
 
