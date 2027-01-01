@@ -82,13 +82,8 @@ fn files_workflows_pass_headless() -> Result<(), String> {
                 .any(|text| text.contains("Loading folders"))
     })?;
     press(&mut app, "Move here")?;
-    wait_text(&mut app, "Moved item", "move notice").map_err(|error| {
-        format!(
-            "{error}; requests={:?}; dialogs={:?}",
-            server.requests(),
-            dialogs.titles()
-        )
-    })?;
+    wait_text(&mut app, "Moved item", "move notice")?;
+    wait_gone_text(&mut app, "Choose a destination folder.", "move page closed")?;
 
     // Verify the moved file in /Docs, then copy it back to root.
     press(&mut app, "text:Docs")?;
