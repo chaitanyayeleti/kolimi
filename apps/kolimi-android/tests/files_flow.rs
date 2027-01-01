@@ -75,7 +75,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
 
     // Verify the moved file in /Docs, then copy it back to root.
     press(&mut app, "text:Docs")?;
-    wait_text(&mut app, "text:renamed.txt", "moved file in Docs")?;
+    wait_text(&mut app, "renamed.txt", "moved file in Docs")?;
     press(&mut app, "text:renamed.txt")?;
     wait_text(&mut app, "Preview text for renamed.txt", "moved preview")?;
     press(&mut app, "Copy")?;
@@ -120,7 +120,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "Restored Archive", "restore trash notice")?;
     wait_text(&mut app, "Trash is empty.", "trash empty after restore")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "text:Archive", "restored folder in root")?;
+    wait_text(&mut app, "Archive", "restored folder in root")?;
 
     // Trash again, then permanently delete from Trash.
     press(&mut app, "Select")?;
@@ -144,7 +144,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
 
     // Text preview and versions of a file.
     press(&mut app, "text:Docs")?;
-    wait_text(&mut app, "text:notes.txt", "Docs listing")?;
+    wait_text(&mut app, "notes.txt", "Docs listing")?;
     press(&mut app, "text:notes.txt")?;
     wait_text(&mut app, "Preview text for notes.txt", "text preview")?;
     press(&mut app, "Versions")?;
@@ -156,12 +156,12 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     press(&mut app, "Restore")?;
     wait_text(&mut app, "Version restored", "restore version notice")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "text:notes.txt", "Docs after versions")?;
+    wait_text(&mut app, "notes.txt", "Docs after versions")?;
 
     press(&mut app, "text:notes.txt")?;
     wait_text(&mut app, "Preview text for notes.txt", "text preview again")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "text:notes.txt", "Docs after preview")?;
+    wait_text(&mut app, "notes.txt", "Docs after preview")?;
 
     // Unsupported preview and image preview from root.
     press(&mut app, "Up")?;

@@ -92,7 +92,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
 
     // --- Download success, permissions and Open ---
     press(&mut app, "text:Docs")?;
-    wait_text(&mut app, "text:notes.txt", "Docs listing")?;
+    wait_text(&mut app, "notes.txt", "Docs listing")?;
     press(&mut app, "text:notes.txt")?;
     wait_text(&mut app, "Preview text for notes.txt", "notes preview")?;
     press(&mut app, "Download")?;
@@ -136,7 +136,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
 
     // --- Download cancel removes partial .part file ---
     press(&mut app, "label:Files")?;
-    wait_text(&mut app, "text:notes.txt", "Docs listing again")?;
+    wait_text(&mut app, "notes.txt", "Docs listing again")?;
     press(&mut app, "Up")?;
     wait_text(&mut app, "hello.txt", "root for slow download")?;
     server.state.lock().unwrap().slow_download_ms = 1_500;
