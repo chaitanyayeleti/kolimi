@@ -927,6 +927,7 @@ pub fn install_shortcuts() {
 pub fn window() -> Window {
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
     attributes.min_size = Some(Some(size(px(960.0), px(600.0))));
+    attributes.smooth_wheel = Some(true);
     app_window()
         .id("main")
         .title("Kolimi")
@@ -5303,6 +5304,8 @@ fn search_workspace() -> impl IntoElement {
                                 .on_change(move |text: &str| {
                                     search_ui().update(|state| state.query = text.to_owned());
                                 })
+                                .spell_check(false)
+                                .auto_correct(false)
                                 .on_submit(move |_: &str| submit_search())
                                 .placeholder("Search filenames and file contents…")
                                 .placeholder_color(move || color(FAINT))
@@ -6240,6 +6243,8 @@ fn share_expiry_choices() -> impl IntoElement {
 
 fn share_input(input: nsh_base::Input) -> nsh_base::Input {
     input
+        .spell_check(false)
+        .auto_correct(false)
         .placeholder_color(move || color(FAINT))
         .caret_color(move || color(ACCENT))
         .selection_color(move || color(ACCENT).opacity(0.28))
@@ -7873,6 +7878,8 @@ fn prompt_overlay() -> impl IntoElement {
                         .on_change(move |text: &str| {
                             state.update(|prompt| prompt.value = text.to_owned());
                         })
+                        .spell_check(false)
+                        .auto_correct(false)
                         .on_submit(move |_: &str| submit_prompt())
                         .placeholder(move || state.with(|prompt| prompt.placeholder.clone()))
                         .placeholder_color(move || color(FAINT))
