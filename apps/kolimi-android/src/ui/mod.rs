@@ -29,10 +29,16 @@ pub(crate) fn notice_bar() -> impl IntoElement {
     when(
         move || !ui.with(|state| state.notice.is_empty()),
         move || {
-            let message = ui.with(|state| state.notice.clone());
-            let error = ui.with(|state| state.notice_error);
-            let tone = if error { Tone::Danger } else { Tone::Accent };
-            notice(tone, message)
+            notice(
+                move || {
+                    if ui.with(|state| state.notice_error) {
+                        Tone::Danger
+                    } else {
+                        Tone::Accent
+                    }
+                },
+                move || ui.with(|state| state.notice.clone()),
+            )
         },
     )
     .otherwise(view)
