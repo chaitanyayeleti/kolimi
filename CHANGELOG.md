@@ -25,19 +25,23 @@ follow [Semantic Versioning](https://semver.org/).
 - Fixed search result leakage across account switches, stale Shared invalidation/fetch races and stale row metadata keys, Files refresh after Trash restore/purge, stale Files state after removing accounts, no-clobber download filename reservation, and atomic temp-file downloads that no longer delete existing destinations on failure.
 - Accessibility and kit fixes: checkbox checked state/labels, progressbar values, toast live region, non-interactive status pills, search focus outline, correct retry labels; fixed gallery tile selection/segmented demo and the flaky expiry test.
 
-## [Unreleased]
-
-### Changed
-- **Desktop upgraded to Native Shell 0.12.0:** updated all `nsh-*` crates and CI/release CLI pins, refreshed `apps/kolimi-desktop/Cargo.lock`, and raised the desktop app's MSRV to Rust 1.97 (the server workspace stays on 1.96). The app now uses NSH 0.12's smooth mouse-wheel scrolling on all windows and disables spellcheck/autocorrect on technical inputs (filenames, search, URLs, codes, share and prompt fields). NSH 0.12 also brings faster rendering/text/alert performance, smaller Linux and Android packages, Android 14+ font-scaling/Bold-text fixes, TalkBack/VoiceOver accessibility improvements, interruptible motion and reduce-motion coverage; the desktop manifest/packaging and Android plan reflect 0.12.0.
+## [0.8.6] - 2027-01-01
 
 ### Added
 - **Native desktop audio/video previews:** the inspector now previews audio (mp3, wav, ogg/opus, flac, m4a, aac) with play/pause, elapsed/duration progress and error fallback, and video (mp4/m4v, webm, mov, mkv) with native controls using NSH 0.12 media views. Plaintext files and decrypted encrypted files up to 20 MiB are loaded in memory as data URIs (no plaintext temp files or logs); larger files, unsupported codecs and player failures fall back to **Download to open**. The live E2E covers WAV audio preview playback/pause. Visual PDF/Office rendering remains future work in issue #55.
 - **Fast prebuilt AUR package (`kolimi-desktop-bin`):** the release workflow now publishes a second AUR package that installs the prebuilt `Kolimi-linux-x86_64.tar.gz` release tarball in seconds (no Rust/NSH compile), while `kolimi-desktop` remains the source package for aarch64 and source builds. `docs/install.md` recommends the prebuilt package by default.
-- **Browser passkey-PRF keyring wrap (issue #16):** browser passkey registration requests the WebAuthn PRF extension, and **Settings → Encryption** can add/replace a passkey PRF wrap (salt and credential ID stored in the MAC-protected keyring wrap) and unlock with the passkey later or from a fresh tab, without plaintext key storage. Authenticators/browsers without PRF show a clear fallback message, the PRF output is never sent to the server, and Playwright E2E covers enroll/lock/passkey unlock. `GET /api/passkeys` now includes public credential IDs so the browser can target the assertion.
 - **Full desktop live E2E (issue #57):** `apps/kolimi-desktop/tests/live.rs` now drives a throwaway server through chunked files, folder ops, versions, quota, encrypted upload/preview/download/move/link/share, user/group/link shares and revoke, received shares, browser-assisted pairing, admin users/invites/groups/quota/audit with re-auth, account security (sessions/app passwords/TOTP/password change), recent activity and cleanup. `scripts/desktop-live.sh` and a new `desktop-live` CI job build the server/sync fixtures, isolate config/secrets and remove all temp data.
 
 ### Fixed
 - Desktop detached async work now enters the Tokio runtime for polling and drops (fixing reqwest/hyper connection panics), encrypted upload/download progress callbacks run on the UI task instead of a background thread, Accounts & Sync device refresh/E2EE unlock completions use disposed-safe signal writes, and the native UI E2E no longer leaks/panics when windows close or accounts change.
+
+### Changed
+- **Desktop upgraded to Native Shell 0.12.0:** updated all `nsh-*` crates and CI/release CLI pins, refreshed `apps/kolimi-desktop/Cargo.lock`, and raised the desktop app's MSRV to Rust 1.97 (the server workspace stays on 1.96). The app now uses NSH 0.12's smooth mouse-wheel scrolling on all windows and disables spellcheck/autocorrect on technical inputs (filenames, search, URLs, codes, share and prompt fields). NSH 0.12 also brings faster rendering/text/alert performance, smaller Linux and Android packages, Android 14+ font-scaling/Bold-text fixes, TalkBack/VoiceOver accessibility improvements, interruptible motion and reduce-motion coverage; the desktop manifest/packaging and Android plan reflect 0.12.0.
+
+## [Unreleased]
+
+### Added
+- **Browser passkey-PRF keyring wrap (issue #16):** browser passkey registration requests the WebAuthn PRF extension, and **Settings → Encryption** can add/replace a passkey PRF wrap (salt and credential ID stored in the MAC-protected keyring wrap) and unlock with the passkey later or from a fresh tab, without plaintext key storage. Authenticators/browsers without PRF show a clear fallback message, the PRF output is never sent to the server, and Playwright E2E covers enroll/lock/passkey unlock. `GET /api/passkeys` now includes public credential IDs so the browser can target the assertion.
 
 ### Changed
 - Desktop client cut over from Tauri to a pure-Rust Native Shell (NSH) app
