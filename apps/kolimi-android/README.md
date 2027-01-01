@@ -6,8 +6,11 @@ TSX/QuickJS, and no Google Play Services dependency: it targets AOSP,
 GrapheneOS, LineageOS and CalyxOS.
 
 This is the **Phase A0** skeleton: it proves the NSH Rust Android build,
-packaging, no-GMS checks and AOSP emulator launch in GitHub Actions. Sign-in,
-files, previews, sharing, E2EE and sync arrive in phases A1–A5 (see
+packaging, no-GMS checks and AOSP emulator launch in GitHub Actions, plus the
+TLS/rustls, Android Keystore (AES-GCM behind the `SecretStore` trait) and AOSP
+`JobScheduler`/`JobService` spikes. The tiny Java glue in `java/src/` is built
+to `java/build/kolimi-android-glue.jar` in CI (not committed). Sign-in, files,
+previews, sharing, E2EE and sync arrive in phases A1–A5 (see
 [`docs/plans/android.md`](../../docs/plans/android.md)).
 
 ## Hard rules

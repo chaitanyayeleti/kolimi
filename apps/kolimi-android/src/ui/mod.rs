@@ -7,6 +7,7 @@ use nsh_core::prelude::*;
 
 pub fn screen() -> impl IntoElement {
     let taps = signal(0_u32);
+    let probes = crate::platform::probe_report();
 
     view()
         .flex_1()
@@ -87,6 +88,29 @@ pub fn screen() -> impl IntoElement {
                                 || {},
                                 || {},
                             )),
+                    )
+                    .child(
+                        card()
+                            .gap(px(space::SM))
+                            .child(section_header(
+                                "Phase A0 probes",
+                                "TLS, Android Keystore and JobScheduler exercised on this device.",
+                            ))
+                            .child(
+                                text(format!("TLS: {}", probes.tls))
+                                    .text_size(px(type_size::SMALL))
+                                    .text_color(FG),
+                            )
+                            .child(
+                                text(format!("Keystore: {}", probes.keystore))
+                                    .text_size(px(type_size::SMALL))
+                                    .text_color(FG),
+                            )
+                            .child(
+                                text(format!("Sync job: {}", probes.sync_job))
+                                    .text_size(px(type_size::SMALL))
+                                    .text_color(FG),
+                            ),
                     )
                     .child(
                         card()

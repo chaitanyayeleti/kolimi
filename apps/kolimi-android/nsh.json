@@ -12,6 +12,12 @@
     "minSdk": 26,
     "targetSdk": 36,
     "allowBackup": false,
-    "usesCleartextTraffic": false
+    "usesCleartextTraffic": false,
+    "libraries": [
+      "java/build/kolimi-android-glue.jar"
+    ],
+    "application": [
+      "<service android:name=\"dev.kolimi.android.glue.SyncJobService\" android:permission=\"android.permission.BIND_JOB_SERVICE\" android:exported=\"false\"/>"
+    ]
   }
 }
