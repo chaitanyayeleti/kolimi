@@ -252,7 +252,7 @@ pub fn destination_screen() -> impl IntoElement {
                             let name = entry.name.clone();
                             list = list.child(
                                 base_button()
-                                    .label(format!("Open folder {name}"))
+                                    .accessibility_label(format!("Open folder {name}"))
                                     .on_press(move || {
                                         files::destination_open_folder(path.clone());
                                     })
@@ -630,7 +630,7 @@ pub fn search_screen() -> impl IntoElement {
                                 };
                                 let snippet = hit.snippet.clone();
                                 base_button()
-                                    .label(format!("Open result {name}"))
+                                    .accessibility_label(format!("Open result {name}"))
                                     .on_press(move || files::open_search_hit(open_hit.clone()))
                                     .w_full()
                                     .flex_col()

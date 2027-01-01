@@ -29,7 +29,7 @@ fn selection_indicator(checked: bool) -> impl IntoElement {
 
 fn row_more_button(name: String, entry: BrowseEntry) -> impl IntoElement {
     base_button()
-        .label(format!("Actions for {name}"))
+        .accessibility_label(format!("Actions for {name}"))
         .on_press(move || files::prompt_entry_actions(entry.clone()))
         .size(px(40.0))
         .flex_none()
@@ -56,7 +56,7 @@ fn entry_row(entry: BrowseEntry, selecting: bool, checked: bool) -> impl IntoEle
         .gap(px(space::SM))
         .child(
             base_button()
-                .label(format!("Open {name}"))
+                .accessibility_label(format!("Open {name}"))
                 .on_press(move || {
                     if selecting {
                         files::toggle_selected(press_entry.path.clone());
@@ -131,7 +131,7 @@ fn entry_tile(entry: BrowseEntry, selecting: bool, checked: bool) -> impl IntoEl
     let meta = files::entry_meta(&entry);
     let press_entry = entry;
     base_button()
-        .label(format!("Open {name}"))
+        .accessibility_label(format!("Open {name}"))
         .on_press(move || {
             if selecting {
                 files::toggle_selected(press_entry.path.clone());

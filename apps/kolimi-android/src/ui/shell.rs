@@ -126,7 +126,7 @@ fn recent_row(entry: RecentEntry) -> impl IntoElement {
     let name = entry.name.clone();
     let press_entry = entry.clone();
     base_button()
-        .label(format!("Open recent {name}"))
+        .accessibility_label(format!("Open recent {name}"))
         .on_press(move || files_store::open_recent(press_entry.clone()))
         .w_full()
         .h(px(54.0))
