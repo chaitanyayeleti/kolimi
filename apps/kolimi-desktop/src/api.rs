@@ -760,6 +760,44 @@ impl ApiClient {
             })
     }
 
+    /// Downloads a small file into memory through WebDAV GET, refusing
+    /// files larger than `max_bytes` without buffering them (`Ok(None)`).
+    pub async fn download_file_bytes(
+        &self,
+        path: &str,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        let response = self
+            .http
+            .get(self.dav_url(path))
+            .basic_auth(&self.username, Some(&self.token))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|error| ApiError::Network(error.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(ApiError::from_response(status, &text));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > max_bytes)
+        {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| ApiError::Network(error.to_string()))?;
+            if out.len() as u64 + chunk.len() as u64 > max_bytes {
+                return Ok(None);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(Some(out))
+    }
+
     /// Uploads a local file to `path` through WebDAV PUT, streaming chunks
     /// from disk instead of loading the whole file into memory.
     ///

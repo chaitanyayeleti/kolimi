@@ -17,6 +17,7 @@
     "notifications": true,
     "application": true,
     "clipboard": true,
+    "audio": true,
     "openUrl": {
       "schemes": ["https", "http"]
     }

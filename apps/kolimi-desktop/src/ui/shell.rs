@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use nsh_base::{alert_dialog, button as base_button, input as base_input};
+use nsh_core::audio::{AudioEvent, PlayerSettings};
 use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{Window, window as app_window};
 use nsh_core::element::on_key_with_handle;
@@ -263,9 +264,39 @@ struct PreviewKey {
 enum PreviewOutcome {
     Text(String),
     Image(String),
+    Audio { uri: String, name: String },
+    Video { uri: String, name: String },
     Unavailable(String),
     Error(String),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MediaPreviewKind {
+    Audio,
+    Video,
+}
+
+const MAX_MEDIA_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
+
+#[derive(Clone, Default, PartialEq)]
+struct AudioPreviewState {
+    job: u64,
+    playing: bool,
+    loading: bool,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    error: Option<String>,
+}
+
+enum AudioPreviewCommand {
+    Play,
+    Pause,
+    Close,
+}
+
+type AudioPreviewSender = tokio::sync::mpsc::UnboundedSender<AudioPreviewCommand>;
+
+static AUDIO_PREVIEW_CONTROL: OnceLock<Mutex<Option<(u64, AudioPreviewSender)>>> = OnceLock::new();
 
 #[derive(Clone, Default, PartialEq)]
 struct PreviewUiState {
@@ -937,6 +968,7 @@ pub fn window() -> Window {
         .on_open_change(|change| {
             if !change.open {
                 admin::lock_session();
+                stop_audio_preview();
                 store::main_open().set(false);
                 store::clear_main_window();
                 store::note_main_closed();
@@ -3099,6 +3131,171 @@ fn preview_key_for_selection() -> Option<PreviewKey> {
     })
 }
 
+fn audio_preview_ui() -> Signal<AudioPreviewState> {
+    global::<AudioPreviewState>()
+}
+
+fn stop_audio_preview() {
+    if let Some(slot) = AUDIO_PREVIEW_CONTROL.get()
+        && let Ok(mut guard) = slot.lock()
+        && let Some((_, sender)) = guard.take()
+    {
+        let _ = sender.send(AudioPreviewCommand::Close);
+    }
+    let state = audio_preview_ui();
+    if state.get_untracked() != AudioPreviewState::default() {
+        state.set(AudioPreviewState::default());
+    }
+}
+
+fn send_audio_preview_command(job: u64, command: AudioPreviewCommand) {
+    let Some(slot) = AUDIO_PREVIEW_CONTROL.get() else {
+        return;
+    };
+    let Ok(guard) = slot.lock() else {
+        return;
+    };
+    if let Some((active, sender)) = guard.as_ref()
+        && *active == job
+    {
+        let _ = sender.send(command);
+    }
+}
+
+fn update_audio_preview(job: u64, f: impl FnOnce(&mut AudioPreviewState)) {
+    let state = audio_preview_ui();
+    state.update(|current| {
+        if current.job == job {
+            f(current);
+        }
+    });
+}
+
+fn duration_millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn start_audio_preview(uri: String, job: u64) {
+    stop_audio_preview();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    if let Ok(mut guard) = AUDIO_PREVIEW_CONTROL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = Some((job, sender));
+    }
+    audio_preview_ui().set(AudioPreviewState {
+        job,
+        loading: true,
+        ..Default::default()
+    });
+    spawn_detached(async move {
+        let mut player = audio_player(&uri, PlayerSettings::default());
+        player.preload();
+        loop {
+            enum Next {
+                Command(Option<AudioPreviewCommand>),
+                Event(Option<AudioEvent>),
+            }
+            let next = tokio::select! {
+                command = receiver.recv() => Next::Command(command),
+                event = player.next() => Next::Event(event),
+            };
+            match next {
+                Next::Command(Some(AudioPreviewCommand::Play)) => player.play(),
+                Next::Command(Some(AudioPreviewCommand::Pause)) => player.pause(),
+                Next::Command(Some(AudioPreviewCommand::Close)) | Next::Command(None) => {
+                    player.close();
+                    break;
+                }
+                Next::Event(Some(event)) => update_audio_preview(job, |state| match event {
+                    AudioEvent::Load { duration } => {
+                        state.duration_ms = duration.map(duration_millis);
+                        state.loading = false;
+                    }
+                    AudioEvent::Playing => {
+                        state.playing = true;
+                        state.loading = false;
+                        state.error = None;
+                    }
+                    AudioEvent::Paused => {
+                        state.playing = false;
+                    }
+                    AudioEvent::Progress { position, duration } => {
+                        state.position_ms = duration_millis(position);
+                        if let Some(duration) = duration {
+                            state.duration_ms = Some(duration_millis(duration));
+                        }
+                    }
+                    AudioEvent::Buffer { buffering } => {
+                        state.loading = buffering;
+                    }
+                    AudioEvent::Ended => {
+                        state.playing = false;
+                        state.position_ms = state.duration_ms.unwrap_or(0);
+                    }
+                    AudioEvent::Failed { message, .. } => {
+                        state.playing = false;
+                        state.loading = false;
+                        state.error = Some(message);
+                    }
+                    _ => {}
+                }),
+                Next::Event(None) => break,
+            }
+        }
+    });
+}
+
+fn media_preview_type(name: &str) -> Option<(&'static str, MediaPreviewKind)> {
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "mp3" => Some(("audio/mpeg", MediaPreviewKind::Audio)),
+        "wav" => Some(("audio/wav", MediaPreviewKind::Audio)),
+        "ogg" | "oga" | "opus" => Some(("audio/ogg", MediaPreviewKind::Audio)),
+        "flac" => Some(("audio/flac", MediaPreviewKind::Audio)),
+        "m4a" => Some(("audio/mp4", MediaPreviewKind::Audio)),
+        "aac" => Some(("audio/aac", MediaPreviewKind::Audio)),
+        "mp4" | "m4v" => Some(("video/mp4", MediaPreviewKind::Video)),
+        "webm" => Some(("video/webm", MediaPreviewKind::Video)),
+        "mov" => Some(("video/quicktime", MediaPreviewKind::Video)),
+        "mkv" => Some(("video/x-matroska", MediaPreviewKind::Video)),
+        _ => None,
+    }
+}
+
+fn media_preview_outcome(
+    bytes: Vec<u8>,
+    name: &str,
+    mime: &str,
+    kind: MediaPreviewKind,
+) -> PreviewOutcome {
+    let uri = format!("data:{mime};base64,{}", BASE64.encode(&bytes));
+    let name = name.to_string();
+    match kind {
+        MediaPreviewKind::Audio => PreviewOutcome::Audio { uri, name },
+        MediaPreviewKind::Video => PreviewOutcome::Video { uri, name },
+    }
+}
+
+fn format_preview_time(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn audio_preview_percent(state: &AudioPreviewState) -> f32 {
+    state
+        .duration_ms
+        .filter(|duration| *duration > 0)
+        .map(|duration| {
+            ((state.position_ms.min(duration) as f32 / duration as f32) * 100.0).clamp(0.0, 100.0)
+        })
+        .unwrap_or(0.0)
+}
+
 fn preview_image_uri(bytes: &[u8]) -> String {
     format!("data:image/png;base64,{}", BASE64.encode(bytes))
 }
@@ -3135,6 +3332,7 @@ fn preview_excerpt(text: &str) -> String {
 }
 
 fn clear_preview() {
+    stop_audio_preview();
     global::<PreviewJob>().set(PreviewJob(next_preview_job()));
     let state = preview_ui();
     if state.get_untracked() != PreviewUiState::default() {
@@ -3159,6 +3357,7 @@ fn preview_image_data_uri(bytes: &[u8], name: &str) -> Option<String> {
 }
 
 fn start_preview_fetch(key: PreviewKey) {
+    stop_audio_preview();
     let job = next_preview_job();
     global::<PreviewJob>().set(PreviewJob(job));
     preview_ui().set(PreviewUiState {
@@ -3179,6 +3378,15 @@ fn start_preview_fetch(key: PreviewKey) {
                 if let Some(uri) = preview_image_data_uri(&bytes, &name) {
                     return Ok(PreviewOutcome::Image(uri));
                 }
+                if let Some((mime, kind)) = media_preview_type(&name) {
+                    if bytes.len() as u64 > MAX_MEDIA_PREVIEW_BYTES {
+                        return Err(PreviewFailure::Unavailable(
+                            "This media file is too large to preview. Use Download to open."
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(media_preview_outcome(bytes, &name, mime, kind));
+                }
                 if !bytes.iter().take(8192).any(|byte| *byte == 0) {
                     let text = String::from_utf8_lossy(&bytes);
                     return Ok(PreviewOutcome::Text(preview_excerpt(&text)));
@@ -3187,6 +3395,29 @@ fn start_preview_fetch(key: PreviewKey) {
                     "No preview is available for this encrypted file type. Use Download to open."
                         .to_string(),
                 ));
+            }
+            let file_name = key.path.rsplit('/').next().unwrap_or_default().to_string();
+            if let Some((mime, kind)) = media_preview_type(&file_name) {
+                if key.size > MAX_MEDIA_PREVIEW_BYTES {
+                    return Err(PreviewFailure::Unavailable(
+                        "This media file is too large to preview. Use Download to open."
+                            .to_string(),
+                    ));
+                }
+                let client = store::api_client_for(key.server.clone(), key.username.clone())
+                    .await
+                    .map_err(PreviewFailure::Error)?;
+                let Some(bytes) = client
+                    .download_file_bytes(&key.path, MAX_MEDIA_PREVIEW_BYTES)
+                    .await
+                    .map_err(|error| PreviewFailure::Error(error.to_string()))?
+                else {
+                    return Err(PreviewFailure::Unavailable(
+                        "This media file is too large to preview. Use Download to open."
+                            .to_string(),
+                    ));
+                };
+                return Ok(media_preview_outcome(bytes, &file_name, mime, kind));
             }
             let client = store::api_client_for(key.server.clone(), key.username.clone())
                 .await
@@ -3211,6 +3442,9 @@ fn start_preview_fetch(key: PreviewKey) {
             Err(PreviewFailure::Unavailable(message)) => PreviewOutcome::Unavailable(message),
             Err(PreviewFailure::Error(error)) => PreviewOutcome::Error(error),
         };
+        if let PreviewOutcome::Audio { uri, .. } = &outcome {
+            start_audio_preview(uri.clone(), job);
+        }
         preview_ui().set(PreviewUiState {
             key: Some(key),
             loading: false,
@@ -3304,29 +3538,161 @@ fn preview_body(snapshot: PreviewUiState) -> AnyElement {
                     .object_fit(ResizeMode::Contain),
             )
             .into_element(),
-        Some(PreviewOutcome::Unavailable(message)) => {
-            let mut body = view().flex_col().gap(px(space::SM)).child(
-                text(message)
-                    .text_size(px(type_size::MICRO))
-                    .text_color(MUTED),
-            );
-            if let Some(entry) = inspector_selection().filter(|entry| !entry.is_dir()) {
-                body = body.child(button_icon(
-                    Icon::Download,
-                    "Download to open",
-                    ButtonKind::Secondary,
-                    false,
-                    move || download_entry(entry.clone()),
-                ));
-            }
-            body.into_element()
+        Some(PreviewOutcome::Video { uri, name }) => {
+            let job = global::<PreviewJob>().get_untracked().0;
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    text(name)
+                        .text_size(px(type_size::MICRO))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(FG)
+                        .number_of_lines(1),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(200.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(radius::INSET))
+                        .border_1()
+                        .border_color(BORDER)
+                        .bg(black())
+                        .overflow_hidden()
+                        .child(
+                            video(uri)
+                                .controls(true)
+                                .w_full()
+                                .h_full()
+                                .on_error(move |message: &str| {
+                                    if global::<PreviewJob>().get_untracked().0 != job {
+                                        return;
+                                    }
+                                    preview_ui().update(|state| {
+                                        state.outcome = Some(PreviewOutcome::Unavailable(format!(
+                                            "This video could not be played: {message}. Use Download to open."
+                                        )));
+                                    });
+                                }),
+                        ),
+                )
+                .into_element()
         }
+        Some(PreviewOutcome::Audio { name, .. }) => audio_preview_body(name),
+        Some(PreviewOutcome::Unavailable(message)) => unavailable_preview_body(message),
         Some(PreviewOutcome::Error(error)) => text(format!("Preview failed: {error}"))
             .text_size(px(type_size::MICRO))
             .text_color(DANGER)
             .into_element(),
         None => view().into_element(),
     }
+}
+
+fn unavailable_preview_body(message: String) -> AnyElement {
+    let mut body = view().flex_col().gap(px(space::SM)).child(
+        text(message)
+            .text_size(px(type_size::MICRO))
+            .text_color(MUTED),
+    );
+    if let Some(entry) = inspector_selection().filter(|entry| !entry.is_dir()) {
+        body = body.child(button_icon(
+            Icon::Download,
+            "Download to open",
+            ButtonKind::Secondary,
+            false,
+            move || download_entry(entry.clone()),
+        ));
+    }
+    body.into_element()
+}
+
+fn audio_preview_body(name: String) -> AnyElement {
+    let state = audio_preview_ui().get();
+    if let Some(error) = state.error {
+        return view()
+            .w_full()
+            .flex_col()
+            .gap(px(space::SM))
+            .child(
+                text(name)
+                    .text_size(px(type_size::MICRO))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(FG)
+                    .number_of_lines(1),
+            )
+            .child(unavailable_preview_body(format!(
+                "This audio could not be played: {error}. Use Download to open."
+            )))
+            .into_element();
+    }
+    let job = state.job;
+    let percent = audio_preview_percent(&state);
+    view()
+        .w_full()
+        .flex_col()
+        .gap(px(space::SM))
+        .rounded(px(radius::INSET))
+        .border_1()
+        .border_color(BORDER)
+        .bg(BG_SOFT)
+        .p(px(space::MD))
+        .child(
+            text(name)
+                .text_size(px(type_size::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(FG)
+                .number_of_lines(2),
+        )
+        .child(progress_bar(percent))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .child(button(
+                    move || {
+                        if audio_preview_ui().with(|state| state.playing) {
+                            "Pause audio"
+                        } else {
+                            "Play audio"
+                        }
+                    },
+                    ButtonKind::Secondary,
+                    false,
+                    move || {
+                        let playing = audio_preview_ui().with(|state| state.playing);
+                        send_audio_preview_command(
+                            job,
+                            if playing {
+                                AudioPreviewCommand::Pause
+                            } else {
+                                AudioPreviewCommand::Play
+                            },
+                        );
+                    },
+                ))
+                .child(
+                    text(format!(
+                        "{} / {}",
+                        format_preview_time(state.position_ms),
+                        format_preview_time(state.duration_ms.unwrap_or(0))
+                    ))
+                    .text_size(px(type_size::MICRO))
+                    .text_color(MUTED),
+                ),
+        )
+        .when(state.loading, |view| {
+            view.child(
+                text("Loading audio…")
+                    .text_size(px(type_size::MICRO))
+                    .text_color(MUTED),
+            )
+        })
+        .into_element()
 }
 
 fn preview_card() -> impl IntoElement {
@@ -8245,6 +8611,42 @@ mod tests {
         assert!(!share_is_expired(None));
         let future = config::now_ms() + 2 * 60 * 60 * 1000 + 30_000;
         assert_eq!(share_expiry_label(Some(future)), "Expires in 2h");
+    }
+
+    #[test]
+    fn media_preview_type_maps_audio_and_video_extensions() {
+        assert_eq!(
+            media_preview_type("song.MP3"),
+            Some(("audio/mpeg", MediaPreviewKind::Audio))
+        );
+        assert_eq!(
+            media_preview_type("clip.webm"),
+            Some(("video/webm", MediaPreviewKind::Video))
+        );
+        assert_eq!(
+            media_preview_type("clip.mp4"),
+            Some(("video/mp4", MediaPreviewKind::Video))
+        );
+        assert_eq!(media_preview_type("notes.txt"), None);
+        assert_eq!(media_preview_type("README"), None);
+    }
+
+    #[test]
+    fn audio_preview_time_and_progress_are_formatted() {
+        assert_eq!(format_preview_time(0), "0:00");
+        assert_eq!(format_preview_time(65_400), "1:05");
+        let state = AudioPreviewState {
+            position_ms: 30_000,
+            duration_ms: Some(120_000),
+            ..Default::default()
+        };
+        assert!((audio_preview_percent(&state) - 25.0).abs() < f32::EPSILON);
+        let unknown = AudioPreviewState {
+            position_ms: 30_000,
+            duration_ms: None,
+            ..Default::default()
+        };
+        assert_eq!(audio_preview_percent(&unknown), 0.0);
     }
 
     #[test]

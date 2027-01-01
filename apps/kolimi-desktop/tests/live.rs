@@ -362,6 +362,22 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
     std::fs::write(&version_path, b"version one\n").map_err(|error| error.to_string())?;
     let ops_path = dir.path().join("ops.txt");
     std::fs::write(&ops_path, b"rename and move me\n").map_err(|error| error.to_string())?;
+    let tone_path = dir.path().join("tone.wav");
+    let mut tone_wav = Vec::with_capacity(44 + 800);
+    tone_wav.extend_from_slice(b"RIFF");
+    tone_wav.extend_from_slice(&(36u32 + 800).to_le_bytes());
+    tone_wav.extend_from_slice(b"WAVEfmt ");
+    tone_wav.extend_from_slice(&16u32.to_le_bytes());
+    tone_wav.extend_from_slice(&1u16.to_le_bytes());
+    tone_wav.extend_from_slice(&1u16.to_le_bytes());
+    tone_wav.extend_from_slice(&8000u32.to_le_bytes());
+    tone_wav.extend_from_slice(&8000u32.to_le_bytes());
+    tone_wav.extend_from_slice(&1u16.to_le_bytes());
+    tone_wav.extend_from_slice(&8u16.to_le_bytes());
+    tone_wav.extend_from_slice(b"data");
+    tone_wav.extend_from_slice(&800u32.to_le_bytes());
+    tone_wav.extend(std::iter::repeat_n(128u8, 800));
+    std::fs::write(&tone_path, &tone_wav).map_err(|error| error.to_string())?;
     let inside_path = dir.path().join("inside.txt");
     std::fs::write(&inside_path, b"inside folder share\n").map_err(|error| error.to_string())?;
     let share_user_path = dir.path().join("share-user.txt");
@@ -584,6 +600,19 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         return Err("downloaded chunked file did not match the upload".to_string());
     }
     clear_transfers(&mut app)?;
+
+    // Native audio preview uses the NSH 0.12 media player with a local data
+    // URI; the headless fake speaker covers load/play/pause without devices.
+    upload_file(&mut app, &tone_path, "tone.wav").await?;
+    select_file(&mut app, "tone.wav")?;
+    wait_text(&mut app, "Play audio", "audio preview controls")?;
+    wait_text(&mut app, "0:00 / 1:00", "audio preview duration")?;
+    press(&mut app, "Play audio")?;
+    wait_text(&mut app, "Pause audio", "audio playing")?;
+    press(&mut app, "Pause audio")?;
+    wait_text(&mut app, "Play audio", "audio paused")?;
+    press(&mut app, "label:Refresh folder")?;
+    wait_text(&mut app, "tone.wav", "root after audio preview")?;
 
     // Create folders, upload a small file, rename, copy, move, trash/restore.
     press(&mut app, "label:New folder")?;
@@ -1528,6 +1557,7 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let mut cleanup_paths = vec![
         "/chunked.bin",
+        "/tone.wav",
         "/LiveA",
         "/LiveB",
         "/version.txt",
