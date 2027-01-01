@@ -4,6 +4,7 @@
 use nsh_base::{alert_dialog, button as base_button};
 use nsh_core::prelude::*;
 
+use kolimi_client::api::ReceivedMount;
 use kolimi_nsh_ui::kit::prelude::*;
 
 use super::{files, notice_bar, pages, transfers};

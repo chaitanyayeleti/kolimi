@@ -367,11 +367,15 @@ pub fn share_draft() -> Signal<ShareDraft> {
 
 pub fn open_share(entry: BrowseEntry) {
     let folder_encrypted = files::files_state().with(|state| state.encrypted);
+    let is_dir = entry.is_dir();
+    let encrypted = entry.encrypted || folder_encrypted;
+    let path = entry.path;
+    let name = entry.name;
     share_draft().set(ShareDraft {
-        path: entry.path,
-        name: entry.name,
-        is_dir: entry.is_dir(),
-        encrypted: entry.encrypted || folder_encrypted,
+        path,
+        name,
+        is_dir,
+        encrypted,
         ..Default::default()
     });
     files::open_page().set(OpenPage::Share);
