@@ -638,3 +638,13 @@ pub(crate) async fn encrypted_link_fragment(
     let account = account_for(server, username)?;
     kolimi_client::e2ee::encrypted_link_fragment(&account, path, name).await
 }
+
+/// Decodes one stored path with the account master key.
+pub(crate) async fn decode_path(
+    server: &str,
+    username: &str,
+    stored_path: &str,
+) -> Result<String, String> {
+    let account = account_for(server, username)?;
+    kolimi_client::e2ee::decode_path(&account, stored_path).await
+}

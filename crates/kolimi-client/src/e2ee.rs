@@ -555,6 +555,11 @@ pub async fn decode_browse_response(
     let ctx = account.unlock_context().await?;
     Ok(E2eeAccount::decode_browse_response(&ctx.master, response))
 }
+/// Decodes one stored path using the unlocked account master key.
+pub async fn decode_path(account: &E2eeAccount, path: &str) -> Result<String, String> {
+    let ctx = account.unlock_context().await?;
+    Ok(kolimi_crypto::decode_name_path(&ctx.master, path))
+}
 
 /// Encrypts and uploads a local file into one of the account's own encrypted
 /// folders. Progress is delivered on the caller's task.

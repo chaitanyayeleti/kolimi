@@ -784,7 +784,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                     .map(|node| node.encrypted)
                     .unwrap_or(false);
             let expires_in = body["expires_in_secs"].as_i64();
-            let created_at = 1_700_000_000_000_i64;
+            let created_at = kolimi_client::config::now_ms();
             let record = {
                 let mut state = state.lock().unwrap();
                 let id = state.next_share_id;

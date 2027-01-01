@@ -280,8 +280,17 @@ fn received_row(entry: ReceivedMount) -> impl IntoElement {
 }
 
 fn owned_share_row(share: kolimi_client::api::ShareEntry) -> impl IntoElement {
-    let name = if share.name.is_empty() {
+    let name = if !share.display_path.is_empty() {
+        share
+            .display_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    } else if share.name.is_empty() {
         share.path.clone()
+    } else if share.encrypted {
+        "Encrypted share".to_string()
     } else {
         share.name.clone()
     };
@@ -300,9 +309,14 @@ fn owned_share_row(share: kolimi_client::api::ShareEntry) -> impl IntoElement {
     } else {
         "Allow edit"
     };
+    let display_path = if share.display_path.is_empty() {
+        share.path.clone()
+    } else {
+        share.display_path.clone()
+    };
     let meta = format!(
         "{} · {} · {} · {}",
-        recipient, kind_label, permission, share.path
+        recipient, kind_label, permission, display_path
     );
     let share_id = share.id;
     let permission_value = share.permission.clone();
@@ -376,8 +390,17 @@ fn owned_share_row(share: kolimi_client::api::ShareEntry) -> impl IntoElement {
 }
 
 fn link_row(share: kolimi_client::api::ShareEntry) -> impl IntoElement {
-    let name = if share.name.is_empty() {
+    let name = if !share.display_path.is_empty() {
+        share
+            .display_path
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    } else if share.name.is_empty() {
         share.path.clone()
+    } else if share.encrypted {
+        "Encrypted share".to_string()
     } else {
         share.name.clone()
     };
@@ -394,7 +417,11 @@ fn link_row(share: kolimi_client::api::ShareEntry) -> impl IntoElement {
             share.max_files.unwrap_or(20)
         ));
     }
-    parts.push(share.path.clone());
+    parts.push(if share.display_path.is_empty() {
+        share.path.clone()
+    } else {
+        share.display_path.clone()
+    });
     let meta = parts.join(" · ");
     let share_id = share.id;
     let name_for_revoke = name.clone();

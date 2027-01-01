@@ -66,10 +66,20 @@ pub fn load_shared() {
                 return Err("No account selected".to_string());
             };
             let client = api_client(&server, &username)?;
-            let owned = client
+            let mut owned = client
                 .owned_shares()
                 .await
                 .map_err(|error| error.to_string())?;
+            for share in &mut owned {
+                share.display_path = if share.encrypted {
+                    match super::e2ee::decode_path(&server, &username, &share.path).await {
+                        Ok(path) => path,
+                        Err(_) => String::new(),
+                    }
+                } else {
+                    share.path.clone()
+                };
+            }
             let received = client
                 .received_shares()
                 .await
