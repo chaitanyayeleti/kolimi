@@ -39,6 +39,8 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "Sort: Modified", "sort key cycled")?;
     press(&mut app, "Ascending")?;
     wait_text(&mut app, "Descending", "sort direction toggled")?;
+    press(&mut app, "Descending")?;
+    wait_text(&mut app, "Ascending", "sort direction restored")?;
 
     // New folder.
     dialogs.push(type_and_press("Archive", "Create"));

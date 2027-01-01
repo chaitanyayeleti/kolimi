@@ -45,7 +45,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     let dialogs = Dialogs::install(&mut app);
 
     wait_text(&mut app, "hello.txt", "root listing")?;
-    wait_text(&mut app, "slow.bin", "root listing slow file")?;
+    wait_text(&mut app, "movie.mp4", "root listing media file")?;
 
     // --- Upload success, chunked, staging cleaned ---
     let picked = sources.path().join("picked.txt");
@@ -144,10 +144,10 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     press(&mut app, "label:Files")?;
     wait_text(&mut app, "notes.txt", "Docs listing again")?;
     press(&mut app, "Up")?;
-    wait_text(&mut app, "slow.bin", "root for slow download")?;
+    wait_text(&mut app, "hello.txt", "root for slow download")?;
     server.state.lock().unwrap().slow_download_ms = 1_500;
     dialogs.push(press_label("Download"));
-    press(&mut app, "label:Actions for slow.bin")?;
+    press(&mut app, "label:Actions for hello.txt")?;
     app.wait_until("download running", LONG, |screen| {
         screen
             .texts()
@@ -157,7 +157,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     press(&mut app, "Cancel")?;
     wait_text(
         &mut app,
-        "Download cancelled: slow.bin",
+        "Download cancelled: hello.txt",
         "download cancel notice",
     )?;
     if download_names(&downloads) != vec!["notes.txt".to_string()] {
