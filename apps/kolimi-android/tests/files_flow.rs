@@ -84,6 +84,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     press(&mut app, "Move here")?;
     wait_text(&mut app, "Moved item", "move notice")?;
     wait_gone_text(&mut app, "Choose a destination folder.", "move page closed")?;
+    wait_gone_text(&mut app, "renamed.txt", "root refreshed after move")?;
 
     // Verify the moved file in /Docs, then copy it back to root.
     press(&mut app, "text:Docs")?;
