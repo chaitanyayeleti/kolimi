@@ -1,0 +1,17 @@
+{
+  "name": "Kolimi",
+  "id": "dev.kolimi.android",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "icon.png",
+  "appearance": "system",
+  "theme": "theme.json",
+  "rust": ".",
+  "root": "App",
+  "android": {
+    "minSdk": 26,
+    "targetSdk": 36,
+    "allowBackup": false,
+    "usesCleartextTraffic": false
+  }
+}

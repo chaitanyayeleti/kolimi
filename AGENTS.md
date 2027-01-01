@@ -105,6 +105,13 @@ cargo vet --locked
   Windows/macOS artifacts are unsigned until signing certificates are
   configured; macOS defaults to arm64. Windows/macOS native autostart is not
   wired (Linux uses XDG autostart).
+- Android: `apps/kolimi-android` is the NSH Rust Android client (own
+  workspace, path-depends on `apps/kolimi-nsh-ui`). **All Android builds,
+  tests, packaging and emulator runs are CI-only** in
+  `.github/workflows/android-ci.yml` — never run Android build commands on
+  this machine. No Google Play Services, Firebase, Play Core/Billing or
+  other GMS-dependent dependencies are allowed. See
+  `docs/plans/android.md`.
 - Fuzz: nightly, from `fuzz/` (`cd fuzz && cargo fuzz run <target>`). Targets
   are `chunk_roundtrip`, `preview_image`, `e2ee_decrypt` and `mls_keyring`;
   CI only runs the first three, so run `mls_keyring` yourself for keyring work.

@@ -1,0 +1,196 @@
+name: Android CI
+
+on:
+  pull_request:
+    paths:
+      - 'apps/kolimi-android/**'
+      - 'apps/kolimi-nsh-ui/**'
+      - '.github/workflows/android-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/kolimi-android/**'
+      - 'apps/kolimi-nsh-ui/**'
+      - '.github/workflows/android-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Android APK (A0)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/kolimi-android
+            apps/kolimi-nsh-ui
+          key: android-a0
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.12.0"
+          components: android
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.1'
+      - name: Check the Android lockfile is current
+        run: cargo metadata --locked --manifest-path apps/kolimi-android/Cargo.toml --format-version 1 > /dev/null
+      - name: Format and lint
+        working-directory: apps/kolimi-android
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: NSH manifest check and headless test
+        working-directory: apps/kolimi-android
+        run: |
+          nsh check
+          cargo test --locked
+      - name: Build debug APK (arm64-v8a + x86_64)
+        working-directory: apps/kolimi-android
+        run: nsh package --target android --abi arm64-v8a,x86_64 --format apk
+      - name: Verify APK and scan for Google Play Services
+        working-directory: apps/kolimi-android
+        run: |
+          set -euo pipefail
+          APK="$(find .nsh/out -maxdepth 1 -name '*.apk' | head -n1)"
+          if [ -z "$APK" ]; then
+            echo "no APK produced under .nsh/out" >&2
+            find .nsh/out -maxdepth 2 -type f >&2 || true
+            exit 1
+          fi
+          cp "$APK" .nsh/out/Kolimi-android-debug.apk
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+          BADGING="$(aapt2 dump badging "$APK")"
+          echo "$BADGING" | head -n 12
+          echo "$BADGING" | grep -q "package: name='dev.kolimi.android'"
+          echo "$BADGING" | grep -q "sdkVersion:'26'"
+          echo "$BADGING" | grep -q "targetSdkVersion:'36'"
+          unzip -l "$APK" | grep -qE 'lib/arm64-v8a/libnsh\.so'
+          unzip -l "$APK" | grep -qE 'lib/x86_64/libnsh\.so'
+          aapt2 dump xmltree --file AndroidManifest.xml "$APK" > .nsh/out/AndroidManifest.txt
+          if grep -Eiq 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID' .nsh/out/AndroidManifest.txt; then
+            echo "forbidden Google Play Services entry in AndroidManifest.xml" >&2
+            exit 1
+          fi
+          for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do
+            if unzip -p "$APK" "$dex" | strings | grep -E 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID'; then
+              echo "forbidden Google Play Services string in $dex" >&2
+              exit 1
+            fi
+          done
+          if unzip -Z1 "$APK" | grep -Ei 'com/google/android/gms|com/google/firebase|com/google/android/play|com/android/vending'; then
+            echo "forbidden Google Play Services class in APK" >&2
+            exit 1
+          fi
+          echo "APK verification and no-GMS scan passed"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: |
+            apps/kolimi-android/.nsh/out/Kolimi-android-debug.apk
+            apps/kolimi-android/.nsh/out/AndroidManifest.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  emulator:
+    name: AOSP emulator smoke (no GMS)
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: android-apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Launch on AOSP (no Google APIs) emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: >-
+            -no-snapshot -no-window -gpu swiftshader_indirect
+            -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -euo pipefail
+            mkdir -p smoke
+            adb wait-for-device
+            echo "--- packages (must have no GMS / Play Store) ---"
+            adb shell pm list packages | sort | tee smoke/packages.txt | head -n 40
+            if grep -Eq 'com\.google\.android\.gms|com\.android\.vending' smoke/packages.txt; then
+              echo "emulator unexpectedly includes Google Play Services or Play Store" >&2
+              exit 1
+            fi
+            adb install -r android-apk/Kolimi-android-debug.apk
+            adb shell monkey -p dev.kolimi.android -c android.intent.category.LAUNCHER 1
+            sleep 5
+            PID="$(adb shell pidof dev.kolimi.android || true)"
+            echo "app pid: ${PID:-missing}"
+            if [ -z "$PID" ]; then
+              adb logcat -d > smoke/logcat.txt || true
+              tail -n 120 smoke/logcat.txt || true
+              echo "Kolimi process is not running after launch" >&2
+              exit 1
+            fi
+            adb shell dumpsys window > smoke/window.txt || true
+            if ! grep -E 'mCurrentFocus|mFocusedApp' smoke/window.txt | grep -q 'dev.kolimi.android'; then
+              echo "Kolimi is not the focused app" >&2
+              grep -E 'mCurrentFocus|mFocusedApp' smoke/window.txt || true
+              adb logcat -d > smoke/logcat.txt || true
+              exit 1
+            fi
+            adb shell uiautomator dump /data/local/tmp/window.xml || true
+            adb pull /data/local/tmp/window.xml smoke/window.xml || true
+            adb shell screencap -p /data/local/tmp/kolimi.png
+            adb pull /data/local/tmp/kolimi.png smoke/kolimi-a0.png
+            adb logcat -d > smoke/logcat.txt || true
+            if adb logcat -d -b crash | grep -qE 'FATAL EXCEPTION|dev\.kolimi\.android'; then
+              echo "crash detected in logcat" >&2
+              adb logcat -d -b crash || true
+              exit 1
+            fi
+            if [ -f smoke/window.xml ]; then
+              if grep -q 'Kolimi' smoke/window.xml; then
+                echo "UI hierarchy shows Kolimi text"
+              fi
+            fi
+            echo "AOSP emulator smoke passed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator-smoke
+          path: smoke/**
+          if-no-files-found: warn
+          retention-days: 14
