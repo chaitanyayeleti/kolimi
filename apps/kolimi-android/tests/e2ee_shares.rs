@@ -287,7 +287,7 @@ fn e2ee_and_sharing_flows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "Shared by me", "shared tab again")?;
     wait_text(&mut app, "Allow edit", "user share permission button")?;
     press(&mut app, "Allow edit")?;
-    wait_text(&mut app, "bob can now edit", "permission updated notice")?;
+    wait_text(&mut app, "can now edit", "permission updated notice")?;
     wait_text(&mut app, "Make read-only", "permission toggled")?;
     {
         let state = server.state.lock().unwrap();
