@@ -76,12 +76,10 @@ jobs:
       - name: Build debug APK (arm64-v8a + x86_64)
         working-directory: apps/kolimi-android
         run: nsh package --target android --abi arm64-v8a,x86_64 --format apk
-      - name: Verify APK and scan for Google Play Services
+      - name: Stage APK artifact
         working-directory: apps/kolimi-android
         run: |
           set -euo pipefail
-          BT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.1"
-          AAPT2="$BT/aapt2"
           APK="$(find .nsh/out -maxdepth 1 -name '*.apk' | head -n1)"
           if [ -z "$APK" ]; then
             echo "no APK produced under .nsh/out" >&2
@@ -90,18 +88,44 @@ jobs:
           fi
           cp "$APK" .nsh/out/Kolimi-android-debug.apk
           echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: apps/kolimi-android/.nsh/out/Kolimi-android-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-apk:
+    name: Verify APK + no-GMS scan
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: android-apk
+      - name: Verify APK and scan for Google Play Services
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          AAPT2="$SDK/build-tools/35.0.1/aapt2"
+          APK="android-apk/Kolimi-android-debug.apk"
+          test -f "$APK"
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
           BADGING="$("$AAPT2" dump badging "$APK")"
           echo "$BADGING" | head -n 12
           echo "$BADGING" | grep -q "package: name='dev.kolimi.android'"
-          echo "$BADGING" | grep -q "sdkVersion:'26'"
+          echo "$BADGING" | grep -q "minSdkVersion:'26'"
           echo "$BADGING" | grep -q "targetSdkVersion:'36'"
           unzip -l "$APK" | grep -qE 'lib/arm64-v8a/libnsh\.so'
           unzip -l "$APK" | grep -qE 'lib/x86_64/libnsh\.so'
-          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" > .nsh/out/AndroidManifest.txt
-          if grep -Eiq 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID' .nsh/out/AndroidManifest.txt; then
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" > AndroidManifest.txt
+          echo "--- manifest checks ---"
+          if grep -Eiq 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID' AndroidManifest.txt; then
             echo "forbidden Google Play Services entry in AndroidManifest.xml" >&2
             exit 1
           fi
+          grep -q 'dev\.kolimi\.android' AndroidManifest.txt
           for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do
             if unzip -p "$APK" "$dex" | strings | grep -E 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID'; then
               echo "forbidden Google Play Services string in $dex" >&2
@@ -114,17 +138,16 @@ jobs:
           fi
           echo "APK verification and no-GMS scan passed"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: android-apk
-          path: |
-            apps/kolimi-android/.nsh/out/Kolimi-android-debug.apk
-            apps/kolimi-android/.nsh/out/AndroidManifest.txt
-          if-no-files-found: error
+          name: android-manifest
+          path: AndroidManifest.txt
+          if-no-files-found: warn
           retention-days: 14
 
   emulator:
     name: AOSP emulator smoke (no GMS)
-    needs: build
+    needs: [build, verify-apk]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
