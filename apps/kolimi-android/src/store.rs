@@ -2,8 +2,10 @@
 //! pairing, files, transfers and recent activity over the shared
 //! `kolimi-client` core.
 
+pub mod e2ee;
 pub mod files;
 pub mod recent;
+pub mod sharing;
 pub mod transfers;
 
 use std::future::Future;
@@ -152,6 +154,7 @@ pub(crate) fn spawn_detached(future: impl Future<Output = ()> + 'static) {
 pub fn init() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
+        crate::platform::init_device_key_store();
         let _ = crate::platform::probe_report();
         recent::init();
         let loaded = storage::load_settings();
@@ -172,6 +175,11 @@ pub fn select_section(section: Section) {
         files::close_page();
     }
     ui_state().update(|state| state.section = section);
+    match section {
+        Section::Shared => sharing::load_shared(),
+        Section::Settings => e2ee::refresh_status(),
+        _ => {}
+    }
     if section == Section::Files
         && active_account().get_untracked().0.is_some()
         && !files::files_state().get_untracked().loaded
@@ -271,6 +279,8 @@ fn complete_signed_in(
         server.to_string(),
         username.to_string(),
     ))));
+    sharing::reset_for_account();
+    e2ee::reset_state();
     files::show_response(response);
     ui_state().update(|state| {
         state.busy = false;
@@ -420,8 +430,12 @@ pub fn sign_out(server: String, username: String) {
         .retain(|account| !(account.server == server && account.username == username));
     let _ = storage::save_settings(&updated);
     settings().set(updated);
+    if let Err(error) = storage::remove_account_dir(&key) {
+        log::warn!("could not remove account state: {error}");
+    }
     recent::remove_account(&server, &username);
     transfers::forget_account(&server, &username);
+    e2ee::forget_account_state(&server, &username);
     if current_account() == Some((server.clone(), username.clone())) {
         let next = settings()
             .get_untracked()

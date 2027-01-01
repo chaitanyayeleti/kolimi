@@ -19,6 +19,8 @@ pub struct E2eeAccount {
     pub username: String,
     pub secrets: Secrets,
     pub local_dir: PathBuf,
+    /// Session-only recovery code used when no passphrase is stored.
+    pub recovery_code: Option<String>,
 }
 
 impl E2eeAccount {
@@ -28,7 +30,15 @@ impl E2eeAccount {
             username,
             secrets,
             local_dir,
+            recovery_code: None,
         }
+    }
+
+    /// Uses a recovery code for this account's unlock path instead of a
+    /// stored passphrase (for a session-only recovery unlock).
+    pub fn with_recovery_code(mut self, recovery_code: String) -> Self {
+        self.recovery_code = Some(recovery_code);
+        self
     }
 
     fn api_client(&self) -> Result<ApiClient, String> {
@@ -46,8 +56,12 @@ impl E2eeAccount {
             token: None,
             local_dir: self.local_dir.clone(),
             e2ee: Some(kolimi_sync::E2eeOptions {
-                passphrase: self.secrets.e2ee_passphrase.clone(),
-                recovery_code: None,
+                passphrase: self
+                    .secrets
+                    .e2ee_passphrase
+                    .clone()
+                    .filter(|pass| !pass.trim().is_empty()),
+                recovery_code: self.recovery_code.clone(),
                 prf_secret: None,
                 encrypted_roots: Vec::new(),
                 mls: false,
@@ -540,6 +554,11 @@ pub async fn decode_browse_response(
 ) -> Result<(BrowseResponse, String), String> {
     let ctx = account.unlock_context().await?;
     Ok(E2eeAccount::decode_browse_response(&ctx.master, response))
+}
+/// Decodes one stored path using the unlocked account master key.
+pub async fn decode_path(account: &E2eeAccount, path: &str) -> Result<String, String> {
+    let ctx = account.unlock_context().await?;
+    Ok(kolimi_crypto::decode_name_path(&ctx.master, path))
 }
 
 /// Encrypts and uploads a local file into one of the account's own encrypted

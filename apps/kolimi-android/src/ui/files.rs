@@ -225,7 +225,13 @@ fn toolbar() -> impl IntoElement {
                 ))
                 .child(
                     text(move || {
-                        let path = files_state.with(|state| state.path.clone());
+                        let path = files_state.with(|state| {
+                            if state.display_path.is_empty() {
+                                state.path.clone()
+                            } else {
+                                state.display_path.clone()
+                            }
+                        });
                         if path.is_empty() {
                             "/".to_string()
                         } else {

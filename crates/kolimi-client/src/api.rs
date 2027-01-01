@@ -304,6 +304,9 @@ pub struct ShareEntry {
     pub created_at: i64,
     #[serde(default)]
     pub missing: bool,
+    /// Decoded display path (filled client-side for encrypted shares).
+    #[serde(default)]
+    pub display_path: String,
 }
 
 impl ShareEntry {

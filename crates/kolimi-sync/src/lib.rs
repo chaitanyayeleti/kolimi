@@ -39,6 +39,59 @@ use serde_json::Value;
 /// Local directory mirroring files shared with this user.
 pub const SHARED_MOUNT: &str = "Shared with me";
 
+/// Pluggable storage for enrolled-device private keys (a platform keystore
+/// on mobile/desktop shells). Registered once at startup; when absent (or
+/// when its methods fail) the `keystore` feature/fallback file is used.
+pub trait DeviceKeyStore: Send + Sync {
+    /// Stores `secret` under `alias`; true when stored durably.
+    fn put(&self, alias: &str, secret: &str) -> bool;
+    /// Reads the secret stored under `alias`.
+    fn get(&self, alias: &str) -> Option<String>;
+    /// Removes the secret stored under `alias` (best effort).
+    fn remove(&self, alias: &str);
+}
+
+static DEVICE_KEY_STORE: std::sync::OnceLock<std::sync::Arc<dyn DeviceKeyStore>> =
+    std::sync::OnceLock::new();
+
+/// Registers the process-wide device key store. Returns false if one was
+/// already registered.
+pub fn set_device_key_store(store: std::sync::Arc<dyn DeviceKeyStore>) -> bool {
+    DEVICE_KEY_STORE.set(store).is_ok()
+}
+
+fn ensure_tls_provider() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| {
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+    });
+}
+
+fn http_client_builder() -> Result<reqwest::ClientBuilder, SyncError> {
+    ensure_tls_provider();
+    let builder = reqwest::Client::builder();
+    #[cfg(target_os = "android")]
+    {
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| SyncError::E2ee(format!("TLS setup failed: {error}")))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(builder.use_preconfigured_tls(config))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(builder)
+    }
+}
+
 /// Configuration for one sync root.
 #[derive(Clone)]
 pub struct SyncConfig {
@@ -2123,6 +2176,9 @@ const KEYSTORE_SERVICE: &str = "kolimi-sync-device";
 /// failure — no Secret Service, a headless server, or a build without the
 /// `keystore` feature — the caller keeps the secret in the `0600` file.
 fn keystore_store(account: &str, secret: &str) -> bool {
+    if let Some(store) = DEVICE_KEY_STORE.get() {
+        return store.put(account, secret);
+    }
     #[cfg(feature = "keystore")]
     {
         keyring::Entry::new(KEYSTORE_SERVICE, account)
@@ -2138,6 +2194,9 @@ fn keystore_store(account: &str, secret: &str) -> bool {
 
 /// Reads the device secret for `account` back from the OS keystore.
 fn keystore_get(account: &str) -> Option<String> {
+    if let Some(store) = DEVICE_KEY_STORE.get() {
+        return store.get(account);
+    }
     #[cfg(feature = "keystore")]
     {
         keyring::Entry::new(KEYSTORE_SERVICE, account)
@@ -2153,6 +2212,10 @@ fn keystore_get(account: &str) -> Option<String> {
 
 /// Removes a device secret from the OS keystore (best effort).
 fn keystore_forget(account: &str) {
+    if let Some(store) = DEVICE_KEY_STORE.get() {
+        store.remove(account);
+        return;
+    }
     #[cfg(feature = "keystore")]
     if let Ok(entry) = keyring::Entry::new(KEYSTORE_SERVICE, account) {
         let _ = entry.delete_credential();
@@ -2582,7 +2645,7 @@ impl Http {
         // Bound connection setup and the whole request so a hung or stalled
         // server can never block a sync pass forever. Chunks are small, so a
         // per-request ceiling is safe.
-        let client = reqwest::Client::builder()
+        let client = http_client_builder()?
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .build()?;

@@ -58,7 +58,15 @@ fn header(
 pub fn preview_screen() -> impl IntoElement {
     let state = files::preview_state();
     let title = move || state.with(|state| state.name.clone());
-    let subtitle = move || state.with(|state| state.path.clone());
+    let subtitle = move || {
+        state.with(|state| {
+            if state.display_path.is_empty() {
+                state.path.clone()
+            } else {
+                state.display_path.clone()
+            }
+        })
+    };
     view()
         .flex_col()
         .flex_1()
@@ -89,6 +97,12 @@ pub fn preview_screen() -> impl IntoElement {
                                 ButtonKind::Secondary,
                                 false,
                                 || files::preview_download(true),
+                            ))
+                            .child(button(
+                                "Share",
+                                ButtonKind::Secondary,
+                                false,
+                                files::preview_share,
                             ))
                             .child(button(
                                 "Rename",
@@ -186,7 +200,15 @@ pub fn preview_screen() -> impl IntoElement {
 pub fn destination_screen() -> impl IntoElement {
     let state = files::destination_state();
     let title = move || format!("{} to", state.with(|state| state.op.verb()));
-    let subtitle = move || state.with(|state| state.path.clone());
+    let subtitle = move || {
+        state.with(|state| {
+            if state.display_path.is_empty() {
+                state.path.clone()
+            } else {
+                state.display_path.clone()
+            }
+        })
+    };
     view()
         .flex_col()
         .flex_1()
@@ -214,11 +236,19 @@ pub fn destination_screen() -> impl IntoElement {
                                 files::destination_up,
                             ))
                             .child(
-                                text(move || state.with(|state| state.path.clone()))
-                                    .text_size(px(type_size::SMALL))
-                                    .text_color(MUTED)
-                                    .flex_1()
-                                    .number_of_lines(1),
+                                text(move || {
+                                    state.with(|state| {
+                                        if state.display_path.is_empty() {
+                                            state.path.clone()
+                                        } else {
+                                            state.display_path.clone()
+                                        }
+                                    })
+                                })
+                                .text_size(px(type_size::SMALL))
+                                .text_color(MUTED)
+                                .flex_1()
+                                .number_of_lines(1),
                             ),
                     )
                     .child(
@@ -674,4 +704,347 @@ pub fn search_screen() -> impl IntoElement {
                     })),
             ),
         )
+}
+
+pub fn share_screen() -> impl IntoElement {
+    let draft = crate::store::sharing::share_draft();
+    let recipient_input = signal(String::new());
+    let password_input = signal(String::new());
+    let title = move || format!("Share “{}”", draft.with(|draft| draft.name.clone()));
+    let subtitle = move || draft.with(|draft| draft.path.clone());
+    view()
+        .flex_col()
+        .flex_1()
+        .child(header(
+            crate::store::sharing::close_share,
+            title,
+            subtitle,
+        ))
+        .child(scroll().flex_1().child(
+            view()
+                .px(px(space::LG))
+                .py(px(space::MD))
+                .gap(px(space::MD))
+                .child(notice_bar())
+                .child(dynamic(move || {
+                    let snapshot = draft.get();
+                    if let Some(share) = snapshot.result.clone() {
+                        return share_result(snapshot, share);
+                    }
+                    let is_link = snapshot.kind == "link";
+                    let is_encrypted = snapshot.encrypted;
+                    let mut body = view().flex_col().gap(px(space::MD));
+                    body = body.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(share_kind_button("Public link", "link", snapshot.kind == "link"))
+                            .child(share_kind_button("Person", "user", snapshot.kind == "user"))
+                            .child(share_kind_button("Group", "group", snapshot.kind == "group")),
+                    );
+                    if !is_link {
+                        body = body.child(field(
+                            if snapshot.kind == "group" {
+                                "Group name"
+                            } else {
+                                "Username or group name"
+                            },
+                            text_input(recipient_input, "Username").masked(false),
+                        ));
+                        body = body.child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .child(share_permission_button(
+                                    "Can view",
+                                    "read",
+                                    snapshot.permission == "read",
+                                ))
+                                .child(share_permission_button(
+                                    "Can edit",
+                                    "write",
+                                    snapshot.permission == "write",
+                                )),
+                        );
+                    }
+                    if is_link {
+                        body = body
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(space::SM))
+                                    .child(share_permission_button(
+                                        "Can view",
+                                        "read",
+                                        snapshot.permission == "read",
+                                    ))
+                                    .child(share_permission_button(
+                                        "Can edit",
+                                        "write",
+                                        snapshot.permission == "write",
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(space::SM))
+                                    .child(share_expiry_button(
+                                        "1 day",
+                                        "1d",
+                                        snapshot.expiry == "1d",
+                                    ))
+                                    .child(share_expiry_button(
+                                        "7 days",
+                                        "7d",
+                                        snapshot.expiry == "7d",
+                                    ))
+                                    .child(share_expiry_button(
+                                        "30 days",
+                                        "30d",
+                                        snapshot.expiry == "30d",
+                                    ))
+                                    .child(share_expiry_button(
+                                        "Never",
+                                        "0",
+                                        snapshot.expiry == "0",
+                                    )),
+                            )
+                            .child(button(
+                                if snapshot.password_protect {
+                                    "Password required"
+                                } else {
+                                    "Require a password"
+                                },
+                                ButtonKind::Ghost,
+                                false,
+                                crate::store::sharing::toggle_password_protect,
+                            ));
+                        if snapshot.password_protect {
+                            body = body.child(field(
+                                "Link password (optional, 10+ characters)",
+                                text_input(password_input, "Link password").masked(true),
+                            ));
+                        }
+                    }
+                    if is_encrypted {
+                        body = body.child(muted_text(if is_link {
+                            "The file key travels in the link fragment and is rebuilt locally when you copy the link."
+                        } else {
+                            "Encrypted file keys and names are wrapped for the recipient before sharing."
+                        }));
+                    }
+                    if !snapshot.error.is_empty() {
+                        body = body.child(notice(Tone::Danger, snapshot.error.clone()));
+                    }
+                    body.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(space::SM))
+                            .child(button(
+                                if is_link {
+                                    "Create link"
+                                } else {
+                                    "Share"
+                                },
+                                ButtonKind::Primary,
+                                move || draft.with(|draft| draft.busy),
+                                move || {
+                                    crate::store::sharing::set_recipient(
+                                        recipient_input.get_untracked(),
+                                    );
+                                    crate::store::sharing::set_password(
+                                        password_input.get_untracked(),
+                                    );
+                                    crate::store::sharing::submit_share();
+                                },
+                            ))
+                            .child(button(
+                                "Cancel",
+                                ButtonKind::Ghost,
+                                false,
+                                crate::store::sharing::close_share,
+                            )),
+                    )
+                    .into_element()
+                })),
+        ))
+}
+
+fn share_kind_button(label: &'static str, kind: &'static str, selected: bool) -> impl IntoElement {
+    button(
+        label,
+        if selected {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        },
+        false,
+        move || crate::store::sharing::set_kind(kind),
+    )
+}
+
+fn share_permission_button(
+    label: &'static str,
+    permission: &'static str,
+    selected: bool,
+) -> impl IntoElement {
+    button(
+        label,
+        if selected {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        },
+        false,
+        move || crate::store::sharing::set_permission(permission),
+    )
+}
+
+fn share_expiry_button(
+    label: &'static str,
+    expiry: &'static str,
+    selected: bool,
+) -> impl IntoElement {
+    button(
+        label,
+        if selected {
+            ButtonKind::Primary
+        } else {
+            ButtonKind::Secondary
+        },
+        false,
+        move || crate::store::sharing::set_expiry(expiry),
+    )
+}
+
+fn share_result(
+    snapshot: crate::store::sharing::ShareDraft,
+    share: kolimi_client::api::ShareEntry,
+) -> AnyElement {
+    let mut body = view()
+        .flex_col()
+        .gap(px(space::MD))
+        .child(if share.is_link() {
+            text(format!(
+                "Anyone with this link can access “{}”.",
+                snapshot.name
+            ))
+        } else {
+            text(format!(
+                "“{}” is now shared with {} ({}).",
+                snapshot.name,
+                share
+                    .recipient
+                    .clone()
+                    .unwrap_or_else(|| snapshot.recipient.clone()),
+                crate::store::sharing::share_permission_label(&share.permission, false)
+            ))
+        })
+        .text_size(px(type_size::SMALL))
+        .text_color(MUTED);
+    if share.is_link() {
+        let server = crate::store::current_account()
+            .map(|(server, _)| server)
+            .unwrap_or_default();
+        let url = crate::store::sharing::full_share_url(&server, &share)
+            .unwrap_or_else(|| "Unavailable".to_string());
+        body = body.child(
+            view()
+                .flex_col()
+                .gap(px(space::XS))
+                .child(
+                    text("LINK")
+                        .text_size(px(type_size::MICRO))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(FAINT),
+                )
+                .child(
+                    view()
+                        .p(px(space::SM))
+                        .rounded(px(radius::CONTROL))
+                        .border_1()
+                        .border_color(BORDER)
+                        .bg(BG_SOFT)
+                        .child(
+                            text(url)
+                                .text_size(px(type_size::SMALL))
+                                .text_color(FG)
+                                .selectable(true),
+                        ),
+                ),
+        );
+        if let Some(password) = share.password.clone() {
+            body = body.child(
+                view()
+                    .flex_col()
+                    .gap(px(space::XS))
+                    .child(
+                        text("PASSWORD")
+                            .text_size(px(type_size::MICRO))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(FAINT),
+                    )
+                    .child(
+                        view()
+                            .p(px(space::SM))
+                            .rounded(px(radius::CONTROL))
+                            .border_1()
+                            .border_color(BORDER)
+                            .bg(BG_SOFT)
+                            .child(
+                                text(password)
+                                    .text_size(px(type_size::SMALL))
+                                    .text_color(FG)
+                                    .selectable(true),
+                            ),
+                    ),
+            );
+        }
+        let copy_share = share.clone();
+        body = body.child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(space::SM))
+                .child(button_icon(
+                    Icon::Share,
+                    "Copy link",
+                    ButtonKind::Primary,
+                    false,
+                    move || crate::store::sharing::copy_public_link(copy_share.clone()),
+                ))
+                .child(button(
+                    "Done",
+                    ButtonKind::Ghost,
+                    false,
+                    crate::store::sharing::close_share,
+                )),
+        );
+    } else {
+        body = body.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(space::SM))
+                .child(button("View shared", ButtonKind::Secondary, false, || {
+                    crate::store::sharing::close_share();
+                    crate::store::select_section(crate::store::Section::Shared);
+                }))
+                .child(button(
+                    "Done",
+                    ButtonKind::Ghost,
+                    false,
+                    crate::store::sharing::close_share,
+                )),
+        );
+    }
+    body.into_element()
 }

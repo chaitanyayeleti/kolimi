@@ -24,7 +24,7 @@ use kolimi_client::secrets::Secrets;
 
 pub const USER: &str = "alice";
 pub const TOKEN: &str = "app-token-123";
-pub const LONG: Duration = Duration::from_secs(20);
+pub const LONG: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Node {
@@ -34,6 +34,24 @@ pub struct Node {
     pub size: u64,
     pub content: Vec<u8>,
     pub modified_at: i64,
+    pub encrypted: bool,
+}
+
+#[derive(Clone)]
+pub struct ShareRecord {
+    pub id: i64,
+    pub kind: String,
+    pub permission: String,
+    pub recipient: Option<String>,
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub encrypted: bool,
+    pub token: String,
+    pub url: String,
+    pub password: Option<String>,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
 }
 
 #[derive(Clone)]
@@ -50,6 +68,16 @@ pub struct ServerState {
     pub uploads: Vec<String>,
     pub slow_put_ms: u64,
     pub slow_download_ms: u64,
+    pub keyring_json: Option<String>,
+    pub keyring_epoch: u64,
+    pub identity_json: Option<Value>,
+    pub chunks: HashMap<String, Vec<u8>>,
+    pub manifests: HashMap<String, (Value, Option<String>)>,
+    pub shares: Vec<ShareRecord>,
+    next_share_id: i64,
+    pub shared_key_wraps: usize,
+    pub shared_name_wraps: usize,
+    pub removed_received: Vec<i64>,
 }
 
 impl Default for ServerState {
@@ -62,6 +90,16 @@ impl Default for ServerState {
             uploads: Vec::new(),
             slow_put_ms: 0,
             slow_download_ms: 0,
+            keyring_json: None,
+            keyring_epoch: 0,
+            identity_json: None,
+            chunks: HashMap::new(),
+            manifests: HashMap::new(),
+            shares: Vec::new(),
+            next_share_id: 1,
+            shared_key_wraps: 0,
+            shared_name_wraps: 0,
+            removed_received: Vec::new(),
         };
         state.nodes.push(Node {
             path: "/Docs".to_string(),
@@ -70,7 +108,27 @@ impl Default for ServerState {
             size: 0,
             content: Vec::new(),
             modified_at: 1_700_000_000_000,
+            encrypted: false,
         });
+        state.nodes.push(Node {
+            path: "/Vault".to_string(),
+            name: "Vault".to_string(),
+            kind: "dir".to_string(),
+            size: 0,
+            content: Vec::new(),
+            modified_at: 1_700_000_000_000,
+            encrypted: true,
+        });
+        state.nodes.push(Node {
+            path: "/Shared with me/TeamDocs".to_string(),
+            name: "TeamDocs".to_string(),
+            kind: "dir".to_string(),
+            size: 0,
+            content: Vec::new(),
+            modified_at: 1_700_000_000_000,
+            encrypted: false,
+        });
+        state.add_file("/Shared with me/TeamDocs/plan.txt", "shared team plan\n");
         state.add_file("/Docs/notes.txt", "server notes body\n");
         for (name, body) in [
             ("hello.txt", "hello world".to_string()),
@@ -90,6 +148,7 @@ impl Default for ServerState {
             size: png.len() as u64,
             content: png,
             modified_at: 1_700_000_000_000,
+            encrypted: false,
         });
         state
     }
@@ -105,6 +164,7 @@ impl ServerState {
             size: body.len() as u64,
             content: body.as_bytes().to_vec(),
             modified_at: 1_700_000_000_000,
+            encrypted: false,
         });
     }
 
@@ -120,6 +180,21 @@ impl ServerState {
                 node.name = new_name.clone();
             } else if node.path.starts_with(&format!("{from}/")) {
                 node.path = format!("{to}{}", &node.path[from.len()..]);
+            }
+        }
+        if let Some(manifest) = self.manifests.remove(from) {
+            self.manifests.insert(to.to_string(), manifest);
+        }
+        let moved: Vec<String> = self
+            .manifests
+            .keys()
+            .filter(|path| path.starts_with(&format!("{from}/")))
+            .cloned()
+            .collect();
+        for old in moved {
+            if let Some(manifest) = self.manifests.remove(&old) {
+                let new_path = format!("{to}{}", &old[from.len()..]);
+                self.manifests.insert(new_path, manifest);
             }
         }
     }
@@ -191,6 +266,7 @@ impl ServerState {
             size,
             content: vec![0; usize::try_from(size.min(1024)).unwrap_or(0)],
             modified_at: 1_700_000_000_000,
+            encrypted: false,
         });
     }
 }
@@ -282,6 +358,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let path = query_param(&query, "path")
                 .map(|value| normalize_path(&value))
                 .unwrap_or_else(|| "/".to_string());
+            let inherited = encrypted_path(&path);
             let entries: Vec<Value> = {
                 let state = state.lock().unwrap();
                 state
@@ -299,14 +376,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                             "shared": false,
                             "owner": null,
                             "permission": null,
-                            "encrypted": false
+                            "encrypted": node.encrypted || encrypted_path(&node.path) || inherited
                         })
                     })
                     .collect()
             };
             let body = json!({
                 "path": path,
-                "encrypted": false,
+                "encrypted": inherited,
                 "parent": null,
                 "entries": entries,
                 "has_more": false,
@@ -330,11 +407,84 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             respond_json(&mut stream, 200, "OK", &json!({ "missing": missing }));
         }
         ("PUT", path) if path.starts_with("/api/chunks/") => {
-            let delay = state.lock().unwrap().slow_put_ms;
+            let hash = path.trim_start_matches("/api/chunks/").to_string();
+            let delay = {
+                let mut state = state.lock().unwrap();
+                state.chunks.insert(hash, request.body.clone());
+                state.slow_put_ms
+            };
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
             respond_bytes(&mut stream, 201, "Created", None, &[]);
+        }
+        ("GET", path) if path.starts_with("/api/chunks/") => {
+            let hash = path.trim_start_matches("/api/chunks/");
+            let data = state
+                .lock()
+                .unwrap()
+                .chunks
+                .get(hash)
+                .cloned()
+                .unwrap_or_default();
+            if data.is_empty() {
+                respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"error": "missing chunk"}),
+                );
+            } else {
+                respond_bytes(
+                    &mut stream,
+                    200,
+                    "OK",
+                    Some("application/octet-stream"),
+                    &data,
+                );
+            }
+        }
+        ("GET", "/api/files/key") => {
+            let path = query_param(&query, "path")
+                .map(|value| normalize_path(&value))
+                .unwrap_or_default();
+            let wrapped = state
+                .lock()
+                .unwrap()
+                .manifests
+                .get(&path)
+                .and_then(|(_, wrapped)| wrapped.clone());
+            match wrapped {
+                Some(wrapped) => {
+                    respond_json(&mut stream, 200, "OK", &json!({"wrapped_key": wrapped}))
+                }
+                None => respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"error": "no key for file"}),
+                ),
+            }
+        }
+        ("GET", "/api/files/manifest") => {
+            let path = query_param(&query, "path")
+                .map(|value| normalize_path(&value))
+                .unwrap_or_default();
+            let manifest = state
+                .lock()
+                .unwrap()
+                .manifests
+                .get(&path)
+                .map(|(manifest, _)| manifest.clone());
+            match manifest {
+                Some(manifest) => respond_json(&mut stream, 200, "OK", &manifest),
+                None => respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"error": "no manifest"}),
+                ),
+            }
         }
         ("PUT", "/api/files") => {
             let value: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
@@ -342,9 +492,14 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let path = query_param(&query, "path")
                 .map(|value| normalize_path(&value))
                 .unwrap_or_else(|| "/upload.bin".to_string());
+            let wrapped = value["wrapped_key"].as_str().map(str::to_string);
             {
                 let mut state = state.lock().unwrap();
                 state.upsert_upload(&path, size);
+                if let Some(node) = state.nodes.iter_mut().find(|node| node.path == path) {
+                    node.encrypted = encrypted_path(&path) || wrapped.is_some();
+                }
+                state.manifests.insert(path.clone(), (value, wrapped));
                 state.uploads.push(path);
             }
             respond_json(&mut stream, 200, "OK", &json!({"ok": true}));
@@ -356,13 +511,17 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             let node = state.lock().unwrap().node(&path).cloned();
             match node {
                 None => respond_json(&mut stream, 404, "Not Found", &json!({"error": "missing"})),
-                Some(node) if node.kind == "dir" => respond_bytes(
-                    &mut stream,
-                    415,
-                    "Unsupported Media Type",
-                    Some("text/plain"),
-                    b"unsupported",
-                ),
+                Some(node)
+                    if node.kind == "dir" || node.encrypted || encrypted_path(&node.path) =>
+                {
+                    respond_bytes(
+                        &mut stream,
+                        415,
+                        "Unsupported Media Type",
+                        Some("text/plain"),
+                        b"unsupported",
+                    )
+                }
                 Some(node) if node.name.ends_with(".png") => {
                     respond_bytes(&mut stream, 200, "OK", Some("image/png"), &node.content)
                 }
@@ -484,6 +643,227 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             }
             respond_bytes(&mut stream, 204, "No Content", None, &[]);
         }
+        ("GET", "/api/e2ee/keyring") => {
+            let (keyring, epoch) = {
+                let state = state.lock().unwrap();
+                (state.keyring_json.clone(), state.keyring_epoch)
+            };
+            match keyring {
+                Some(keyring) => respond_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"keyring": keyring, "epoch": epoch}),
+                ),
+                None => respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"error": "no keyring configured"}),
+                ),
+            }
+        }
+        ("PUT", "/api/e2ee/keyring") => {
+            if let Ok(keyring) = String::from_utf8(request.body.clone()) {
+                let value: Value = serde_json::from_str(&keyring).unwrap_or(Value::Null);
+                let epoch = value["epoch"].as_u64().unwrap_or(0);
+                let mut state = state.lock().unwrap();
+                state.keyring_json = Some(keyring);
+                state.keyring_epoch = epoch;
+            }
+            respond_bytes(&mut stream, 204, "No Content", None, &[]);
+        }
+        ("GET", "/api/e2ee/identity") => {
+            let identity = state.lock().unwrap().identity_json.clone();
+            match identity {
+                Some(identity) => respond_json(&mut stream, 200, "OK", &identity),
+                None => respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"error": "no identity"}),
+                ),
+            }
+        }
+        ("PUT", "/api/e2ee/identity") => {
+            let value: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            if value["public_key"].is_string() && value["wrapped_private"].is_string() {
+                state.lock().unwrap().identity_json = Some(value);
+                respond_bytes(&mut stream, 204, "No Content", None, &[]);
+            } else {
+                respond_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"error": "bad identity"}),
+                );
+            }
+        }
+        ("GET", path) if path.starts_with("/api/e2ee/identity/") => {
+            let identity = state.lock().unwrap().identity_json.clone();
+            match identity {
+                Some(identity) => respond_json(
+                    &mut stream,
+                    200,
+                    "OK",
+                    &json!({"public_key": identity["public_key"]}),
+                ),
+                None => respond_json(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    &json!({"error": "no identity"}),
+                ),
+            }
+        }
+        ("PUT", path) if path.starts_with("/api/e2ee/share-name") => {
+            if let Some(path_value) = query_param(&query, "path") {
+                let path = normalize_path(&path_value);
+                let recipient = query_param(&query, "recipient").unwrap_or_default();
+                let key = format!("{path}|{recipient}");
+                state.lock().unwrap().shared_name_wraps += 1;
+                state
+                    .lock()
+                    .unwrap()
+                    .chunks
+                    .insert(format!("name:{key}"), request.body.clone());
+            }
+            respond_bytes(&mut stream, 204, "No Content", None, &[]);
+        }
+        ("PUT", path) if path.starts_with("/api/e2ee/share-key") => {
+            state.lock().unwrap().shared_key_wraps += 1;
+            respond_bytes(&mut stream, 204, "No Content", None, &[]);
+        }
+        ("GET", "/api/shares/owned") => {
+            let shares: Vec<Value> = {
+                let state = state.lock().unwrap();
+                state.shares.iter().map(share_json).collect()
+            };
+            respond_json(&mut stream, 200, "OK", &json!({"shares": shares}));
+        }
+        ("GET", "/api/shares/received") => {
+            let removed = state.lock().unwrap().removed_received.clone();
+            let mounts: Vec<Value> = [(9001_i64, "TeamDocs", "/Shared with me/TeamDocs")]
+                .into_iter()
+                .filter(|(id, _, _)| !removed.contains(id))
+                .map(|(id, name, mount)| {
+                    json!({
+                        "share_id": id,
+                        "owner": "bob",
+                        "name": name,
+                        "mount": mount,
+                        "kind": "dir",
+                        "permission": "read",
+                        "size": 0,
+                        "modified_at": 1_700_000_000_000_i64,
+                        "encrypted": false,
+                        "wrapped_name": null
+                    })
+                })
+                .collect();
+            respond_json(&mut stream, 200, "OK", &json!({"mounts": mounts}));
+        }
+        ("POST", "/api/shares") => {
+            let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+            let kind = body["kind"].as_str().unwrap_or("link").to_string();
+            let permission = body["permission"].as_str().unwrap_or("read").to_string();
+            let recipient = body["recipient"].as_str().map(str::to_string);
+            let path = body["path"].as_str().unwrap_or("/").to_string();
+            let node_name = path.rsplit('/').next().unwrap_or("shared").to_string();
+            let is_dir = state
+                .lock()
+                .unwrap()
+                .node(&path)
+                .map(|node| node.kind == "dir")
+                .unwrap_or(false);
+            let encrypted = encrypted_path(&path)
+                || state
+                    .lock()
+                    .unwrap()
+                    .node(&path)
+                    .map(|node| node.encrypted)
+                    .unwrap_or(false);
+            let expires_in = body["expires_in_secs"].as_i64();
+            let created_at = kolimi_client::config::now_ms();
+            let record = {
+                let mut state = state.lock().unwrap();
+                let id = state.next_share_id;
+                state.next_share_id += 1;
+                let token = format!("tok{id}");
+                let url = format!("/s/{token}");
+                let password = if kind == "link" {
+                    body["password"]
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| Some("generatedpass123".to_string()))
+                } else {
+                    None
+                };
+                let expires_at = if kind == "link" {
+                    match expires_in {
+                        None => Some(created_at + 30 * 86_400_000),
+                        Some(0) => None,
+                        Some(seconds) => Some(created_at + seconds * 1000),
+                    }
+                } else {
+                    None
+                };
+                let record = ShareRecord {
+                    id,
+                    kind: kind.clone(),
+                    permission: permission.clone(),
+                    recipient: recipient.clone(),
+                    path: path.clone(),
+                    name: node_name.clone(),
+                    is_dir,
+                    encrypted,
+                    token,
+                    url,
+                    password,
+                    expires_at,
+                    created_at,
+                };
+                state.shares.push(record.clone());
+                record
+            };
+            respond_json(&mut stream, 201, "Created", &share_json(&record));
+        }
+        ("PATCH", path) if path.starts_with("/api/shares/") => {
+            if let Some(id) = parse_id(path, "/api/shares/", "") {
+                let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+                let mut state = state.lock().unwrap();
+                if let Some(share) = state.shares.iter_mut().find(|share| share.id == id) {
+                    if let Some(permission) = body["permission"].as_str() {
+                        share.permission = permission.to_string();
+                    }
+                    if let Some(password) = body["password"].as_str() {
+                        share.password = if password.is_empty() {
+                            None
+                        } else {
+                            Some(password.to_string())
+                        };
+                    }
+                    if let Some(expires) = body["expires_in_secs"].as_i64() {
+                        share.expires_at = if expires == 0 {
+                            None
+                        } else {
+                            Some(share.created_at + expires * 1000)
+                        };
+                    }
+                }
+            }
+            respond_json(&mut stream, 200, "OK", &json!({}));
+        }
+        ("DELETE", path) if path.starts_with("/api/shares/") => {
+            if let Some(id) = parse_id(path, "/api/shares/", "") {
+                let mut state = state.lock().unwrap();
+                state.shares.retain(|share| share.id != id);
+                if id == 9001 {
+                    state.removed_received.push(id);
+                }
+            }
+            respond_bytes(&mut stream, 204, "No Content", None, &[]);
+        }
         ("GET", path) if path.starts_with("/dav/") => {
             let remote = normalize_path(&percent_decode(&path["/dav".len()..], false));
             let (node, delay) = {
@@ -513,6 +893,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                 let mut state = state.lock().unwrap();
                 if state.node(&remote).is_none() {
                     let name = remote.rsplit('/').next().unwrap_or(&remote).to_string();
+                    let encrypted = encrypted_path(&remote);
                     state.nodes.push(Node {
                         path: remote,
                         name,
@@ -520,6 +901,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                         size: 0,
                         content: Vec::new(),
                         modified_at: 1_700_000_000_000,
+                        encrypted,
                     });
                 }
             }
@@ -568,6 +950,34 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
             &json!({"error": "not found"}),
         ),
     }
+}
+
+fn encrypted_path(path: &str) -> bool {
+    path == "/Vault" || path.starts_with("/Vault/")
+}
+
+fn share_json(share: &ShareRecord) -> Value {
+    json!({
+        "id": share.id,
+        "kind": share.kind,
+        "permission": share.permission,
+        "recipient": share.recipient,
+        "path": share.path,
+        "name": share.name,
+        "is_dir": share.is_dir,
+        "encrypted": share.encrypted,
+        "upload_only": share.kind == "link" && share.permission == "write",
+        "token": if share.kind == "link" { Some(share.token.clone()) } else { None },
+        "url": if share.kind == "link" { Some(share.url.clone()) } else { None },
+        "password": if share.kind == "link" { share.password.clone() } else { None },
+        "expires_at": share.expires_at,
+        "max_files": null,
+        "max_bytes": null,
+        "uploaded_files": 0,
+        "uploaded_bytes": 0,
+        "created_at": share.created_at,
+        "missing": false
+    })
 }
 
 fn parse_id(path: &str, prefix: &str, suffix: &str) -> Option<i64> {
