@@ -457,6 +457,11 @@ async fn live_desktop_end_to_end() -> Result<(), String> {
         "New devices need manual approval",
         "manual device approval enabled",
     )?;
+    // A sync pass started before the toggle still holds the old account
+    // snapshot and could auto-approve the pending enrollment while we test
+    // manual approval. Wait until it finishes; later passes see manual mode.
+    wait_text(&mut app, "Sync idle", "sync idle after manual approval")?;
+    wait_text_gone(&mut app, "Syncing…", "no sync pass in flight")?;
 
     press(&mut app, "Forget passphrase")?;
     wait_text(&mut app, "E2EE locked", "E2EE locked")?;
