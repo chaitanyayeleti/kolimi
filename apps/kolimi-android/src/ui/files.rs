@@ -119,7 +119,7 @@ fn entry_row(entry: BrowseEntry, selecting: bool, checked: bool) -> impl IntoEle
         .child(
             when(
                 move || !selecting,
-                move || row_more_button(more_name, entry.clone()),
+                move || row_more_button(more_name.clone(), entry.clone()),
             )
             .otherwise(view),
         )
