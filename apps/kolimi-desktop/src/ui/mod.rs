@@ -3,12 +3,14 @@
 
 pub mod accounts;
 pub mod admin;
-pub mod design;
 pub mod gallery;
-pub mod kit;
 pub mod security;
 pub mod shell;
 pub mod toast;
+
+// Shared NSH design tokens and component kit, used by desktop, Android and
+// the web NSH target.
+pub use kolimi_nsh_ui::{design, kit};
 
 /// Keeps NSH task polls and drops inside the Tokio runtime so reqwest/hyper
 /// connection futures are spawned and dropped with a reactor available.

@@ -5,9 +5,9 @@ use std::rc::Rc;
 use nsh_base::{button as base_button, input};
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
-use crate::ui::kit::icon::{Icon, icon};
-use crate::ui::kit::surface::key_hint;
+use crate::design::*;
+use crate::kit::icon::{Icon, icon};
+use crate::kit::surface::key_hint;
 
 /// One action in the command palette.
 #[derive(Clone)]

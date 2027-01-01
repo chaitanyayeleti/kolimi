@@ -50,6 +50,7 @@ jobs:
               - '.github/workflows/release.yml'
             desktop_app:
               - 'apps/kolimi-desktop/**'
+              - 'apps/kolimi-nsh-ui/**'
               - 'packaging/aur/kolimi-desktop/**'
               - '.github/workflows/desktop-release.yml'
             desktop_deps:
@@ -59,6 +60,7 @@ jobs:
               - 'crates/kolimi-chunk/**'
             desktop_live:
               - 'apps/kolimi-desktop/**'
+              - 'apps/kolimi-nsh-ui/**'
               - 'crates/**'
               - 'scripts/desktop-live.sh'
               - '.github/workflows/ci.yml'

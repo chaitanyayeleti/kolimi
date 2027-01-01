@@ -19,6 +19,7 @@ fastcdc = "3"
 keyring = { version = "4", features = ["apple-native-keyring-store"] }
 kolimi-chunk = { path = "../../crates/kolimi-chunk" }
 kolimi-crypto = { path = "../../crates/kolimi-crypto" }
+kolimi-nsh-ui = { path = "../kolimi-nsh-ui" }
 kolimi-sync = { version = "0.7.3", path = "../../crates/kolimi-sync", features = ["keystore"] }
 log = "0.4"
 nsh-base = "0.12.0"

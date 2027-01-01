@@ -3,7 +3,7 @@
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
+use crate::design::*;
 
 /// A horizontal segmented control. `options` are `(value, label)` pairs.
 pub fn segmented<T: Clone + PartialEq + 'static>(

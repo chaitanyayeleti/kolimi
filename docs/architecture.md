@@ -50,7 +50,8 @@ workspaces with their own lockfiles.
 | `kolimi-sync` | Desktop sync core + `kolimi-sync` CLI | `chunk`, `crypto`, `mls` |
 | `kolimi-ffi` | UniFFI bindings for mobile shells | `crypto`, `sync` |
 | `kolimi-server` | HTTP routes, `AppState`, janitor, metrics, binary | all workspace crates |
-| `apps/kolimi-desktop` | NSH Rust desktop client (separate workspace) | `sync` + OS keychain |
+| `apps/kolimi-desktop` | NSH Rust desktop client (separate workspace) | `sync`, `kolimi-nsh-ui` + OS keychain |
+| `apps/kolimi-nsh-ui` | Shared NSH design tokens and component kit (separate workspace) | `nsh-core`, `nsh-base` |
 | `fuzz` | cargo-fuzz targets (separate nightly workspace) | selected crates |
 
 Dependency direction is acyclic and one-way: leaf utilities → domain →

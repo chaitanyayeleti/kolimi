@@ -4,8 +4,8 @@ use nsh_base::button as base_button;
 use nsh_core::element::SharedString;
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
-use crate::ui::kit::icon::{Icon, icon};
+use crate::design::*;
+use crate::kit::icon::{Icon, icon};
 
 /// The kind of button: its colors and emphasis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
