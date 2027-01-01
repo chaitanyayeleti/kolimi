@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -46,6 +46,13 @@ jobs:
             apps/kolimi-nsh-ui
           key: android-a0
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cache NSH Android Rust build
+        uses: actions/cache@v6
+        with:
+          path: apps/kolimi-android/.nsh/rust
+          key: nsh-android-rust-${{ runner.os }}-${{ hashFiles('apps/kolimi-android/Cargo.lock') }}
+          restore-keys: |
+            nsh-android-rust-${{ runner.os }}-
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.12.0"
@@ -73,6 +80,8 @@ jobs:
         working-directory: apps/kolimi-android
         run: |
           set -euo pipefail
+          BT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools/35.0.1"
+          AAPT2="$BT/aapt2"
           APK="$(find .nsh/out -maxdepth 1 -name '*.apk' | head -n1)"
           if [ -z "$APK" ]; then
             echo "no APK produced under .nsh/out" >&2
@@ -81,14 +90,14 @@ jobs:
           fi
           cp "$APK" .nsh/out/Kolimi-android-debug.apk
           echo "APK: $APK ($(du -h "$APK" | cut -f1))"
-          BADGING="$(aapt2 dump badging "$APK")"
+          BADGING="$("$AAPT2" dump badging "$APK")"
           echo "$BADGING" | head -n 12
           echo "$BADGING" | grep -q "package: name='dev.kolimi.android'"
           echo "$BADGING" | grep -q "sdkVersion:'26'"
           echo "$BADGING" | grep -q "targetSdkVersion:'36'"
           unzip -l "$APK" | grep -qE 'lib/arm64-v8a/libnsh\.so'
           unzip -l "$APK" | grep -qE 'lib/x86_64/libnsh\.so'
-          aapt2 dump xmltree --file AndroidManifest.xml "$APK" > .nsh/out/AndroidManifest.txt
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" > .nsh/out/AndroidManifest.txt
           if grep -Eiq 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID' .nsh/out/AndroidManifest.txt; then
             echo "forbidden Google Play Services entry in AndroidManifest.xml" >&2
             exit 1
