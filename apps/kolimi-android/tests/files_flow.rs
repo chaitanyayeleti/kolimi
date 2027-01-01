@@ -87,7 +87,8 @@ fn files_workflows_pass_headless() -> Result<(), String> {
 
     // Verify the moved file in /Docs, then copy it back to root.
     press(&mut app, "text:Docs")?;
-    wait_text(&mut app, "renamed.txt", "moved file in Docs")?;
+    wait_text(&mut app, "renamed.txt", "moved file in Docs")
+        .map_err(|error| format!("{error}; requests={:?}", server.requests()))?;
     press(&mut app, "text:renamed.txt")?;
     wait_text(&mut app, "Preview text for renamed.txt", "moved preview")?;
     press(&mut app, "Copy")?;

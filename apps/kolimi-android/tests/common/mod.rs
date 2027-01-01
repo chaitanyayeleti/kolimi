@@ -276,7 +276,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
         let mut state = state.lock().unwrap();
         state
             .requests
-            .push(format!("{} {}", request.method, raw_path));
+            .push(format!("{} {}", request.method, request.target));
     }
     match (request.method.as_str(), raw_path.as_str()) {
         ("GET", "/api/browse") => {
