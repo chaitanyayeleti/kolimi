@@ -46,10 +46,10 @@ browser client.
   and `pkgconf` (Debian/Ubuntu names). No WebKitGTK dependency.
 - **Windows:** Windows 10+ build needs Visual Studio Build Tools and
   LLVM/libclang. No WebView2 Runtime requirement.
-- **macOS:** macOS 14+, built with Xcode Command Line Tools. NSH 0.11.1
+- **macOS:** macOS 14+, built with Xcode Command Line Tools. NSH 0.12.0
   deploys the Mac app arm64 by default unless `--arch` is set.
 - Packaging/development needs the `nsh` CLI matching the `nsh-*` crates
-  (`0.11.1`). The release builds are unsigned on Windows and macOS until
+  (`0.12.0`). The release builds are unsigned on Windows and macOS until
   signing certificates are configured.
 - Linux AppImage packaging needs
   [appimagetool](https://github.com/AppImage/appimagetool/releases) on

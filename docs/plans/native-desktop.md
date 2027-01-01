@@ -34,7 +34,7 @@ native tray/sync/keychain, and the first native Accounts & Sync logic).
 modern native Rust shell and component kit; all WebView code, capability and
 compile features are removed in Phase 1 rather than waiting for release.
 
-## Feasibility in NSH 0.11.1
+## Feasibility in NSH 0.12.0
 
 NSH provides the native primitives the rework needs; there is no functional
 blocker that requires a WebView.
@@ -55,7 +55,7 @@ blocker that requires a WebView.
 
 The main cost is **product/UI engineering in Rust** (design system, screens,
 keyboard/accessibility polish), not a missing NSH capability. NSH is still
-0.x, so pin 0.11.1, cover behavior with headless tests, and use NSH native
+0.x, so pin 0.12.0, cover behavior with headless tests, and use NSH native
 views or targeted platform glue if a specific widget is missing. A Phase 1
 spike should validate the hardest interactions first (10k-row virtualized
 list, file drop upload, context menu, preview pane, dark/light switch,

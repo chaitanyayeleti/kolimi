@@ -27,6 +27,9 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- **Desktop upgraded to Native Shell 0.12.0:** updated all `nsh-*` crates and CI/release CLI pins, refreshed `apps/kolimi-desktop/Cargo.lock`, and raised the desktop app's MSRV to Rust 1.97 (the server workspace stays on 1.96). NSH 0.12 brings faster rendering/text/alert performance, smaller Linux and Android packages, Android 14+ font-scaling/Bold-text fixes, TalkBack/VoiceOver accessibility improvements, interruptible motion and reduce-motion coverage, and new desktop/Android APIs; the desktop manifest/packaging and Android plan reflect 0.12.0.
+
 ### Added
 - **Browser passkey-PRF keyring wrap (issue #16):** browser passkey registration requests the WebAuthn PRF extension, and **Settings → Encryption** can add/replace a passkey PRF wrap (salt and credential ID stored in the MAC-protected keyring wrap) and unlock with the passkey later or from a fresh tab, without plaintext key storage. Authenticators/browsers without PRF show a clear fallback message, the PRF output is never sent to the server, and Playwright E2E covers enroll/lock/passkey unlock. `GET /api/passkeys` now includes public credential IDs so the browser can target the assertion.
 - **Full desktop live E2E (issue #57):** `apps/kolimi-desktop/tests/live.rs` now drives a throwaway server through chunked files, folder ops, versions, quota, encrypted upload/preview/download/move/link/share, user/group/link shares and revoke, received shares, browser-assisted pairing, admin users/invites/groups/quota/audit with re-auth, account security (sessions/app passwords/TOTP/password change), recent activity and cleanup. `scripts/desktop-live.sh` and a new `desktop-live` CI job build the server/sync fixtures, isolate config/secrets and remove all temp data.

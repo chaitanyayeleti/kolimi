@@ -266,7 +266,7 @@ Release and run it. The build is currently unsigned, so SmartScreen may warn.
 allow it in **System Settings → Privacy & Security** if Gatekeeper blocks
 the unsigned app.
 
-Build from source (install `nsh` 0.11.1 first):
+Build from source (install `nsh` 0.12.0 first):
 
 ```sh
 cd apps/kolimi-desktop

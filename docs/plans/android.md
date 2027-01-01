@@ -38,11 +38,13 @@ Rust component model as the desktop app**:
 - Keep the server as the single authorization boundary; never weaken CSRF,
   reauth or app-password scope rules for mobile.
 
-## Feasibility in NSH 0.11.1
+## Feasibility in NSH 0.12.0
 
-NSH 0.11.1 supports full Rust apps on Android via `nsh-platform-android`
+NSH 0.12.0 supports full Rust apps on Android via `nsh-platform-android`
 and `nsh package --target android` (APK directly with SDK build tools, no
-Gradle required). Verified in the pinned crates/docs:
+Gradle required; 0.12 trims unused runtime parts via `android.features` and
+can run Android-host headless tests with `nsh test --attach`). Verified in
+the pinned crates/docs:
 
 | Need | NSH/Android support | Plan |
 | --- | --- | --- |
@@ -84,7 +86,7 @@ crates/kolimi-sync, kolimi-crypto, kolimi-chunk, kolimi-mls  # unchanged shared 
 
 - `apps/kolimi-android` is its own Cargo workspace (like desktop) with path
   deps on `../../crates/kolimi-client`, `kolimi-sync`, `kolimi-crypto`,
-  `kolimi-chunk` and `nsh-platform-android = 0.11.1` pinned.
+  `kolimi-chunk` and `nsh-platform-android = 0.12.0` pinned.
 - `crates/kolimi-client` stays in the root workspace so existing server
   `cargo test --workspace` and clippy gates also cover it.
 - No UI kit dependency from server crates; NSH crates stay under `apps/`.
@@ -252,7 +254,7 @@ on the developer machine.
      `aarch64-linux-android`, `armv7-linux-androideabi`,
      `x86_64-linux-android`; `Swatinem/rust-cache@v2` for
      `apps/kolimi-android` (and root workspace for `kolimi-client`).
-  3. `native-shell/setup-nsh@v1` with `version: "0.11.1"` and
+  3. `native-shell/setup-nsh@v1` with `version: "0.12.0"` and
      `components: android`.
   4. Fast checks: `cargo fmt --all --check`, `cargo clippy --locked
      --all-targets -- -D warnings` (host/headless where applicable),
