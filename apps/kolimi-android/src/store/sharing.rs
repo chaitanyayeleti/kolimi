@@ -72,10 +72,9 @@ pub fn load_shared() {
                 .map_err(|error| error.to_string())?;
             for share in &mut owned {
                 share.display_path = if share.encrypted {
-                    match super::e2ee::decode_path(&server, &username, &share.path).await {
-                        Ok(path) => path,
-                        Err(_) => String::new(),
-                    }
+                    super::e2ee::decode_path(&server, &username, &share.path)
+                        .await
+                        .unwrap_or_default()
                 } else {
                     share.path.clone()
                 };
