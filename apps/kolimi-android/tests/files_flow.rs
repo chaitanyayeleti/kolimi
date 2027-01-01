@@ -60,7 +60,13 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     dialogs.push(press_label("Rename"));
     dialogs.push(type_and_press("renamed.txt", "Rename"));
     press(&mut app, "label:Actions for hello.txt")?;
-    wait_text(&mut app, "Renamed to renamed.txt", "rename notice")?;
+    wait_text(&mut app, "Renamed to renamed.txt", "rename notice").map_err(|error| {
+        format!(
+            "{error}; dialogs={:?}; requests={:?}",
+            dialogs.titles(),
+            server.requests()
+        )
+    })?;
     app.wait_for("label:Actions for renamed.txt")?;
 
     // Move into /Docs.
