@@ -1,0 +1,30 @@
+[package]
+name = "kolimi-android"
+description = "Kolimi Android client: native Rust UI on Native Shell (NSH)"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/chaitanyayeleti/kolimi"
+rust-version = "1.97"
+publish = false
+
+# Standalone workspace: the Android app follows the desktop NSH crate layout
+# and keeps NSH/Android dependencies out of the server workspace.
+[workspace]
+
+[dependencies]
+kolimi-nsh-ui = { path = "../kolimi-nsh-ui" }
+nsh-base = { version = "0.12.0", default-features = false }
+nsh-core = "0.12.0"
+
+[dev-dependencies]
+nsh-engine = { version = "0.12.0", default-features = false }
+nsh-testing = { version = "0.12.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

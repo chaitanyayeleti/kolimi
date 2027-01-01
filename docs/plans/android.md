@@ -1,6 +1,6 @@
 # Android client (NSH Rust) — plan and design
 
-Status: **plan refreshed 2026-12-29; implementation not started** · Tracks
+Status: **Phase A0 in progress (skeleton + CI workflow)** · Tracks
 issue **#11** · Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi`
 plan. `crates/kolimi-ffi` remains for other consumers, but it is **not** the
 Android app architecture.

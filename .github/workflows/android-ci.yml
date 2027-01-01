@@ -1,0 +1,205 @@
+name: Android CI
+
+on:
+  pull_request:
+    paths:
+      - 'apps/kolimi-android/**'
+      - 'apps/kolimi-nsh-ui/**'
+      - '.github/workflows/android-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/kolimi-android/**'
+      - 'apps/kolimi-nsh-ui/**'
+      - '.github/workflows/android-ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Android APK (A0)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            apps/kolimi-android
+            apps/kolimi-nsh-ui
+          key: android-a0
+      - name: Cache NSH generated workspace
+        uses: actions/cache@v6
+        with:
+          path: apps/kolimi-android/.nsh/rust-describe
+          key: nsh-android-workspace-${{ runner.os }}-${{ hashFiles('apps/kolimi-android/Cargo.lock', 'apps/kolimi-android/nsh.json') }}
+          restore-keys: |
+            nsh-android-workspace-${{ runner.os }}-
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.12.0"
+          components: android
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.1'
+      - name: Check the Android lockfile is current
+        run: cargo metadata --locked --manifest-path apps/kolimi-android/Cargo.toml --format-version 1 > /dev/null
+      - name: Format and lint
+        working-directory: apps/kolimi-android
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: NSH manifest check and headless test
+        working-directory: apps/kolimi-android
+        run: |
+          nsh check
+          cargo test --locked
+      - name: Build debug APK (arm64-v8a + x86_64)
+        working-directory: apps/kolimi-android
+        env:
+          # A0 CI smoke builds use a faster runner profile than release fat
+          # LTO; release packaging keeps the NSH default runner profile.
+          CARGO_PROFILE_RUNNER_LTO: "false"
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RUNNER_OPT_LEVEL: "1"
+        run: nsh package --target android --abi arm64-v8a,x86_64 --format apk
+      - name: Stage APK artifact
+        working-directory: apps/kolimi-android
+        run: |
+          set -euo pipefail
+          APK="$(find .nsh/out -maxdepth 1 -name '*.apk' | head -n1)"
+          if [ -z "$APK" ]; then
+            echo "no APK produced under .nsh/out" >&2
+            find .nsh/out -maxdepth 2 -type f >&2 || true
+            exit 1
+          fi
+          cp "$APK" .nsh/out/Kolimi-android-debug.apk
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: apps/kolimi-android/.nsh/out/Kolimi-android-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-apk:
+    name: Verify APK + no-GMS scan
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: android-apk
+      - name: Verify APK and scan for Google Play Services
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          AAPT2="$SDK/build-tools/35.0.1/aapt2"
+          APK="android-apk/Kolimi-android-debug.apk"
+          test -f "$APK"
+          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
+          BADGING="$("$AAPT2" dump badging "$APK")"
+          echo "$BADGING" | head -n 12
+          echo "$BADGING" | grep -q "package: name='dev.kolimi.android'"
+          echo "$BADGING" | grep -q "minSdkVersion:'26'"
+          echo "$BADGING" | grep -q "targetSdkVersion:'36'"
+          unzip -l "$APK" | grep -qE 'lib/arm64-v8a/libnsh\.so'
+          unzip -l "$APK" | grep -qE 'lib/x86_64/libnsh\.so'
+          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" > AndroidManifest.txt
+          echo "--- manifest checks ---"
+          if grep -Eiq 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID' AndroidManifest.txt; then
+            echo "forbidden Google Play Services entry in AndroidManifest.xml" >&2
+            exit 1
+          fi
+          grep -q 'dev\.kolimi\.android' AndroidManifest.txt
+          # NSH's Android runtime has one benign string literal
+          # "com.google.android.gms" in ViewTypes.java: it ignores Play
+          # Services packages when checking whether an app can open a file.
+          # Scan DEX for real class descriptors and any other GMS constants.
+          GMS_LITERALS=0
+          for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do
+            unzip -p "$APK" "$dex" | strings > dex-strings.txt
+            if grep -E 'Lcom/(google/android/gms|google/firebase|google/android/play|android/vending)/|com\.google\.android\.gms\.permission\.AD_ID|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending' dex-strings.txt; then
+              echo "forbidden Google Play Services entry in $dex" >&2
+              exit 1
+            fi
+            COUNT="$(grep -cx 'com\.google\.android\.gms' dex-strings.txt || true)"
+            GMS_LITERALS=$((GMS_LITERALS + COUNT))
+          done
+          if [ "$GMS_LITERALS" -gt 1 ]; then
+            echo "unexpected Google Play Services references in DEX ($GMS_LITERALS literal occurrences)" >&2
+            exit 1
+          fi
+          if [ "$GMS_LITERALS" -eq 1 ]; then
+            echo "known NSH runtime literal com.google.android.gms (negative Play Services check)"
+          fi
+          if unzip -Z1 "$APK" | grep -Ei 'com/google/android/gms|com/google/firebase|com/google/android/play|com/android/vending'; then
+            echo "forbidden Google Play Services class in APK" >&2
+            exit 1
+          fi
+          echo "APK verification and no-GMS scan passed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-manifest
+          path: AndroidManifest.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  emulator:
+    name: AOSP emulator smoke (no GMS)
+    needs: [build, verify-apk]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools emulator'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: android-apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Launch on AOSP (no Google APIs) emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: >-
+            -no-snapshot -no-window -gpu swiftshader_indirect
+            -noaudio -no-boot-anim -camera-back none
+          script: bash apps/kolimi-android/scripts/android-emulator-smoke.sh android-apk/Kolimi-android-debug.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator-smoke
+          path: smoke/**
+          if-no-files-found: warn
+          retention-days: 14
