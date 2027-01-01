@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use nsh_core::picker::PickedFile;
 use nsh_engine::{EngineConfig, Points, Root, Size};
 use nsh_testing::{DialogAnswer, Headless};
 use serde_json::{Value, json};
@@ -800,14 +799,6 @@ impl Dialogs {
     pub fn titles(&self) -> Vec<String> {
         self.titles.lock().unwrap().clone()
     }
-}
-
-pub fn picked_file(name: &str, bytes: Vec<u8>) -> PickedFile {
-    PickedFile::new(
-        name,
-        "application/octet-stream",
-        nsh_core::ImageData::new(bytes),
-    )
 }
 
 pub fn type_and_press(text: &str, button: &str) -> DialogAnswer {
