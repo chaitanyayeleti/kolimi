@@ -106,6 +106,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     })?;
     press(&mut app, "Copy here")?;
     wait_text(&mut app, "Copied item", "copy notice")?;
+    wait_gone_text(&mut app, "Choose a destination folder.", "copy page closed")?;
     {
         let state = server.state.lock().unwrap();
         if state.node("/renamed.txt").is_none() || state.node("/Docs/renamed.txt").is_none() {
