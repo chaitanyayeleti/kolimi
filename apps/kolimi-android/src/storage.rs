@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use kolimi_client::config::Settings;
-use kolimi_client::secrets::{SecretStore, Secrets};
+use kolimi_client::secrets::Secrets;
 
 fn root() -> PathBuf {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();

@@ -210,7 +210,7 @@ fn files_screen() -> impl IntoElement {
                                         .border_1()
                                         .border_color(BORDER)
                                         .role(AccessibilityRole::Button)
-                                        .accessibility_label(format!("Open {name}"))
+                                        .label(format!("Open {name}"))
                                         .on_press(move || {
                                             if is_dir {
                                                 crate::store::load_files(path.clone());
@@ -412,7 +412,7 @@ fn bottom_nav() -> impl IntoElement {
                 .py(px(8.0))
                 .rounded(px(radius::CONTROL))
                 .role(AccessibilityRole::Button)
-                .accessibility_label(label)
+                .label(label)
                 .on_press(move || store::select_section(section))
                 .child(icon(glyph, 20.0).text_color(if active { ACCENT } else { MUTED }))
                 .child(

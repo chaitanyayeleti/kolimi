@@ -5,6 +5,7 @@ use nsh_core::prelude::*;
 
 use kolimi_nsh_ui::kit::prelude::*;
 
+use super::notice_bar;
 use crate::store;
 
 pub fn screen() -> impl IntoElement {
