@@ -52,6 +52,13 @@ jobs:
           key: nsh-android-workspace-${{ runner.os }}-${{ hashFiles('apps/kolimi-android/Cargo.lock', 'apps/kolimi-android/nsh.json') }}
           restore-keys: |
             nsh-android-workspace-${{ runner.os }}-
+      - name: Cache NSH rustc artifacts
+        uses: actions/cache@v6
+        with:
+          path: ~/.nsh/cache/rustc
+          key: nsh-rustc-${{ runner.os }}-v0.12.0-${{ hashFiles('apps/kolimi-android/Cargo.lock', 'apps/kolimi-android/nsh.json', 'apps/kolimi-android/src/**', 'apps/kolimi-nsh-ui/src/**') }}
+          restore-keys: |
+            nsh-rustc-${{ runner.os }}-v0.12.0-
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.12.0"
@@ -79,7 +86,7 @@ jobs:
           # LTO; release packaging keeps the NSH default runner profile.
           CARGO_PROFILE_RUNNER_LTO: "false"
           CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
-          CARGO_PROFILE_RUNNER_OPT_LEVEL: "1"
+          CARGO_PROFILE_RUNNER_OPT_LEVEL: "0"
         run: nsh package --target android --abi arm64-v8a,x86_64 --format apk
       - name: Stage APK artifact
         working-directory: apps/kolimi-android
