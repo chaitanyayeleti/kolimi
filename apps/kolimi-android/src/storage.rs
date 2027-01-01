@@ -60,15 +60,6 @@ pub(crate) fn downloads_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Writes `bytes` to `path` with owner-only permissions.
-pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    std::fs::write(path, bytes).map_err(|error| format!("write {}: {error}", path.display()))?;
-    set_private_file(path)
-}
-
 /// Tightens permissions on a file downloaded into app-private storage.
 pub(crate) fn protect_file(path: &Path) -> Result<(), String> {
     set_private_file(path)

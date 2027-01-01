@@ -260,11 +260,7 @@ async fn upload_job(
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
     let last_percent = Arc::new(AtomicU64::new(u64::MAX));
     let on_progress = move |sent: u64, total: u64| {
-        let percent = if total == 0 {
-            0
-        } else {
-            sent.saturating_mul(100) / total
-        };
+        let percent = sent.saturating_mul(100).checked_div(total).unwrap_or(0);
         if last_percent.swap(percent, Ordering::Relaxed) != percent {
             let _ = progress_tx.send((sent, total));
         }
@@ -402,11 +398,11 @@ async fn download_job(
     let last_key = Arc::new(AtomicU64::new(u64::MAX));
     let on_progress = move |sent: u64, total: Option<u64>| {
         let total = total.unwrap_or(0);
-        let key = if total == 0 {
-            u64::MAX - 1
-        } else {
-            (sent.saturating_mul(100) / total).min(u64::MAX - 2)
-        };
+        let key = sent
+            .saturating_mul(100)
+            .checked_div(total)
+            .map(|value| value.min(u64::MAX - 2))
+            .unwrap_or(u64::MAX - 1);
         if last_key.swap(key, Ordering::Relaxed) != key {
             let _ = progress_tx.send((sent, total));
         }
