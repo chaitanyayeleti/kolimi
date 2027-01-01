@@ -3,9 +3,9 @@
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
-use crate::ui::kit::feedback::{Tone, badge, dot};
-use crate::ui::kit::icon::{Icon, icon};
+use crate::design::*;
+use crate::kit::feedback::{Tone, badge, dot};
+use crate::kit::icon::{Icon, icon};
 
 /// A sidebar destination row with an icon, label and optional trailing badge.
 pub fn sidebar_item(

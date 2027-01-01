@@ -5,10 +5,10 @@ use std::rc::Rc;
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
-use crate::ui::kit::button::{ButtonKind, button_icon, icon_button};
-use crate::ui::kit::feedback::progress_bar;
-use crate::ui::kit::icon::{Icon, icon};
+use crate::design::*;
+use crate::kit::button::{ButtonKind, button_icon, icon_button};
+use crate::kit::feedback::progress_bar;
+use crate::kit::icon::{Icon, icon};
 
 fn selection_box(checked: impl IntoReactive<bool>) -> impl IntoElement {
     let checked = checked.into_reactive();

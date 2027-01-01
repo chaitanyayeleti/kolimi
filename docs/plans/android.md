@@ -69,7 +69,10 @@ crates/kolimi-client/              # new shared UI-free Rust client (root worksp
   e2ee.rs / sync_ops.rs            # shared encrypted ops over kolimi-crypto/sync
   secrets.rs (trait)               # SecretStore abstraction, no platform code
   config.rs (portable structs)     # Settings/Account/SyncPair models
-apps/kolimi-desktop/               # existing NSH desktop app; consumes kolimi-client
+apps/kolimi-nsh-ui/                # shared NSH design tokens + component kit (own workspace)
+  src/design.rs                    # adaptive colors, spacing, radii, type, motion
+  src/kit/                         # buttons, fields, icons, file rows, toggles...
+apps/kolimi-desktop/               # existing NSH desktop app; consumes kolimi-client + kolimi-nsh-ui
   src/ui/...                       # desktop-specific shell/windows/tray
   src/platform/...                 # desktop keychain, files, open-with/autostart
 apps/kolimi-android/               # new NSH Rust Android app (own Cargo workspace)

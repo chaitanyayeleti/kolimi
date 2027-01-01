@@ -4,7 +4,7 @@ use nsh_core::AccessibilityValue;
 use nsh_core::element::SharedString;
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
+use crate::design::*;
 
 nsh_core::static_reactive!(Tone: Tone);
 

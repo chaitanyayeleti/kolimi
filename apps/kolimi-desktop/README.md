@@ -15,8 +15,9 @@ workspace and keeps the application id `dev.kolimi.desktop`.
   status bar and adaptive light/dark design tokens.
 - **Native component kit:** buttons, fields, search, toggles, badges,
   progress, notices, segmented controls, nav rows, breadcrumbs, file rows/
-  tiles, upload items, inspector rows and a native vector icon set in
-  `src/ui/kit/`.
+  tiles, upload items, inspector rows and a native vector icon set in the
+  shared `apps/kolimi-nsh-ui` crate (also used by Android and the NSH web
+  target).
 - **Native Accounts & Sync window:** accounts, sign-in/out, TOTP re-auth,
   sync folders (add/edit/remove, encrypted roots, MLS), E2EE setup/unlock/
   forget, auto-approve devices, device enrollment/approval, pinned
@@ -152,8 +153,6 @@ src/
   auth.rs           /api/session login, Basic validation, app passwords
   store.rs          reactive state + commands (sync, accounts, E2EE, MLS, devices)
   ui/
-    design.rs       adaptive design tokens: colors, spacing, radii, type, motion
-    kit/            native Rust component kit (buttons, fields, icons, files…)
     shell.rs        main native shell: sidebar, header, palette, tray, status
     gallery.rs      component gallery screen
     accounts.rs     native Accounts & Sync window
@@ -166,3 +165,7 @@ tests/live.rs       ignored real-server end-to-end test
 theme.json          adaptive CSS tokens for NSH-native dialogs/components
 nsh.json            app metadata, capabilities and store/package metadata
 ```
+
+`apps/kolimi-nsh-ui` is a standalone NSH crate (its own workspace, excluded
+from the server workspace) holding the adaptive design tokens and component
+kit shared by the desktop, Android and web NSH clients.

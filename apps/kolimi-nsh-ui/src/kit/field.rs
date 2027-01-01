@@ -3,8 +3,8 @@
 use nsh_base::{Input, input};
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
-use crate::ui::kit::icon::{Icon, icon};
+use crate::design::*;
+use crate::kit::icon::{Icon, icon};
 
 /// A labelled text field bound to `value`.
 pub fn text_input(value: Signal<String>, placeholder: impl Into<String>) -> Input {

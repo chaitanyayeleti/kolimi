@@ -3,7 +3,7 @@
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
+use crate::design::*;
 
 /// An on/off switch bound to `checked`.
 pub fn toggle(

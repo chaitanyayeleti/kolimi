@@ -148,7 +148,7 @@ the same modern design across all three platforms.
 **Structure**
 
 ```
-apps/kolimi-desktop/src/ui/
+apps/kolimi-nsh-ui/src/
   design.rs             tokens: colors, typography, spacing, radii, elevation, motion
   kit/
     mod.rs              exports components + prelude
@@ -165,9 +165,15 @@ apps/kolimi-desktop/src/ui/
     upload.rs           UploadTray, UploadItem, TransferProgress
     data.rs             DataTable, PermissionBadge, AccountCard, DeviceRow
     icons.rs            one vector icon set (SVG/asset-backed vector paths)
+
+apps/kolimi-desktop/src/ui/
+  shell.rs              main native shell and windows
+  gallery.rs            component gallery screen
+  accounts.rs           Accounts & Sync
 ```
 
-A library/gallery screen (`Settings → Developer → Component gallery` or a
+`apps/kolimi-nsh-ui` is a standalone workspace shared by the desktop,
+Android and web NSH apps. A library/gallery screen (`Settings → Developer → Component gallery` or a
 debug-only route) exercises every component in light/dark, compact/wide,
 loading/disabled/error states so visual review does not depend on individual
 screens.

@@ -2,8 +2,8 @@
 
 use nsh_core::prelude::*;
 
-use crate::ui::design::*;
-use crate::ui::kit::icon::{Icon, icon};
+use crate::design::*;
+use crate::kit::icon::{Icon, icon};
 
 /// A rounded surface card with padding and a gap between children.
 pub fn card() -> View {
