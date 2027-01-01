@@ -67,7 +67,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     press(&mut app, "Move")?;
     wait_text(&mut app, "Move to", "destination page")?;
     app.wait_until("destination folders", LONG, |screen| {
-        screen.texts().iter().any(|text| text == "Docs")
+        screen.texts().iter().any(|text| text.trim() == "Docs")
             && !screen
                 .texts()
                 .iter()
@@ -98,7 +98,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     press(&mut app, "Copy")?;
     wait_text(&mut app, "Copy to", "copy destination page")?;
     app.wait_until("copy destination folders", LONG, |screen| {
-        screen.texts().iter().any(|text| text == "Docs")
+        screen.texts().iter().any(|text| text.trim() == "Docs")
             && !screen
                 .texts()
                 .iter()
