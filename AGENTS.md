@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Kolimi is a single-binary, Rust-first self-hosted server for files,
-calendars, and contacts. One Cargo workspace (15 crates) holds the server,
+calendars, and contacts. One Cargo workspace (16 crates) holds the server,
 domain crates, sync client, FFI and WASM UI; `apps/kolimi-desktop`
 (Native Shell / NSH) and `fuzz` are separate workspaces with their own
 lockfiles. Rust 2024,
@@ -106,12 +106,16 @@ cargo vet --locked
   configured; macOS defaults to arm64. Windows/macOS native autostart is not
   wired (Linux uses XDG autostart).
 - Android: `apps/kolimi-android` is the NSH Rust Android client (own
-  workspace, path-depends on `apps/kolimi-nsh-ui`). **All Android builds,
-  tests, packaging and emulator runs are CI-only** in
-  `.github/workflows/android-ci.yml` — never run Android build commands on
-  this machine. No Google Play Services, Firebase, Play Core/Billing or
-  other GMS-dependent dependencies are allowed. See
-  `docs/plans/android.md`.
+  workspace, path-depends on `apps/kolimi-nsh-ui` and, with default features
+  off, `crates/kolimi-client`). **All Android builds, tests, packaging and
+  emulator runs are CI-only** in `.github/workflows/android-ci.yml` — never
+  run Android build commands on this machine. No Google Play Services,
+  Firebase, Play Core/Billing or other GMS-dependent dependencies are
+  allowed. See `docs/plans/android.md`.
+- Shared client core: `crates/kolimi-client` is UI-free (no NSH, keychain,
+  filesystem paths or platform UI). Desktop and Android share its API/auth
+  client, portable account models, `SecretStore` trait/`Secrets` model and
+  E2EE helpers; keep platform code in each app's `platform`/`secrets` layer.
 - Fuzz: nightly, from `fuzz/` (`cd fuzz && cargo fuzz run <target>`). Targets
   are `chunk_roundtrip`, `preview_image`, `e2ee_decrypt` and `mls_keyring`;
   CI only runs the first three, so run `mls_keyring` yourself for keyring work.
@@ -211,7 +215,7 @@ cargo vet --locked
 
 ## Cost / disk
 
-- 682 locked packages, 15 crates and 40 integration test files. Full debug
+- 684 locked packages, 16 crates and 40 integration test files. Full debug
   test/clippy matrices are heavy (multi-GB, historically hundreds of GB with
   full debuginfo/incremental). Batch edits, use `cargo check --tests`, run the
   full matrix once, and clean target dirs after release-verification passes.

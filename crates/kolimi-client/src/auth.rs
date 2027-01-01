@@ -382,6 +382,7 @@ pub async fn revoke_app_password(server: &str, username: &str, password: &str) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use reqwest::header::HeaderValue;
 
@@ -476,6 +477,7 @@ mod tests {
 
 #[cfg(test)]
 mod invite_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
     #[test]

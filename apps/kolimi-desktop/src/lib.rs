@@ -4,10 +4,9 @@
 //! keychain, and Accounts & Sync.
 
 pub mod activity;
-pub mod api;
-pub mod api_session;
 pub mod assets;
-pub mod auth;
+
+pub use kolimi_client::{api, api_session, auth};
 pub mod config;
 pub mod secrets;
 pub mod store;

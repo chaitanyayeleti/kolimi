@@ -1,0 +1,51 @@
+[package]
+name = "kolimi-client"
+description = "Shared UI-free Kolimi client core: API, auth, config, secrets and E2EE helpers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "kolimi_client"
+path = "src/lib.rs"
+
+[features]
+default = ["http", "e2ee"]
+http = [
+    "dep:fastcdc",
+    "dep:futures-util",
+    "dep:kolimi-chunk",
+    "dep:log",
+    "dep:reqwest",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+e2ee = [
+    "http",
+    "dep:base64",
+    "dep:kolimi-crypto",
+    "dep:kolimi-sync",
+]
+
+[dependencies]
+base64 = { workspace = true, optional = true }
+fastcdc = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+kolimi-chunk = { workspace = true, optional = true }
+kolimi-crypto = { workspace = true, optional = true }
+kolimi-sync = { workspace = true, optional = true }
+log = { version = "0.4", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "rustls-native-certs", "http2", "stream"], optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { version = "0.7", optional = true }
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
