@@ -42,7 +42,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     let server = TestServer::start();
     preload_account(data.path(), &server.url);
     let mut app = start_app();
-    let dialogs = Dialogs::install(&mut app);
+    let _dialogs = Dialogs::install(&mut app);
 
     wait_text(&mut app, "hello.txt", "root listing")?;
     wait_text(&mut app, "movie.mp4", "root listing media file")?;
