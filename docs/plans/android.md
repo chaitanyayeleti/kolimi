@@ -1,9 +1,15 @@
 # Android client (NSH Rust) — plan and design
 
-Status: **Phase A0 in progress (skeleton + CI workflow)** · Tracks
-issue **#11** · Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi`
-plan. `crates/kolimi-ffi` remains for other consumers, but it is **not** the
+Status: **Phase A0 complete; Phase A1 next** · Tracks issue **#11** ·
+Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi` plan.
+`crates/kolimi-ffi` remains for other consumers, but it is **not** the
 Android app architecture.
+
+Phase A0 is verified in GitHub Actions: `apps/kolimi-android` builds an
+`arm64-v8a` + `x86_64` debug APK with the shared NSH kit, the APK/no-GMS scan
+passes, and the AOSP (no Google APIs) emulator smoke launches the app and
+exercises rustls/ring, Android Keystore AES-GCM behind `SecretStore`, and the
+AOSP `JobScheduler`/`JobService` + Rust JNI callback.
 
 Builds on: [clients.md](clients.md), [native-desktop.md](native-desktop.md),
 [decision 0002](../decisions/0002-client-stack.md), RFC 0006 (sync client),
