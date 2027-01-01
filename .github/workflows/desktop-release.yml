@@ -147,17 +147,24 @@ jobs:
         run: pacman -Syu --noconfirm --needed git openssh curl
       - if: steps.gate.outputs.present == 'true'
         name: Bump PKGBUILD and .SRCINFO
-        working-directory: packaging/aur/kolimi-desktop
         run: |
           version="${RELEASE_TAG#desktop-v}"
-          sed -i "s/^pkgver=.*/pkgver=$version/" PKGBUILD
-          sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
-          url="https://github.com/chaitanyayeleti/kolimi/archive/refs/tags/desktop-v$version.tar.gz"
-          sum=$(curl -fsSL "$url" | sha256sum | cut -d' ' -f1)
-          sed -i "s/^sha256sums=.*/sha256sums=('$sum')/" PKGBUILD
+          source_dir=packaging/aur/kolimi-desktop
+          bin_dir=packaging/aur/kolimi-desktop-bin
+          sed -i "s/^pkgver=.*/pkgver=$version/" "$source_dir/PKGBUILD"
+          sed -i "s/^pkgrel=.*/pkgrel=1/" "$source_dir/PKGBUILD"
+          source_url="https://github.com/chaitanyayeleti/kolimi/archive/refs/tags/desktop-v$version.tar.gz"
+          source_sum=$(curl -fsSL "$source_url" | sha256sum | cut -d' ' -f1)
+          sed -i "s/^sha256sums=.*/sha256sums=('$source_sum')/" "$source_dir/PKGBUILD"
+          sed -i "s/^pkgver=.*/pkgver=$version/" "$bin_dir/PKGBUILD"
+          sed -i "s/^pkgrel=.*/pkgrel=1/" "$bin_dir/PKGBUILD"
+          bin_url="https://github.com/chaitanyayeleti/kolimi/releases/download/desktop-v$version/Kolimi-linux-x86_64.tar.gz"
+          bin_sum=$(curl -fsSL "$bin_url" | sha256sum | cut -d' ' -f1)
+          sed -i "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('$bin_sum')/" "$bin_dir/PKGBUILD"
           useradd -m builder || true
-          chown -R builder .
-          runuser -u builder -- makepkg --printsrcinfo > .SRCINFO
+          chown -R builder "$source_dir" "$bin_dir"
+          (cd "$source_dir" && runuser -u builder -- makepkg --printsrcinfo > .SRCINFO)
+          (cd "$bin_dir" && runuser -u builder -- makepkg --printsrcinfo > .SRCINFO)
       - if: steps.gate.outputs.present == 'true'
         name: Push to AUR
         run: |
@@ -167,18 +174,23 @@ jobs:
           chmod 600 ~/.ssh/aur
           ssh-keyscan -t rsa,ecdsa,ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null || true
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          remote="ssh://aur@aur.archlinux.org/kolimi-desktop.git"
-          # First release: the AUR package does not exist yet, so create it.
-          if ! git clone "$remote" /tmp/aur 2>/dev/null; then
-            mkdir -p /tmp/aur
-            git -C /tmp/aur init -q -b master
-            git -C /tmp/aur remote add origin "$remote"
-          fi
-          cp packaging/aur/kolimi-desktop/PKGBUILD /tmp/aur/PKGBUILD
-          cp packaging/aur/kolimi-desktop/.SRCINFO /tmp/aur/.SRCINFO
-          cd /tmp/aur
-          git config user.name "Kolimi CI"
-          git config user.email "ci@kolimi.local"
-          git add PKGBUILD .SRCINFO
-          git commit -m "kolimi-desktop $version" || echo "no changes to push"
-          git push --set-upstream origin master
+          publish_aur() {
+            name="$1"
+            dir="$2"
+            remote="ssh://aur@aur.archlinux.org/$name.git"
+            target="/tmp/aur-$name"
+            # First release: the AUR package does not exist yet, so create it.
+            if ! git clone "$remote" "$target" 2>/dev/null; then
+              mkdir -p "$target"
+              git -C "$target" init -q -b master
+              git -C "$target" remote add origin "$remote"
+            fi
+            cp "$dir/PKGBUILD" "$dir/.SRCINFO" "$target/"
+            git -C "$target" config user.name "Kolimi CI"
+            git -C "$target" config user.email "ci@kolimi.local"
+            git -C "$target" add PKGBUILD .SRCINFO
+            git -C "$target" commit -m "$name $version" || echo "$name: no changes to push"
+            git -C "$target" push --set-upstream origin master
+          }
+          publish_aur kolimi-desktop packaging/aur/kolimi-desktop
+          publish_aur kolimi-desktop-bin packaging/aur/kolimi-desktop-bin

@@ -61,8 +61,10 @@ separate workflows but should be tagged together when both changed.
    - macOS (`macos-latest`): unsigned `.app` zip.
 2. **publish** — one job downloads all platform artifacts and creates or
    updates the GitHub release, avoiding concurrent release creation.
-3. **aur** — waits for publish, then updates the `kolimi-desktop` AUR
-   package when `AUR_SSH_KEY` is present.
+3. **aur** — waits for publish, then updates the `kolimi-desktop` source
+   package and the `kolimi-desktop-bin` prebuilt x86_64 package when
+   `AUR_SSH_KEY` is present. `kolimi-desktop-bin` installs the release tarball
+   without compiling; the source package remains the fallback for aarch64.
 
 Windows and macOS packages are **unsigned** until signing certificates are
 configured; SmartScreen/Gatekeeper warnings are expected. The NSH desktop
@@ -88,9 +90,9 @@ Before tagging:
 - [ ] `packaging/docker/compose.yaml`, `packaging/docker/.env.example` and
       `packaging/helm/kolimi/Chart.yaml` show the new version.
 - [ ] AUR PKGBUILDs: the release jobs bump `pkgver`/checksums in the tagged
-      copy (server `packaging/arch`, desktop `packaging/aur/kolimi-desktop`).
-      No manual edit is required for a release; update them only when testing
-      a local package build.
+      copy (server `packaging/arch`, desktop `packaging/aur/kolimi-desktop`
+      and `packaging/aur/kolimi-desktop-bin`). No manual edit is required for
+      a release; update them only when testing a local package build.
 - [ ] `scripts/check-docs.sh` passes. It verifies that `ROADMAP.md`,
       `CHANGELOG.md`, `docs/README.md`, the RFC index, every RFC's
       “Last verified” line, and the Docker/Helm defaults match
