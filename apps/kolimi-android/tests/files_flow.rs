@@ -13,12 +13,6 @@ fn press(app: &mut Headless, selector: &str) -> Result<(), String> {
         .map_err(|error| format!("press `{selector}`: {error}"))
 }
 
-fn wait_until_recent(app: &mut Headless) -> Result<(), String> {
-    app.wait_until("recent file entry", LONG, |screen| {
-        screen.texts().iter().any(|text| text.contains("notes.txt"))
-    })
-}
-
 #[test]
 fn files_workflows_pass_headless() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -28,7 +22,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     let dialogs = Dialogs::install(&mut app);
 
     wait_text(&mut app, "hello.txt", "root listing")?;
-    wait_text(&mut app, "Docs", "root folder")?;
+    wait_text(&mut app, "movie.mp4", "root media file")?;
 
     // View toggle, sorting and filter.
     press(&mut app, "label:Switch to grid")?;
@@ -46,7 +40,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     dialogs.push(type_and_press("Archive", "Create"));
     press(&mut app, "New folder")?;
     wait_text(&mut app, "Created folder Archive", "new folder notice")?;
-    wait_text(&mut app, "Archive", "new folder row")?;
+    app.wait_for("text:Archive")?;
     if !server
         .requests()
         .iter()
@@ -58,25 +52,21 @@ fn files_workflows_pass_headless() -> Result<(), String> {
         ));
     }
 
-    // Rename.
-    dialogs.push(press_label("Rename"));
+    // Rename via the preview page action.
+    press(&mut app, "text:hello.txt")?;
+    wait_text(&mut app, "Preview text for hello.txt", "hello preview")?;
     dialogs.push(type_and_press("renamed.txt", "Rename"));
-    press(&mut app, "label:Actions for hello.txt")?;
-    wait_text(&mut app, "Renamed to renamed.txt", "rename notice").map_err(|error| {
-        format!(
-            "{error}; dialogs={:?}; requests={:?}",
-            dialogs.titles(),
-            server.requests()
-        )
-    })?;
-    app.wait_for("label:Actions for renamed.txt")?;
+    press(&mut app, "Rename")?;
+    wait_text(&mut app, "Renamed to renamed.txt", "rename notice")?;
+    press(&mut app, "Back")?;
+    app.wait_for("text:renamed.txt")?;
 
     // Move into /Docs.
-    dialogs.push(press_label("Move…"));
-    press(&mut app, "label:Actions for renamed.txt")?;
+    press(&mut app, "text:renamed.txt")?;
+    wait_text(&mut app, "Preview text for renamed.txt", "renamed preview")?;
+    press(&mut app, "Move")?;
     wait_text(&mut app, "Move to", "destination page")?;
-    app.wait_for("label:Open folder Docs")?;
-    press(&mut app, "label:Open folder Docs")?;
+    press(&mut app, "text:Docs")?;
     app.wait_until("destination /Docs", LONG, |screen| {
         screen.texts().iter().any(|text| text.contains("/Docs"))
     })?;
@@ -84,10 +74,11 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "Moved item", "move notice")?;
 
     // Verify the moved file in /Docs, then copy it back to root.
-    press(&mut app, "label:Open Docs")?;
-    app.wait_for("label:Actions for renamed.txt")?;
-    dialogs.push(press_label("Copy…"));
-    press(&mut app, "label:Actions for renamed.txt")?;
+    press(&mut app, "text:Docs")?;
+    wait_text(&mut app, "text:renamed.txt", "moved file in Docs")?;
+    press(&mut app, "text:renamed.txt")?;
+    wait_text(&mut app, "Preview text for renamed.txt", "moved preview")?;
+    press(&mut app, "Copy")?;
     wait_text(&mut app, "Copy to", "copy destination page")?;
     press(&mut app, "Copy here")?;
     wait_text(&mut app, "Copied item", "copy notice")?;
@@ -109,53 +100,54 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     press(&mut app, "Up")?;
     wait_text(&mut app, "movie.mp4", "root after navigating up")?;
 
-    // Multi-select and move to trash, then restore from Trash.
+    // Multi-select a folder and move to trash, then restore from Trash.
     press(&mut app, "Select")?;
     wait_text(&mut app, "0 selected", "selection mode")?;
-    press(&mut app, "label:Open renamed.txt")?;
+    press(&mut app, "text:Archive")?;
     wait_text(&mut app, "1 selected", "selection count")?;
     dialogs.push(press_label("Move to trash"));
     press(&mut app, "Move to trash")?;
     wait_text(&mut app, "Moved 1 item to trash", "trash notice")?;
-    app.wait_for_gone("label:Actions for renamed.txt", LONG)?;
-    press(&mut app, "Trash")?;
+    wait_gone_text(&mut app, "Archive", "row removed after trash")?;
+    press(&mut app, "text:Trash")?;
     wait_text(
         &mut app,
         "Items here can be restored or permanently deleted.",
         "trash page",
     )?;
-    wait_text(&mut app, "renamed.txt", "trashed entry")?;
+    wait_text(&mut app, "Archive", "trashed entry")?;
     press(&mut app, "Restore")?;
-    wait_text(&mut app, "Restored renamed.txt", "restore trash notice")?;
+    wait_text(&mut app, "Restored Archive", "restore trash notice")?;
     wait_text(&mut app, "Trash is empty.", "trash empty after restore")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "renamed.txt", "restored file in root")?;
+    wait_text(&mut app, "text:Archive", "restored folder in root")?;
 
     // Trash again, then permanently delete from Trash.
     press(&mut app, "Select")?;
-    press(&mut app, "label:Open renamed.txt")?;
+    press(&mut app, "text:Archive")?;
     wait_text(&mut app, "1 selected", "selection count again")?;
     dialogs.push(press_label("Move to trash"));
     press(&mut app, "Move to trash")?;
-    wait_gone_text(&mut app, "renamed.txt", "row removed after second trash")?;
-    press(&mut app, "Trash")?;
-    wait_text(&mut app, "renamed.txt", "trashed entry again")?;
+    wait_gone_text(&mut app, "Archive", "row removed after second trash")?;
+    press(&mut app, "text:Trash")?;
+    wait_text(&mut app, "Archive", "trashed entry again")?;
     dialogs.push(press_label("Delete permanently"));
     press(&mut app, "Delete permanently")?;
     wait_text(
         &mut app,
-        "Deleted renamed.txt permanently",
+        "Deleted Archive permanently",
         "purge trash notice",
     )?;
     wait_text(&mut app, "Trash is empty.", "trash empty after purge")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "notes.txt", "root after purge")?;
+    wait_text(&mut app, "movie.mp4", "root after purge")?;
 
-    // Versions of a file.
-    press(&mut app, "label:Open Docs")?;
-    wait_text(&mut app, "notes.txt", "Docs listing")?;
-    dialogs.push(press_label("Versions"));
-    press(&mut app, "label:Actions for notes.txt")?;
+    // Text preview and versions of a file.
+    press(&mut app, "text:Docs")?;
+    wait_text(&mut app, "text:notes.txt", "Docs listing")?;
+    press(&mut app, "text:notes.txt")?;
+    wait_text(&mut app, "Preview text for notes.txt", "text preview")?;
+    press(&mut app, "Versions")?;
     wait_text(&mut app, "Versions", "versions page")?;
     app.wait_until("version row", LONG, |screen| {
         screen.texts().iter().any(|text| text.contains("Restore"))
@@ -164,32 +156,28 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     press(&mut app, "Restore")?;
     wait_text(&mut app, "Version restored", "restore version notice")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "notes.txt", "Docs after versions")?;
+    wait_text(&mut app, "text:notes.txt", "Docs after versions")?;
 
-    // Text preview.
-    dialogs.push(press_label("Preview"));
-    press(&mut app, "label:Actions for notes.txt")?;
-    wait_text(&mut app, "Preview text for notes.txt", "text preview")?;
+    press(&mut app, "text:notes.txt")?;
+    wait_text(&mut app, "Preview text for notes.txt", "text preview again")?;
     press(&mut app, "Back")?;
-    wait_text(&mut app, "notes.txt", "Docs after preview")?;
+    wait_text(&mut app, "text:notes.txt", "Docs after preview")?;
 
     // Unsupported preview and image preview from root.
     press(&mut app, "Up")?;
     wait_text(&mut app, "movie.mp4", "root listing for previews")?;
-    dialogs.push(press_label("Preview"));
-    press(&mut app, "label:Actions for movie.mp4")?;
+    press(&mut app, "text:movie.mp4")?;
     wait_text(&mut app, "No inline preview", "unsupported preview")?;
     press(&mut app, "Back")?;
     wait_text(&mut app, "movie.mp4", "root after unsupported preview")?;
 
-    dialogs.push(press_label("Preview"));
-    press(&mut app, "label:Actions for photo.png")?;
+    press(&mut app, "text:photo.png")?;
     wait_text(&mut app, "Image preview", "image preview loaded")?;
     press(&mut app, "Back")?;
     wait_text(&mut app, "movie.mp4", "root after image preview")?;
 
     // Server search and open result.
-    press(&mut app, "label:Search files")?;
+    press(&mut app, "Search files")?;
     wait_text(
         &mut app,
         "Search filenames and contents on the server.",
@@ -198,7 +186,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     app.type_text("text:Search files and contents", "photo")?;
     press(&mut app, "Search server")?;
     wait_text(&mut app, "snippet for photo.png", "search result")?;
-    press(&mut app, "label:Open result photo.png")?;
+    press(&mut app, "text:photo.png")?;
     wait_text(&mut app, "Image preview", "search result preview")?;
     press(&mut app, "Back")?;
     wait_text(&mut app, "movie.mp4", "root after search preview")?;
@@ -206,7 +194,9 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     // Recent activity recorded the opened files.
     press(&mut app, "label:Recent")?;
     wait_text(&mut app, "Recent files", "recent screen")?;
-    wait_until_recent(&mut app)?;
+    app.wait_until("recent file entry", LONG, |screen| {
+        screen.texts().iter().any(|text| text.contains("notes.txt"))
+    })?;
     press(&mut app, "label:Files")?;
     wait_text(&mut app, "movie.mp4", "files after recent")?;
 

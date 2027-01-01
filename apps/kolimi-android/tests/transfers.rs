@@ -32,7 +32,7 @@ fn opened_path(app: &Headless, expected: &std::path::Path) -> bool {
     app.screen()
         .file_requests()
         .iter()
-        .any(|request| matches!(request, FileRequest::OpenPath(path) if path == expected))
+        .any(|request| matches!(request, FileRequest::OpenPath(path) if path.as_path() == expected))
 }
 
 #[test]
@@ -54,21 +54,13 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     press(&mut app, "Upload")?;
     wait_text(&mut app, "Uploaded picked.txt", "upload success notice")?;
-    app.wait_for("label:Actions for picked.txt")?;
+    app.wait_for("text:picked.txt")?;
     if !server.uploads().iter().any(|path| path == "/picked.txt") {
         return Err(format!("manifest commit missing: {:?}", server.uploads()));
     }
     let temp_staging = data.path().join("tmp");
     if !directory_is_empty(&temp_staging) {
-        return Err(format!(
-            "staging temp not cleaned after upload: {:?}",
-            std::fs::read_dir(&temp_staging)
-                .map(|entries| entries
-                    .filter_map(|entry| entry.ok())
-                    .map(|entry| entry.file_name())
-                    .collect::<Vec<_>>())
-                .unwrap_or_default()
-        ));
+        return Err("staging temp not cleaned after upload".to_string());
     }
 
     // --- Upload cancel removes staging temp file ---
@@ -99,10 +91,11 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     server.state.lock().unwrap().slow_put_ms = 0;
 
     // --- Download success, permissions and Open ---
-    press(&mut app, "label:Open Docs")?;
-    app.wait_for("label:Actions for notes.txt")?;
-    dialogs.push(press_label("Download"));
-    press(&mut app, "label:Actions for notes.txt")?;
+    press(&mut app, "text:Docs")?;
+    wait_text(&mut app, "text:notes.txt", "Docs listing")?;
+    press(&mut app, "text:notes.txt")?;
+    wait_text(&mut app, "Preview text for notes.txt", "notes preview")?;
+    press(&mut app, "Download")?;
     wait_text(&mut app, "Downloaded notes.txt", "download success notice")?;
     let downloads = data.path().join("downloads");
     let notes_path = downloads.join("notes.txt");
@@ -128,6 +121,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
             return Err(format!("downloaded file mode was {mode:o}, want 600"));
         }
     }
+    press(&mut app, "Back")?;
     press(&mut app, "label:Recent")?;
     wait_text(&mut app, "Transfers", "recent transfers")?;
     wait_text(&mut app, "Downloaded", "download transfer row")?;
@@ -142,18 +136,15 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
 
     // --- Download cancel removes partial .part file ---
     press(&mut app, "label:Files")?;
-    wait_text(&mut app, "notes.txt", "Docs listing again")?;
+    wait_text(&mut app, "text:notes.txt", "Docs listing again")?;
     press(&mut app, "Up")?;
     wait_text(&mut app, "hello.txt", "root for slow download")?;
     server.state.lock().unwrap().slow_download_ms = 1_500;
-    dialogs.push(press_label("Download"));
-    press(&mut app, "label:Actions for hello.txt")?;
-    app.wait_until("download running", LONG, |screen| {
-        screen
-            .texts()
-            .iter()
-            .any(|text| text.contains("Downloading…") || text.contains("Downloading ·"))
-    })?;
+    press(&mut app, "text:hello.txt")?;
+    wait_text(&mut app, "Preview text for hello.txt", "hello preview")?;
+    press(&mut app, "Download")?;
+    press(&mut app, "Back")?;
+    wait_text(&mut app, "Downloading", "download running")?;
     press(&mut app, "Cancel")?;
     wait_text(
         &mut app,
@@ -169,8 +160,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     server.state.lock().unwrap().slow_download_ms = 0;
 
     // --- Open with system app: media file downloads then opens externally ---
-    dialogs.push(press_label("Preview"));
-    press(&mut app, "label:Actions for movie.mp4")?;
+    press(&mut app, "text:movie.mp4")?;
     wait_text(&mut app, "No inline preview", "media unsupported preview")?;
     press(&mut app, "Open with system app")?;
     wait_text(&mut app, "Opened movie.mp4", "open with system app notice")?;
