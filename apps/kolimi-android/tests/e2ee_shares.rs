@@ -148,8 +148,7 @@ fn e2ee_and_sharing_flows_pass_headless() -> Result<(), String> {
         {
             return Err("plaintext marker was stored on the server".to_string());
         }
-        node.path.clone()
-    };
+    }
 
     // Encrypted preview and decrypted download.
     press(&mut app, "text:secret-note.txt")?;
