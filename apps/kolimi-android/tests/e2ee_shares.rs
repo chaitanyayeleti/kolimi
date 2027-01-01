@@ -282,7 +282,7 @@ fn e2ee_and_sharing_flows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "TeamDocs", "received mount row")?;
     wait_text(&mut app, "renamed-secret.txt", "owned share row")?;
     press(&mut app, "Open")?;
-    wait_text(&mut app, "shared team plan", "received mount opened")?;
+    wait_text(&mut app, "plan.txt", "received mount opened")?;
     press(&mut app, "label:Shared")?;
     wait_text(&mut app, "Shared by me", "shared tab again")?;
     wait_text(&mut app, "Allow edit", "user share permission button")?;
