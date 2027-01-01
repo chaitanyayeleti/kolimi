@@ -2976,10 +2976,12 @@ dependencies = [
  "percent-encoding",
  "reqwest",
  "rpassword",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.27",
  "tokio",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

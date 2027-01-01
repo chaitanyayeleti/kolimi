@@ -65,6 +65,43 @@ pub(crate) fn protect_file(path: &Path) -> Result<(), String> {
     set_private_file(path)
 }
 
+/// App-private per-account state directory (E2EE keyring epoch/device data).
+pub(crate) fn account_dir(key: &str) -> Result<PathBuf, String> {
+    let safe: String = key
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = root().join("accounts").join(safe);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// Removes an account's private local state on sign-out.
+pub(crate) fn remove_account_dir(key: &str) -> Result<(), String> {
+    let safe: String = key
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = root().join("accounts").join(safe);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove account state: {error}")),
+    }
+}
+
 /// Loads a small auxiliary JSON document from the data directory.
 pub(crate) fn read_aux<T: DeserializeOwned>(name: &str) -> Option<T> {
     let bytes = std::fs::read(root().join(name)).ok()?;

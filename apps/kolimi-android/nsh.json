@@ -21,6 +21,7 @@
     ]
   },
   "capabilities": {
+    "clipboard": true,
     "picker": true,
     "openUrl": {
       "schemes": [

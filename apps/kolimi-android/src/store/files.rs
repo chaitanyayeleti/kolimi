@@ -24,6 +24,8 @@ use super::{
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FilesState {
     pub path: String,
+    pub display_path: String,
+    pub encrypted: bool,
     pub entries: Vec<BrowseEntry>,
     pub loaded: bool,
     pub loading: bool,
@@ -81,6 +83,7 @@ pub enum OpenPage {
     Trash,
     Versions,
     Search,
+    Share,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -96,9 +99,11 @@ pub enum PreviewOutcome {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PreviewState {
     pub path: String,
+    pub display_path: String,
     pub name: String,
     pub size: u64,
     pub modified_at: i64,
+    pub encrypted: bool,
     pub outcome: PreviewOutcome,
 }
 
@@ -130,6 +135,8 @@ pub struct DestinationState {
     pub op: MoveCopyOp,
     pub sources: Vec<BrowseEntry>,
     pub path: String,
+    pub display_path: String,
+    pub encrypted: bool,
     pub entries: Vec<BrowseEntry>,
     pub loading: bool,
     pub error: String,
@@ -324,6 +331,8 @@ pub fn entry_meta(entry: &BrowseEntry) -> String {
 pub fn show_response(response: BrowseResponse) {
     let _ = next_gen(&LOAD_GEN);
     files_state().set(FilesState {
+        display_path: response.path.clone(),
+        encrypted: response.encrypted,
         path: response.path,
         entries: response.entries,
         loaded: true,
@@ -356,6 +365,7 @@ pub fn load_files(path: String) {
         state.selected.clear();
         if !same {
             state.path = path.clone();
+            state.display_path = path.clone();
             state.entries.clear();
             state.loaded = false;
         }
@@ -387,10 +397,28 @@ async fn load_files_task(path: String, generation: u64) {
             return;
         }
     };
-    match client.browse(&path).await {
-        Ok(response) => {
+    let result: Result<(BrowseResponse, String), String> = async {
+        let response = client
+            .browse(&path)
+            .await
+            .map_err(|error| error.to_string())?;
+        if response.encrypted {
+            let account = super::e2ee::account_for(&server, &username)?;
+            let (response, display) =
+                kolimi_client::e2ee::decode_browse_response(&account, response).await?;
+            Ok((response, display))
+        } else {
+            let display = response.path.clone();
+            Ok((response, display))
+        }
+    }
+    .await;
+    match result {
+        Ok((response, display_path)) => {
             if is_current(&LOAD_GEN, generation) {
                 files_state().set(FilesState {
+                    display_path,
+                    encrypted: response.encrypted,
                     path: response.path,
                     entries: response.entries,
                     loaded: true,
@@ -541,11 +569,18 @@ pub fn close_page() {
 pub fn open_preview(entry: BrowseEntry) {
     recent::record_entry(&entry, false);
     let path = entry.path.clone();
+    let encrypted = entry.encrypted || files_state().get_untracked().encrypted;
     preview_state().set(PreviewState {
         path: path.clone(),
+        display_path: if entry.display_path.is_empty() {
+            path.clone()
+        } else {
+            entry.display_path.clone()
+        },
         name: entry.name,
         size: entry.size,
         modified_at: entry.modified_at,
+        encrypted,
         outcome: PreviewOutcome::Loading,
     });
     open_page().set(OpenPage::Preview);
@@ -560,31 +595,105 @@ pub fn retry_preview() {
 
 fn load_preview(path: String) {
     let generation = next_gen(&PREVIEW_GEN);
+    let encrypted = preview_state().get_untracked().encrypted;
     spawn_detached(async move {
-        let result: Result<PreviewData, ApiError> = async {
-            let Some((server, username)) = current_account() else {
-                return Err(ApiError::Rejected("No account selected".to_string()));
+        let Some((server, username)) = current_account() else {
+            if is_current(&PREVIEW_GEN, generation) {
+                preview_state().update(|state| {
+                    state.outcome = PreviewOutcome::Error("No account selected".to_string());
+                });
+            }
+            return;
+        };
+        let outcome: PreviewOutcome = if encrypted {
+            let account = match super::e2ee::account_for(&server, &username) {
+                Ok(account) => account,
+                Err(error) => {
+                    if is_current(&PREVIEW_GEN, generation)
+                        && preview_state().get_untracked().path == path
+                    {
+                        preview_state()
+                            .update(|state| state.outcome = PreviewOutcome::Error(error));
+                    }
+                    return;
+                }
             };
-            let client = api_client(&server, &username).map_err(ApiError::Rejected)?;
-            client.preview(&path, 512).await
-        }
-        .await;
+            match kolimi_client::e2ee::decrypt_encrypted_file_bytes(&account, path.clone()).await {
+                Ok((_name, bytes)) => {
+                    if let Some(uri) = preview_image_uri(&bytes) {
+                        PreviewOutcome::Image(uri)
+                    } else if media_preview_type(&path) {
+                        PreviewOutcome::Unsupported
+                    } else if !bytes.iter().take(8192).any(|byte| *byte == 0) {
+                        PreviewOutcome::Text(preview_excerpt(&String::from_utf8_lossy(&bytes)))
+                    } else {
+                        PreviewOutcome::Unsupported
+                    }
+                }
+                Err(error) => PreviewOutcome::Error(error),
+            }
+        } else {
+            let result: Result<PreviewData, ApiError> = async {
+                let client = api_client(&server, &username).map_err(ApiError::Rejected)?;
+                client.preview(&path, 512).await
+            }
+            .await;
+            match result {
+                Ok(PreviewData::Image(bytes)) => PreviewOutcome::Image(format!(
+                    "data:image/png;base64,{}",
+                    BASE64.encode(&bytes)
+                )),
+                Ok(PreviewData::Text(text)) => PreviewOutcome::Text(preview_excerpt(&text)),
+                Err(ApiError::Unsupported) => PreviewOutcome::Unsupported,
+                Err(error) => PreviewOutcome::Error(error.to_string()),
+            }
+        };
         if !is_current(&PREVIEW_GEN, generation) {
             return;
         }
         if preview_state().get_untracked().path != path {
             return;
         }
-        let outcome = match result {
-            Ok(PreviewData::Image(bytes)) => {
-                PreviewOutcome::Image(format!("data:image/png;base64,{}", BASE64.encode(&bytes)))
-            }
-            Ok(PreviewData::Text(text)) => PreviewOutcome::Text(preview_excerpt(&text)),
-            Err(ApiError::Unsupported) => PreviewOutcome::Unsupported,
-            Err(error) => PreviewOutcome::Error(error.to_string()),
-        };
         preview_state().update(|state| state.outcome = outcome);
     });
+}
+
+fn preview_image_uri(bytes: &[u8]) -> Option<String> {
+    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        return None;
+    };
+    Some(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
+}
+
+fn media_preview_type(path: &str) -> bool {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        extension.as_str(),
+        "mp3"
+            | "wav"
+            | "ogg"
+            | "oga"
+            | "opus"
+            | "flac"
+            | "m4a"
+            | "aac"
+            | "mp4"
+            | "m4v"
+            | "webm"
+            | "mov"
+            | "mkv"
+    )
 }
 
 fn preview_excerpt(text: &str) -> String {
@@ -626,6 +735,7 @@ fn preview_entry() -> BrowseEntry {
         kind: "file".to_string(),
         size: state.size,
         modified_at: state.modified_at,
+        encrypted: state.encrypted,
         ..Default::default()
     }
 }
@@ -643,6 +753,7 @@ pub fn prompt_entry_actions(entry: BrowseEntry) {
         .action("rename", "Rename")
         .action("move", "Move…")
         .action("copy", "Copy…")
+        .action("share", "Share…")
         .action("trash", "Move to trash");
     if !is_dir {
         dialog = dialog
@@ -660,9 +771,14 @@ pub fn prompt_entry_actions(entry: BrowseEntry) {
             Some("rename") => prompt_rename(entry),
             Some("move") => open_destination(MoveCopyOp::Move, vec![entry]),
             Some("copy") => open_destination(MoveCopyOp::Copy, vec![entry]),
+            Some("share") => super::sharing::open_share(entry),
             Some("trash") => prompt_trash_entries(vec![entry]),
-            Some("download") => transfers::queue_download(&entry.name, &entry.path, false),
-            Some("open_system") => transfers::queue_download(&entry.name, &entry.path, true),
+            Some("download") => {
+                transfers::queue_download(&entry.name, &entry.path, false, entry.encrypted)
+            }
+            Some("open_system") => {
+                transfers::queue_download(&entry.name, &entry.path, true, entry.encrypted)
+            }
             Some("versions") => open_versions(entry),
             _ => {}
         }
@@ -676,7 +792,12 @@ pub fn prompt_preview_actions() {
 
 pub fn preview_download(open_after: bool) {
     let entry = preview_entry();
-    transfers::queue_download(&entry.name, &entry.path, open_after);
+    transfers::queue_download(&entry.name, &entry.path, open_after, entry.encrypted);
+}
+
+pub fn preview_share() {
+    let entry = preview_entry();
+    super::sharing::open_share(entry);
 }
 
 pub fn preview_rename() {
@@ -713,6 +834,8 @@ pub fn open_destination(op: MoveCopyOp, sources: Vec<BrowseEntry>) {
         op,
         sources,
         path: "/".to_string(),
+        display_path: "/".to_string(),
+        encrypted: false,
         entries: Vec::new(),
         loading: true,
         error: String::new(),
@@ -727,29 +850,42 @@ fn load_destination(path: String) {
     let generation = next_gen(&DEST_GEN);
     destination_state().update(|state| {
         state.path = path.clone();
+        state.display_path = path.clone();
+        state.encrypted = false;
         state.loading = true;
         state.error.clear();
         state.entries.clear();
     });
     spawn_detached(async move {
-        let result = async {
+        let result: Result<(BrowseResponse, String), String> = async {
             let Some((server, username)) = current_account() else {
                 return Err("No account selected".to_string());
             };
             let client = api_client(&server, &username)?;
-            client
+            let response = client
                 .browse(&path)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            if response.encrypted {
+                let account = super::e2ee::account_for(&server, &username)?;
+                let (response, display) =
+                    kolimi_client::e2ee::decode_browse_response(&account, response).await?;
+                Ok((response, display))
+            } else {
+                let display = response.path.clone();
+                Ok((response, display))
+            }
         }
         .await;
         if !is_current(&DEST_GEN, generation) {
             return;
         }
         match result {
-            Ok(response) => {
+            Ok((response, display_path)) => {
                 destination_state().update(|state| {
                     state.path = response.path;
+                    state.display_path = display_path;
+                    state.encrypted = response.encrypted;
                     state.entries = response.entries;
                     state.loading = false;
                     state.error.clear();
@@ -789,7 +925,40 @@ pub fn choose_destination() {
         return;
     }
     let target = normalize_folder(&state.path);
-    let mut operations: Vec<(String, String)> = Vec::new();
+    let target_encrypted = state.encrypted;
+    if state
+        .sources
+        .iter()
+        .any(|source| source.encrypted && source.is_dir())
+    {
+        set_notice("Encrypted folders cannot be moved or copied yet", true);
+        return;
+    }
+    if state.op == MoveCopyOp::Copy && state.sources.iter().any(|source| source.encrypted) {
+        set_notice(
+            "Copying encrypted files is not supported yet. Download and upload instead.",
+            true,
+        );
+        return;
+    }
+    if target_encrypted && state.sources.iter().any(|source| !source.encrypted) {
+        set_notice(
+            "Only encrypted items can move into an encrypted folder. Upload plaintext files to encrypt them.",
+            true,
+        );
+        return;
+    }
+    if state.op == MoveCopyOp::Move
+        && !target_encrypted
+        && state.sources.iter().any(|source| source.encrypted)
+    {
+        set_notice(
+            "Encrypted items can only move between encrypted folders",
+            true,
+        );
+        return;
+    }
+    let mut operations: Vec<(String, String, String)> = Vec::new();
     for source in &state.sources {
         let dest = join_remote_path(&target, &source.name);
         if source.is_dir()
@@ -817,7 +986,7 @@ pub fn choose_destination() {
             set_notice("An item with that name already exists in this folder", true);
             return;
         }
-        operations.push((source.path.clone(), dest));
+        operations.push((source.path.clone(), source.name.clone(), dest));
     }
     if operations.is_empty() {
         destination_cancel();
@@ -838,17 +1007,33 @@ pub fn choose_destination() {
             let Some((server, username)) = current_account() else {
                 return Err("No account selected".to_string());
             };
+            let encoded_names: Vec<String> = if target_encrypted {
+                super::e2ee::encrypt_names(
+                    &server,
+                    &username,
+                    target.clone(),
+                    operations.iter().map(|(_, name, _)| name.clone()).collect(),
+                )
+                .await?
+            } else {
+                Vec::new()
+            };
             let client = api_client(&server, &username)?;
             let mut done = 0_usize;
             let mut failures = Vec::new();
-            for (from, to) in &operations {
+            for (index, (from, name, _)) in operations.iter().enumerate() {
+                let target_name = encoded_names
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone());
+                let to = join_remote_path(&target, &target_name);
                 let outcome = match op {
-                    MoveCopyOp::Move => client.move_node(from, to).await,
-                    MoveCopyOp::Copy => client.copy_node(from, to).await,
+                    MoveCopyOp::Move => client.move_node(from, &to).await,
+                    MoveCopyOp::Copy => client.copy_node(from, &to).await,
                 };
                 match outcome {
                     Ok(()) => done += 1,
-                    Err(error) => failures.push(format!("{from}: {error}")),
+                    Err(error) => failures.push(format!("{name}: {error}")),
                 }
             }
             Ok((done, failures))
@@ -923,10 +1108,20 @@ pub fn prompt_new_folder() {
             set_notice("Add an account first", true);
             return;
         };
-        let outcome = async {
+        let encrypted = files_state().get_untracked().encrypted;
+        let outcome: Result<(), String> = async {
+            let stored_name = if encrypted {
+                super::e2ee::encrypt_names(&server, &username, parent.clone(), vec![name.clone()])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| name.clone())
+            } else {
+                name.clone()
+            };
             let client = api_client(&server, &username)?;
             client
-                .create_folder(&parent, &name)
+                .create_folder(&parent, &stored_name)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -978,22 +1173,47 @@ pub fn prompt_rename(entry: BrowseEntry) {
             set_notice("Add an account first", true);
             return;
         };
+        if files_state().get_untracked().encrypted && entry.is_dir() {
+            set_notice("Renaming encrypted folders is not supported yet", true);
+            return;
+        }
         let parent = parent_of(&entry.path);
-        let new_path = join_remote_path(&parent, &new_name);
-        let outcome = async {
+        let encrypted = files_state().get_untracked().encrypted;
+        let outcome: Result<String, String> = async {
+            let stored_name = if encrypted {
+                super::e2ee::encrypt_names(
+                    &server,
+                    &username,
+                    parent.clone(),
+                    vec![new_name.clone()],
+                )
+                .await?
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| new_name.clone())
+            } else {
+                new_name.clone()
+            };
+            let new_path = join_remote_path(&parent, &stored_name);
             let client = api_client(&server, &username)?;
             client
                 .move_node(&entry.path, &new_path)
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error.to_string())?;
+            Ok(new_path)
         }
         .await;
         match outcome {
-            Ok(()) => {
+            Ok(new_path) => {
                 if preview_state().get_untracked().path == entry.path {
                     preview_state().update(|state| {
-                        state.path = new_path.clone();
+                        state.path = new_path;
                         state.name = new_name.clone();
+                        if let Some((parent, _)) = state.display_path.rsplit_once('/') {
+                            state.display_path = format!("{parent}/{new_name}");
+                        } else {
+                            state.display_path = new_name.clone();
+                        }
                     });
                 }
                 set_notice(format!("Renamed to {new_name}"), false);
@@ -1116,7 +1336,9 @@ pub fn prompt_selected_actions() {
 /// Opens the system file picker and queues chunked uploads into the current
 /// folder, staging copies in app-private temp storage (`0600`).
 pub fn pick_and_upload() {
-    let folder = normalize_folder(&files_state().get_untracked().path);
+    let files_snapshot = files_state().get_untracked();
+    let folder = normalize_folder(&files_snapshot.path);
+    let encrypted = files_snapshot.encrypted;
     spawn_detached(async move {
         match file_dialog().open_files().await {
             Ok(paths) if !paths.is_empty() => {
@@ -1157,7 +1379,7 @@ pub fn pick_and_upload() {
                         continue;
                     }
                     let remote = join_remote_path(&folder, &name);
-                    transfers::enqueue_upload(name, remote, staging);
+                    transfers::enqueue_upload(name, remote, staging, encrypted, folder.clone());
                     queued += 1;
                 }
                 if queued > 0 {

@@ -1,9 +1,10 @@
 //! Upload/download transfers with progress, cancel, retry and temp cleanup.
 //!
-//! Uploads stage picked bytes in the app-private temp directory (`0600`) and
-//! remove the staging file on completion, cancellation or dismissal of a
-//! failed transfer. Downloads stream through the shared client (which cleans
-//! partial `.part` files) into the app-private Downloads directory.
+//! Plaintext uploads use the chunked API, encrypted uploads use the shared
+//! client E2EE path. Picked bytes are staged in the app-private temp
+//! directory (`0600`) and removed on completion, cancellation or dismissal of
+//! a failed transfer. Downloads stream into the app-private Downloads
+//! directory (decrypting when the source file is encrypted).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -50,6 +51,9 @@ pub struct TransferEntry {
     pub total: u64,
     pub error: String,
     pub open_after: bool,
+    pub encrypted: bool,
+    /// Stored folder path for encrypted uploads.
+    pub folder_path: String,
 }
 
 impl TransferEntry {
@@ -165,9 +169,15 @@ impl JobError {
     }
 }
 
-/// Queues one picked file for chunked upload. The caller has already written
-/// the bytes to `staging_path` with owner-only permissions.
-pub fn enqueue_upload(name: String, remote_path: String, staging_path: PathBuf) {
+/// Queues one picked file for upload. The caller has already written the
+/// bytes to `staging_path` with owner-only permissions.
+pub fn enqueue_upload(
+    name: String,
+    remote_path: String,
+    staging_path: PathBuf,
+    encrypted: bool,
+    folder_path: String,
+) {
     let Some((server, username)) = current_account() else {
         let _ = std::fs::remove_file(&staging_path);
         set_notice("Sign in before uploading files", true);
@@ -190,11 +200,23 @@ pub fn enqueue_upload(name: String, remote_path: String, staging_path: PathBuf) 
         total,
         error: String::new(),
         open_after: false,
+        encrypted,
+        folder_path: folder_path.clone(),
     };
     push_entry(entry);
-    start_upload(id, server, username, remote_path, staging_path, name);
+    start_upload(
+        id,
+        server,
+        username,
+        remote_path,
+        staging_path,
+        name,
+        encrypted,
+        folder_path,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_upload(
     id: u64,
     server: String,
@@ -202,6 +224,8 @@ fn start_upload(
     remote_path: String,
     staging_path: PathBuf,
     name: String,
+    encrypted: bool,
+    folder_path: String,
 ) {
     let token = CancellationToken::new();
     register_cancel(id, token.clone());
@@ -212,6 +236,9 @@ fn start_upload(
             username.clone(),
             remote_path,
             staging_path.clone(),
+            name.clone(),
+            encrypted,
+            folder_path,
             token,
         )
         .await;
@@ -248,15 +275,18 @@ fn start_upload(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_job(
     id: u64,
     server: String,
     username: String,
     remote_path: String,
     staging_path: PathBuf,
+    name: String,
+    encrypted: bool,
+    folder_path: String,
     token: CancellationToken,
 ) -> Result<(), JobError> {
-    let client = api_client(&server, &username).map_err(JobError::Failed)?;
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
     let last_percent = Arc::new(AtomicU64::new(u64::MAX));
     let on_progress = move |sent: u64, total: u64| {
@@ -265,17 +295,38 @@ async fn upload_job(
             let _ = progress_tx.send((sent, total));
         }
     };
-    let mut upload =
-        std::pin::pin!(client.upload_file_chunked(&remote_path, &staging_path, token, on_progress));
+    let cancel_check = token.clone();
+    let mut upload = std::pin::pin!(async {
+        if encrypted {
+            let account = super::e2ee::account_for(&server, &username).map_err(JobError::Failed)?;
+            kolimi_client::e2ee::upload_encrypted_file(
+                &account,
+                folder_path,
+                name,
+                staging_path,
+                token,
+                on_progress,
+            )
+            .await
+            .map_err(|error| {
+                if cancel_check.is_cancelled() {
+                    JobError::Cancelled
+                } else {
+                    JobError::Failed(error)
+                }
+            })
+        } else {
+            let client = api_client(&server, &username).map_err(JobError::Failed)?;
+            client
+                .upload_file_chunked(&remote_path, &staging_path, token, on_progress)
+                .await
+                .map_err(JobError::from_api)
+        }
+    });
     loop {
         tokio::select! {
             biased;
-            result = upload.as_mut() => {
-                return match result {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(JobError::from_api(error)),
-                };
-            }
+            result = upload.as_mut() => return result,
             Some((sent, total)) = progress_rx.recv() => {
                 update_entry(id, |entry| {
                     entry.sent = sent;
@@ -287,7 +338,7 @@ async fn upload_job(
 }
 
 /// Starts downloading a remote file into the app-private Downloads folder.
-pub fn queue_download(name: &str, remote_path: &str, open_after: bool) {
+pub fn queue_download(name: &str, remote_path: &str, open_after: bool, encrypted: bool) {
     let Some((server, username)) = current_account() else {
         set_notice("Sign in before downloading files", true);
         return;
@@ -314,6 +365,8 @@ pub fn queue_download(name: &str, remote_path: &str, open_after: bool) {
         total: 0,
         error: String::new(),
         open_after,
+        encrypted,
+        folder_path: String::new(),
     };
     push_entry(entry);
     start_download(
@@ -324,9 +377,11 @@ pub fn queue_download(name: &str, remote_path: &str, open_after: bool) {
         destination,
         name.to_string(),
         open_after,
+        encrypted,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_download(
     id: u64,
     server: String,
@@ -335,6 +390,7 @@ fn start_download(
     destination: PathBuf,
     name: String,
     open_after: bool,
+    encrypted: bool,
 ) {
     let token = CancellationToken::new();
     register_cancel(id, token.clone());
@@ -346,6 +402,7 @@ fn start_download(
             remote_path,
             destination.clone(),
             token,
+            encrypted,
         )
         .await;
         finish_cancel(id);
@@ -385,6 +442,7 @@ fn start_download(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_job(
     id: u64,
     server: String,
@@ -392,8 +450,8 @@ async fn download_job(
     remote_path: String,
     destination: PathBuf,
     token: CancellationToken,
+    encrypted: bool,
 ) -> Result<(), JobError> {
-    let client = api_client(&server, &username).map_err(JobError::Failed)?;
     let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
     let last_key = Arc::new(AtomicU64::new(u64::MAX));
     let on_progress = move |sent: u64, total: Option<u64>| {
@@ -407,17 +465,38 @@ async fn download_job(
             let _ = progress_tx.send((sent, total));
         }
     };
-    let mut download =
-        std::pin::pin!(client.download_file_stream(&remote_path, &destination, token, on_progress));
+    let cancel_check = token.clone();
+    let mut download = std::pin::pin!(async {
+        if encrypted {
+            let account = super::e2ee::account_for(&server, &username).map_err(JobError::Failed)?;
+            kolimi_client::e2ee::download_encrypted_file(
+                &account,
+                remote_path,
+                destination,
+                token,
+                on_progress,
+            )
+            .await
+            .map_err(|error| {
+                if cancel_check.is_cancelled() {
+                    JobError::Cancelled
+                } else {
+                    JobError::Failed(error)
+                }
+            })?;
+            Ok::<(), JobError>(())
+        } else {
+            let client = api_client(&server, &username).map_err(JobError::Failed)?;
+            client
+                .download_file_stream(&remote_path, &destination, token, on_progress)
+                .await
+                .map_err(JobError::from_api)
+        }
+    });
     loop {
         tokio::select! {
             biased;
-            result = download.as_mut() => {
-                return match result {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(JobError::from_api(error)),
-                };
-            }
+            result = download.as_mut() => return result,
             Some((sent, total)) = progress_rx.recv() => {
                 update_entry(id, |entry| {
                     entry.sent = sent;
@@ -467,6 +546,8 @@ pub fn retry(id: u64) {
                 entry.remote_path,
                 staging,
                 entry.name,
+                entry.encrypted,
+                entry.folder_path,
             );
         }
         TransferKind::Download => {
@@ -484,6 +565,7 @@ pub fn retry(id: u64) {
                 PathBuf::from(entry.local_path),
                 entry.name,
                 entry.open_after,
+                entry.encrypted,
             );
         }
     }
