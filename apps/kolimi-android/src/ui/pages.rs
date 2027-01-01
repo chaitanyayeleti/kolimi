@@ -243,8 +243,9 @@ pub fn destination_screen() -> impl IntoElement {
                     .child(dynamic(move || {
                         let folders = files::destination_folders();
                         let choosing = state.with(|state| state.busy);
+                        let loading = state.with(|state| state.loading);
                         let mut list = view().flex_col().gap(px(space::XS));
-                        if folders.is_empty() && !choosing {
+                        if folders.is_empty() && !choosing && !loading {
                             list = list.child(muted_text("No subfolders here."));
                         }
                         for entry in folders {

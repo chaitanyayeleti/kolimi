@@ -66,9 +66,20 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "Preview text for renamed.txt", "renamed preview")?;
     press(&mut app, "Move")?;
     wait_text(&mut app, "Move to", "destination page")?;
+    app.wait_until("destination folders", LONG, |screen| {
+        screen.texts().iter().any(|text| text == "Docs")
+            && !screen
+                .texts()
+                .iter()
+                .any(|text| text.contains("Loading folders"))
+    })?;
     press(&mut app, "text:Docs")?;
     app.wait_until("destination /Docs", LONG, |screen| {
         screen.texts().iter().any(|text| text.contains("/Docs"))
+            && !screen
+                .texts()
+                .iter()
+                .any(|text| text.contains("Loading folders"))
     })?;
     press(&mut app, "Move here")?;
     wait_text(&mut app, "Moved item", "move notice").map_err(|error| {
@@ -86,6 +97,13 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     wait_text(&mut app, "Preview text for renamed.txt", "moved preview")?;
     press(&mut app, "Copy")?;
     wait_text(&mut app, "Copy to", "copy destination page")?;
+    app.wait_until("copy destination folders", LONG, |screen| {
+        screen.texts().iter().any(|text| text == "Docs")
+            && !screen
+                .texts()
+                .iter()
+                .any(|text| text.contains("Loading folders"))
+    })?;
     press(&mut app, "Copy here")?;
     wait_text(&mut app, "Copied item", "copy notice")?;
     {
