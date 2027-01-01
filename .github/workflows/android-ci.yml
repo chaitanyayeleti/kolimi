@@ -45,14 +45,13 @@ jobs:
             apps/kolimi-android
             apps/kolimi-nsh-ui
           key: android-a0
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Cache NSH Android Rust build
+      - name: Cache NSH generated workspace
         uses: actions/cache@v6
         with:
-          path: apps/kolimi-android/.nsh/rust
-          key: nsh-android-rust-${{ runner.os }}-${{ hashFiles('apps/kolimi-android/Cargo.lock') }}
+          path: apps/kolimi-android/.nsh/rust-describe
+          key: nsh-android-workspace-${{ runner.os }}-${{ hashFiles('apps/kolimi-android/Cargo.lock', 'apps/kolimi-android/nsh.json') }}
           restore-keys: |
-            nsh-android-rust-${{ runner.os }}-
+            nsh-android-workspace-${{ runner.os }}-
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.12.0"
@@ -75,6 +74,12 @@ jobs:
           cargo test --locked
       - name: Build debug APK (arm64-v8a + x86_64)
         working-directory: apps/kolimi-android
+        env:
+          # A0 CI smoke builds use a faster runner profile than release fat
+          # LTO; release packaging keeps the NSH default runner profile.
+          CARGO_PROFILE_RUNNER_LTO: "false"
+          CARGO_PROFILE_RUNNER_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RUNNER_OPT_LEVEL: "1"
         run: nsh package --target android --abi arm64-v8a,x86_64 --format apk
       - name: Stage APK artifact
         working-directory: apps/kolimi-android
@@ -191,11 +196,12 @@ jobs:
             -no-snapshot -no-window -gpu swiftshader_indirect
             -noaudio -no-boot-anim -camera-back none
           script: |
-            set -euo pipefail
+            set -eu
             mkdir -p smoke
             adb wait-for-device
             echo "--- packages (must have no GMS / Play Store) ---"
-            adb shell pm list packages | sort | tee smoke/packages.txt | head -n 40
+            adb shell pm list packages | sort > smoke/packages.txt
+            head -n 40 smoke/packages.txt
             if grep -Eq 'com\.google\.android\.gms|com\.android\.vending' smoke/packages.txt; then
               echo "emulator unexpectedly includes Google Play Services or Play Store" >&2
               exit 1
