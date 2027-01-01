@@ -37,6 +37,7 @@ pub struct Node {
     pub encrypted: bool,
 }
 
+#[derive(Clone)]
 pub struct ShareRecord {
     pub id: i64,
     pub kind: String,
@@ -784,7 +785,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                     .unwrap_or(false);
             let expires_in = body["expires_in_secs"].as_i64();
             let created_at = 1_700_000_000_000_i64;
-            let mut record = {
+            let record = {
                 let mut state = state.lock().unwrap();
                 let id = state.next_share_id;
                 state.next_share_id += 1;
@@ -822,22 +823,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<ServerState>>) {
                     expires_at,
                     created_at,
                 };
-                state.shares.push(ShareRecord { ..record });
+                state.shares.push(record.clone());
                 record
             };
-            let _ = &mut record;
-            // Build response from state last matching id.
-            let response = {
-                let state = state.lock().unwrap();
-                let max_id = state.shares.iter().map(|share| share.id).max().unwrap_or(0);
-                state
-                    .shares
-                    .iter()
-                    .find(|share| share.id == max_id)
-                    .map(share_json)
-                    .unwrap_or(Value::Null)
-            };
-            respond_json(&mut stream, 201, "Created", &response);
+            respond_json(&mut stream, 201, "Created", &share_json(&record));
         }
         ("PATCH", path) if path.starts_with("/api/shares/") => {
             if let Some(id) = parse_id(path, "/api/shares/", "") {
