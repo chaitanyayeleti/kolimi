@@ -1,6 +1,6 @@
 # Android client (NSH Rust) — plan and design
 
-Status: **Phase A3 complete; Phase A4 next** · Tracks issue **#11** ·
+Status: **Phase A4 complete; Phase A5 next** · Tracks issue **#11** ·
 Supersedes the 2026-11-16 Kotlin/Compose-over-`kolimi-ffi` plan.
 `crates/kolimi-ffi` remains for other consumers, but it is **not** the
 Android app architecture.
@@ -33,6 +33,22 @@ progress/cancel/retry and staging temp cleanup, and downloads with
 progress/cancel/open into app-private storage. Headless tests drive the UI
 against a stub server, including cancel cleanup and `0600` download
 permissions.
+
+Phase A4 adds sharing, E2EE and settings: the Shared tab (received mounts open/
+remove, own user/group shares with permission toggle/revoke, public links
+copy/revoke), share creation for public links/users/groups with permission,
+expiry, optional password and local encrypted key/name wrapping for encrypted
+items, E2EE setup with one-time recovery phrase, passphrase unlock stored in
+Android Keystore-backed secrets, session-only recovery-code unlock, forget-
+passphrase lock, pending device enrollment approval and this-device enrollment
+through a platform device-key-store bridge (Android Keystore on device), and
+encrypted folder browsing, encoded names, uploads, previews, decrypting
+downloads and encrypted link fragments. `kolimi-sync` now uses rustls/ring
+with bundled webpki roots on Android and a pluggable `DeviceKeyStore`.
+Headless tests cover setup, encrypted Vault upload/preview/download/rename
+(asserting server-side ciphertext/opaque names), encrypted link and user
+shares, Shared tab operations, locked-folder errors, wrong-passphrase errors,
+and passphrase/recovery unlock. Admin screens remain a later sub-phase.
 
 Builds on: [clients.md](clients.md), [native-desktop.md](native-desktop.md),
 [decision 0002](../decisions/0002-client-stack.md), RFC 0006 (sync client),

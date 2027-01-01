@@ -5,7 +5,7 @@ Native Rust Android client built with [Native Shell](https://github.com/longbrid
 TSX/QuickJS, and no Google Play Services dependency: it targets AOSP,
 GrapheneOS, LineageOS and CalyxOS.
 
-The app currently implements **Phase A3**: a phone shell with Files/Shared/
+The app currently implements **Phase A4**: a phone shell with Files/Shared/
 Recent/Settings tabs, onboarding by account password + TOTP (creates and
 stores a scoped app password), pasted app-password login, browser-assisted
 pairing, account switching/sign-out, Android Keystore-backed secret storage
@@ -13,13 +13,20 @@ and full file workflows through the shared `crates/kolimi-client` API:
 list/grid browser, sort/filter, new folder, rename, move/copy, multi-select,
 trash restore/purge, chunked uploads with cancel/retry and temp cleanup,
 downloads with cancel/open, versions, native text/image previews with
-external open for media, server search and local recent activity. The Phase
-A0 build/no-GMS/emulator pipeline and TLS/Keystore/JobScheduler probes remain
-in Settings → Platform diagnostics.
+external open for media, server search and local recent activity. It also
+covers sharing and E2EE: the Shared tab (received mounts, user/group shares
+with permission toggle/revoke, public links copy/revoke), share creation with
+expiry/password and encrypted key/name wrapping, E2EE setup with one-time
+recovery phrase, Keystore-backed passphrase unlock, session-only recovery-code
+unlock, forget-passphrase lock, pending enrollment approval and this-device
+enrollment through a Keystore-backed device key store, plus encrypted folder
+browsing, encoded names, encrypted uploads/previews/decrypting downloads and
+encrypted link fragments. The Phase A0 build/no-GMS/emulator pipeline and
+TLS/Keystore/JobScheduler probes remain in Settings → Platform diagnostics.
 
 The tiny Java glue in `java/src/` is built to
-`java/build/kolimi-android-glue.jar` in CI (not committed). Sharing,
-E2EE/MLS and background sync arrive in phases A4–A5 (see
+`java/build/kolimi-android-glue.jar` in CI (not committed). Background sync
+and Android admin screens arrive in later phases/sub-phases (see
 [`docs/plans/android.md`](../../docs/plans/android.md)).
 
 ## Hard rules
