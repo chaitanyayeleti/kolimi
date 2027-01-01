@@ -103,6 +103,8 @@ pub fn command_palette(
                             input()
                                 .value(query_get)
                                 .on_change(move |text: &str| query_set(text.to_owned()))
+                                .spell_check(false)
+                                .auto_correct(false)
                                 .placeholder("Search files, actions and settings…")
                                 .placeholder_color(move || color(FAINT))
                                 .caret_color(move || color(ACCENT))

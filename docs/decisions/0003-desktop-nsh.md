@@ -8,7 +8,7 @@ shell/stack.
 ## Outcome
 
 - **Desktop stack:** [Native Shell](https://github.com/longbridge/nsh)
-  0.11.1 with a pure-Rust app (no TSX, no QuickJS, no dynamic UI packages).
+  0.12.0 with a pure-Rust app (no TSX, no QuickJS, no dynamic UI packages).
 - **Architecture:** the initial cutover kept Option A (an NSH `WebView`
   loading the server's `/app/` UI) while native **Accounts & Sync**, tray,
   background sync, keychain/credential handling, E2EE/MLS actions and
@@ -37,8 +37,8 @@ it maintained meant a second UI implementation in HTML/JS for Accounts &
 Sync, a Tauri IPC surface for that window, and a GTK 3/WebKitGTK 4.1 stack
 alongside the server's Rust workspace.
 
-NSH 0.11.1 provides GTK 4/WebKitGTK 6 (Linux), WebView2 (Windows) and
-WKWebView (macOS), native windows/tray, single-instance/reopen handling,
+NSH 0.11.1 introduced GTK 4/WebKitGTK 6 (Linux), WebView2 (Windows) and
+WKWebView (macOS) support; the app now targets NSH 0.12.0., native windows/tray, single-instance/reopen handling,
 notifications, keyed assets and package generation for all three desktop
 targets. A pure-Rust client removes the second UI language and lets the
 desktop app share the Rust auth/config/sync model directly.
@@ -58,7 +58,7 @@ desktop app share the Rust auth/config/sync model directly.
 
 ## Consequences
 
-- `nsh` 0.11.1 is required to package the desktop client; the native app
+- `nsh` 0.12.0 is required to package the desktop client; the native app
   needs GTK 4.14+ on Linux, VS Build Tools and LLVM on Windows, and macOS
   14+ with Xcode CLT on macOS. It no longer requires WebKitGTK or WebView2.
 - Desktop packaging changes to NSH outputs: Linux `.deb`/AppImage/tarball,

@@ -5,7 +5,7 @@ calendars, and contacts. One Cargo workspace (15 crates) holds the server,
 domain crates, sync client, FFI and WASM UI; `apps/kolimi-desktop`
 (Native Shell / NSH) and `fuzz` are separate workspaces with their own
 lockfiles. Rust 2024,
-MSRV 1.96, stable toolchain (nightly only for fuzz). Runtime is one process,
+MSRV 1.96 (desktop app 1.97 for NSH 0.12), stable toolchain (nightly only for fuzz). Runtime is one process,
 SQLite and a data directory — no Postgres, Redis or external services.
 
 ## Hard constraints
@@ -93,7 +93,7 @@ cargo vet --locked
   `cargo metadata --locked --manifest-path apps/kolimi-desktop/Cargo.toml`.
   Build/test/lint from that directory with `nsh check`, `cargo test --locked`,
   `cargo clippy --locked --all-targets -- -D warnings` and `cargo fmt --check`
-  using `nsh` 0.11.1. The app is fully native Rust with no WebView: design tokens
+  using `nsh` 0.12.0. The app is fully native Rust with no WebView: design tokens
   live in `src/ui/design.rs`, the component kit in `src/ui/kit/`, the main
   shell in `src/ui/shell.rs`, the component gallery in `src/ui/gallery.rs`
   and Accounts & Sync in `src/ui/accounts.rs`. Package with

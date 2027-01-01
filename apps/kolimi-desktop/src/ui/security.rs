@@ -70,6 +70,7 @@ fn security_state() -> Signal<SecurityState> {
 pub fn window() -> Window {
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
     attributes.min_size = Some(Some(size(px(560.0), px(520.0))));
+    attributes.smooth_wheel = Some(true);
     app_window()
         .id("security")
         .title("Kolimi — Account security")

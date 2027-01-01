@@ -2328,6 +2328,7 @@ fn settings_card() -> impl IntoElement {
 pub fn window() -> nsh_core::element::desktop::Window {
     let mut attributes = nsh_core::desktop::WindowAttributes::default();
     attributes.min_size = Some(Some(size(px(540.0), px(560.0))));
+    attributes.smooth_wheel = Some(true);
     app_window()
         .id("settings")
         .title("Kolimi — Accounts & Sync")
