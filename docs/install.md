@@ -249,12 +249,17 @@ and macOS `.app` zip.
 **Linux:**
 
 ```sh
-yay -S kolimi-desktop       # or paru -S kolimi-desktop
+yay -S kolimi-desktop-bin   # prebuilt x86_64 package (fast; or paru)
+yay -S kolimi-desktop       # build from source on any architecture (slower)
 
 # or from a Desktop Release (desktop-v* tag)
 sudo dpkg -i kolimi_*.deb
 chmod +x Kolimi-*.AppImage && ./Kolimi-*.AppImage
 ```
+
+`kolimi-desktop-bin` installs the prebuilt x86_64 release tarball in seconds.
+`kolimi-desktop` builds the same client from source (needed on aarch64) and
+downloads the pinned NSH CLI, so expect a full Rust release compile.
 
 Linux needs GTK 4.14+ (`libgtk-4-1` on Ubuntu 24.04); no WebView runtime is
 required.
