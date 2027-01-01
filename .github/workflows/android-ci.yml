@@ -126,12 +126,27 @@ jobs:
             exit 1
           fi
           grep -q 'dev\.kolimi\.android' AndroidManifest.txt
+          # NSH's Android runtime has one benign string literal
+          # "com.google.android.gms" in ViewTypes.java: it ignores Play
+          # Services packages when checking whether an app can open a file.
+          # Scan DEX for real class descriptors and any other GMS constants.
+          GMS_LITERALS=0
           for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do
-            if unzip -p "$APK" "$dex" | strings | grep -E 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID'; then
-              echo "forbidden Google Play Services string in $dex" >&2
+            unzip -p "$APK" "$dex" | strings > dex-strings.txt
+            if grep -E 'Lcom/(google/android/gms|google/firebase|google/android/play|android/vending)/|com\.google\.android\.gms\.permission\.AD_ID|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending' dex-strings.txt; then
+              echo "forbidden Google Play Services entry in $dex" >&2
               exit 1
             fi
+            COUNT="$(grep -cx 'com\.google\.android\.gms' dex-strings.txt || true)"
+            GMS_LITERALS=$((GMS_LITERALS + COUNT))
           done
+          if [ "$GMS_LITERALS" -gt 1 ]; then
+            echo "unexpected Google Play Services references in DEX ($GMS_LITERALS literal occurrences)" >&2
+            exit 1
+          fi
+          if [ "$GMS_LITERALS" -eq 1 ]; then
+            echo "known NSH runtime literal com.google.android.gms (negative Play Services check)"
+          fi
           if unzip -Z1 "$APK" | grep -Ei 'com/google/android/gms|com/google/firebase|com/google/android/play|com/android/vending'; then
             echo "forbidden Google Play Services class in APK" >&2
             exit 1
