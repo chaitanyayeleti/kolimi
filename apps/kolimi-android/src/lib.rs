@@ -5,6 +5,8 @@
 //! `kolimi-crypto`) and shared NSH component kit are wired in from Phase A1.
 
 pub mod platform;
+pub mod storage;
+pub mod store;
 pub mod ui;
 
 use nsh_core::element::desktop::window as app_window;

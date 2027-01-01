@@ -1,0 +1,113 @@
+//! Android account/settings persistence.
+//!
+//! Settings are stored as JSON in the app-private data directory; account
+//! secrets are JSON-encoded and sealed through the platform `SecretStore`
+//! (Android Keystore on devices, an in-memory stub in host tests).
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use kolimi_client::config::Settings;
+use kolimi_client::secrets::Secrets;
+
+fn root() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        nsh_core::data_dir()
+            .or_else(|| std::env::var_os("KOLIMI_ANDROID_DATA").map(PathBuf::from))
+            .unwrap_or_else(|| std::env::temp_dir().join("kolimi-android"))
+    })
+    .clone()
+}
+
+fn settings_path() -> PathBuf {
+    root().join("settings.json")
+}
+
+/// Loads `settings.json` from the app data directory (empty settings if
+/// missing or unreadable).
+pub fn load_settings() -> Settings {
+    let bytes = match std::fs::read(settings_path()) {
+        Ok(bytes) => bytes,
+        Err(_) => return Settings::default(),
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// Writes `settings.json` atomically with `0600` permissions on Unix.
+pub fn save_settings(settings: &Settings) -> Result<(), String> {
+    let dir = root();
+    std::fs::create_dir_all(&dir).map_err(|error| format!("create data dir: {error}"))?;
+    let json = serde_json::to_vec_pretty(settings).map_err(|error| error.to_string())?;
+    let path = settings_path();
+    let tmp = dir.join("settings.json.tmp");
+    std::fs::write(&tmp, json).map_err(|error| format!("write settings: {error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|error| format!("replace settings: {error}"))
+}
+
+/// Loads account secrets for `alias` (`user@server`) from the platform store.
+pub fn load_secrets(alias: &str) -> Option<Secrets> {
+    let bytes = crate::platform::secret_store().get(alias).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Stores account secrets for `alias` through the platform store.
+pub fn save_secrets(alias: &str, secrets: &Secrets) -> Result<(), String> {
+    let bytes = serde_json::to_vec(secrets).map_err(|error| error.to_string())?;
+    crate::platform::secret_store().put(alias, &bytes)
+}
+
+/// Removes account secrets for `alias` from the platform store.
+pub fn remove_secrets(alias: &str) -> Result<(), String> {
+    crate::platform::secret_store().remove(alias)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    #[test]
+    fn settings_and_secrets_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let previous = std::env::var_os("KOLIMI_ANDROID_DATA");
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var("KOLIMI_ANDROID_DATA", dir.path());
+        }
+        let settings = Settings::default();
+        save_settings(&settings).unwrap();
+        assert_eq!(load_settings(), settings);
+        assert!(path.exists());
+
+        let secrets = Secrets {
+            password: String::new(),
+            e2ee_passphrase: None,
+            app_password: Some("app-token".to_string()),
+            updated_at_ms: 1,
+        };
+        save_secrets("alice@example", &secrets).unwrap();
+        assert_eq!(
+            load_secrets("alice@example")
+                .unwrap()
+                .app_password
+                .as_deref(),
+            Some("app-token")
+        );
+        remove_secrets("alice@example").unwrap();
+        assert!(load_secrets("alice@example").is_none());
+        #[allow(unsafe_code)]
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("KOLIMI_ANDROID_DATA", value),
+                None => std::env::remove_var("KOLIMI_ANDROID_DATA"),
+            }
+        }
+    }
+}

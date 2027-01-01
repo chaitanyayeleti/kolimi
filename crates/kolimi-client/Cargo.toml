@@ -22,8 +22,10 @@ http = [
     "dep:kolimi-chunk",
     "dep:log",
     "dep:reqwest",
+    "dep:rustls",
     "dep:tokio",
     "dep:tokio-util",
+    "dep:webpki-roots",
 ]
 e2ee = [
     "http",
@@ -40,12 +42,14 @@ kolimi-chunk = { workspace = true, optional = true }
 kolimi-crypto = { workspace = true, optional = true }
 kolimi-sync = { workspace = true, optional = true }
 log = { version = "0.4", optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "rustls-native-certs", "http2", "stream"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2", "stream"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
 tokio-util = { version = "0.7", optional = true }
 url.workspace = true
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -2876,11 +2876,13 @@ dependencies = [
  "kolimi-sync",
  "log",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

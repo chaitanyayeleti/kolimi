@@ -58,7 +58,8 @@ pub struct SessionClient {
 impl SessionClient {
     /// Creates a client for `server` with a session token from `/api/session`.
     pub fn new(server: &str, token: &str) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
+        let http = crate::http::client_builder()
+            .map_err(ApiError::Network)?
             .user_agent(format!("Kolimi Desktop/{}", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
             .timeout(REQUEST_TIMEOUT)

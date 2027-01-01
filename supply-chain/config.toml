@@ -2634,6 +2634,10 @@ criteria = "safe-to-deploy"
 version = "1.0.10"
 criteria = "safe-to-deploy"
 
+[[exemptions.webpki-roots]]
+version = "1.0.12"
+criteria = "safe-to-deploy"
+
 [[exemptions.weedle2]]
 version = "5.0.0"
 criteria = "safe-to-deploy"

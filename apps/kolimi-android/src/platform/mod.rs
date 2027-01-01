@@ -14,6 +14,20 @@ mod host;
 
 pub use secrets::{MemorySecretStore, SecretStore};
 
+/// Platform secret store: Android Keystore on devices, memory stub on host.
+#[cfg(target_os = "android")]
+pub fn secret_store() -> &'static dyn SecretStore {
+    static STORE: android::AndroidKeystoreStore = android::AndroidKeystoreStore;
+    &STORE
+}
+
+/// Platform secret store: Android Keystore on devices, memory stub on host.
+#[cfg(not(target_os = "android"))]
+pub fn secret_store() -> &'static dyn SecretStore {
+    static STORE: std::sync::OnceLock<MemorySecretStore> = std::sync::OnceLock::new();
+    STORE.get_or_init(MemorySecretStore::default)
+}
+
 /// Results of the Phase A0 platform probes, shown on the skeleton screen.
 #[derive(Clone, Debug)]
 pub struct ProbeReport {
@@ -37,9 +51,17 @@ fn run_probes() -> ProbeReport {
     let (keystore, sync_job) = android::run_probes();
     #[cfg(not(target_os = "android"))]
     let (keystore, sync_job) = host::run_probes();
-    ProbeReport {
+    let report = ProbeReport {
         tls,
         keystore,
         sync_job,
-    }
+    };
+    log::info!(
+        target: "KolimiProbe",
+        "probes: tls={}; keystore={}; sync_job={}",
+        report.tls,
+        report.keystore,
+        report.sync_job
+    );
+    report
 }
