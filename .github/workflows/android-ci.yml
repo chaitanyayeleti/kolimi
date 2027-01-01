@@ -67,6 +67,16 @@ jobs:
         uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-36 build-tools;35.0.1'
+      - name: Build Android Java glue
+        working-directory: apps/kolimi-android
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          rm -rf java/build
+          mkdir -p java/build/classes
+          javac --release 11 -classpath "$SDK/platforms/android-36/android.jar" -d java/build/classes $(find java/src -name '*.java' | sort)
+          jar cf java/build/kolimi-android-glue.jar -C java/build/classes .
+          ls -lh java/build/kolimi-android-glue.jar
       - name: Check the Android lockfile is current
         run: cargo metadata --locked --manifest-path apps/kolimi-android/Cargo.toml --format-version 1 > /dev/null
       - name: Format and lint
@@ -138,6 +148,8 @@ jobs:
             exit 1
           fi
           grep -q 'dev\.kolimi\.android' AndroidManifest.txt
+          grep -q 'dev\.kolimi\.android\.glue\.SyncJobService' AndroidManifest.txt
+          grep -q 'android\.permission\.BIND_JOB_SERVICE' AndroidManifest.txt
           # NSH's Android runtime has one benign string literal
           # "com.google.android.gms" in ViewTypes.java: it ignores Play
           # Services packages when checking whether an app can open a file.
@@ -163,7 +175,19 @@ jobs:
             echo "forbidden Google Play Services class in APK" >&2
             exit 1
           fi
-          echo "APK verification and no-GMS scan passed"
+          DEX_CLASSES="$(for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do unzip -p "$APK" "$dex" | strings; done)"
+          for cls in KeystoreBridge SyncScheduler SyncJobService; do
+            if ! printf '%s\n' "$DEX_CLASSES" | grep -q "Ldev/kolimi/android/glue/$cls;"; then
+              echo "missing Java glue class: $cls" >&2
+              exit 1
+            fi
+          done
+          unzip -p "$APK" lib/x86_64/libnsh.so > libnsh-x86_64.so
+          if ! nm -D libnsh-x86_64.so | grep -q 'Java_dev_kolimi_android_glue_SyncJobService_nativeOnStart'; then
+            echo "missing JNI callback symbol in libnsh.so" >&2
+            exit 1
+          fi
+          echo "APK verification, glue classes and no-GMS scan passed"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
