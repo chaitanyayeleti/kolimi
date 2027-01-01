@@ -513,7 +513,6 @@ pub fn copy_selected() {
 /// Records recent activity then opens a folder or previews a file.
 pub fn open_entry(entry: BrowseEntry) {
     if entry.is_dir() {
-        set_notice(format!("Opening {}", entry.path), false);
         recent::record_entry(&entry, true);
         load_files(entry.path);
     } else {
