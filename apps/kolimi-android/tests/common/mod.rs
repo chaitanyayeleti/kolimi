@@ -109,7 +109,7 @@ impl ServerState {
         });
     }
 
-    fn node(&self, path: &str) -> Option<&Node> {
+    pub fn node(&self, path: &str) -> Option<&Node> {
         self.nodes.iter().find(|node| node.path == path)
     }
 
@@ -745,7 +745,7 @@ pub fn preload_account(dir: &Path, server: &str) {
     storage::save_secrets(&key, &secrets).unwrap();
 }
 
-pub fn start_app(server: &str) -> Headless {
+pub fn start_app() -> Headless {
     let config = EngineConfig {
         viewport: Size::new(Points(390.0), Points(844.0)),
         ..EngineConfig::new(Root::of::<App>())

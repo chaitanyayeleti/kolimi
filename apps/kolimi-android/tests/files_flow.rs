@@ -24,7 +24,7 @@ fn files_workflows_pass_headless() -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let server = TestServer::start();
     preload_account(dir.path(), &server.url);
-    let mut app = start_app(&server.url);
+    let mut app = start_app();
     let dialogs = Dialogs::install(&mut app);
 
     wait_text(&mut app, "hello.txt", "root listing")?;

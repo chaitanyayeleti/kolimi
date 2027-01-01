@@ -41,7 +41,7 @@ fn transfers_upload_download_cancel_and_cleanup() -> Result<(), String> {
     let sources = tempfile::tempdir().map_err(|error| error.to_string())?;
     let server = TestServer::start();
     preload_account(data.path(), &server.url);
-    let mut app = start_app(&server.url);
+    let mut app = start_app();
     let dialogs = Dialogs::install(&mut app);
 
     wait_text(&mut app, "hello.txt", "root listing")?;
