@@ -2,7 +2,7 @@
 
 use nsh_core::prelude::*;
 
-use kolimi_nsh_ui::kit::prelude::*;
+use kolimi_nsh_ui::material::prelude::*;
 
 use crate::store::transfers::{self, TransferEntry, TransferKind, TransferStatus};
 

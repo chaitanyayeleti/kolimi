@@ -5,7 +5,7 @@ use nsh_base::{alert_dialog, button as base_button};
 use nsh_core::prelude::*;
 
 use kolimi_client::api::ReceivedMount;
-use kolimi_nsh_ui::kit::prelude::*;
+use kolimi_nsh_ui::material::prelude::*;
 
 use super::{files, notice_bar, pages, transfers};
 use crate::store::files::{self as files_store, OpenPage};
@@ -28,7 +28,7 @@ fn top_bar() -> impl IntoElement {
     let account = store::active_account();
     view()
         .pt_safe_area()
-        .bg(BG_SOFT)
+        .bg(SURFACE)
         .border_b_1()
         .border_b_color(BORDER)
         .px(px(space::LG))
@@ -1066,37 +1066,21 @@ fn bottom_nav() -> impl IntoElement {
     ];
     view()
         .pb_safe_area()
-        .bg(BG_SOFT)
+        .bg(SURFACE_2)
         .border_t_1()
         .border_t_color(BORDER)
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(space::XS))
         .px(px(space::SM))
-        .py(px(space::XS))
+        .py(px(6.0))
         .children(items.into_iter().map(|(section, glyph, label)| {
-            let active = ui.with(|state| state.section) == section;
-            view()
-                .flex_col()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(px(3.0))
-                .py(px(8.0))
-                .rounded(px(radius::CONTROL))
-                .role(AccessibilityRole::Button)
-                .label(label)
-                .on_press(move || store::select_section(section))
-                .child(icon(glyph, 20.0).text_color(if active { ACCENT } else { MUTED }))
-                .child(
-                    text(label)
-                        .text_size(px(type_size::MICRO))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active { ACCENT } else { MUTED }),
-                )
+            navigation_item(
+                glyph,
+                label,
+                move || ui.with(|state| state.section) == section,
+                move || store::select_section(section),
+            )
         }))
 }

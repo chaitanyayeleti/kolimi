@@ -7,3 +7,4 @@
 
 pub mod design;
 pub mod kit;
+pub mod material;

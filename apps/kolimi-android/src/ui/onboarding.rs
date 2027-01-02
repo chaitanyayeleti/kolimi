@@ -3,7 +3,7 @@
 
 use nsh_core::prelude::*;
 
-use kolimi_nsh_ui::kit::prelude::*;
+use kolimi_nsh_ui::material::prelude::*;
 
 use super::notice_bar;
 use crate::store;
