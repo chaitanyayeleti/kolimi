@@ -122,72 +122,21 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
         with:
           name: android-apk
           path: android-apk
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'build-tools;35.0.1'
       - name: Verify APK and scan for Google Play Services
         run: |
-          set -euo pipefail
-          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          AAPT2="$SDK/build-tools/35.0.1/aapt2"
-          APK="android-apk/Kolimi-android-debug.apk"
-          test -f "$APK"
-          echo "APK: $APK ($(du -h "$APK" | cut -f1))"
-          BADGING="$("$AAPT2" dump badging "$APK")"
-          echo "$BADGING" | head -n 12
-          echo "$BADGING" | grep -q "package: name='dev.kolimi.android'"
-          echo "$BADGING" | grep -q "minSdkVersion:'26'"
-          echo "$BADGING" | grep -q "targetSdkVersion:'36'"
-          unzip -l "$APK" | grep -qE 'lib/arm64-v8a/libnsh\.so'
-          unzip -l "$APK" | grep -qE 'lib/x86_64/libnsh\.so'
-          "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" > AndroidManifest.txt
-          echo "--- manifest checks ---"
-          if grep -Eiq 'com\.google\.android\.gms|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending|com\.google\.android\.gms\.permission\.AD_ID' AndroidManifest.txt; then
-            echo "forbidden Google Play Services entry in AndroidManifest.xml" >&2
-            exit 1
-          fi
-          grep -q 'dev\.kolimi\.android' AndroidManifest.txt
-          grep -q 'dev\.kolimi\.android\.glue\.SyncJobService' AndroidManifest.txt
-          grep -q 'android\.permission\.BIND_JOB_SERVICE' AndroidManifest.txt
-          # NSH's Android runtime has one benign string literal
-          # "com.google.android.gms" in ViewTypes.java: it ignores Play
-          # Services packages when checking whether an app can open a file.
-          # Scan DEX for real class descriptors and any other GMS constants.
-          GMS_LITERALS=0
-          for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do
-            unzip -p "$APK" "$dex" | strings > dex-strings.txt
-            if grep -E 'Lcom/(google/android/gms|google/firebase|google/android/play|android/vending)/|com\.google\.android\.gms\.permission\.AD_ID|com\.google\.firebase|com\.google\.android\.c2dm|com\.google\.android\.play|com\.android\.vending' dex-strings.txt; then
-              echo "forbidden Google Play Services entry in $dex" >&2
-              exit 1
-            fi
-            COUNT="$(grep -cx 'com\.google\.android\.gms' dex-strings.txt || true)"
-            GMS_LITERALS=$((GMS_LITERALS + COUNT))
-          done
-          if [ "$GMS_LITERALS" -gt 1 ]; then
-            echo "unexpected Google Play Services references in DEX ($GMS_LITERALS literal occurrences)" >&2
-            exit 1
-          fi
-          if [ "$GMS_LITERALS" -eq 1 ]; then
-            echo "known NSH runtime literal com.google.android.gms (negative Play Services check)"
-          fi
-          if unzip -Z1 "$APK" | grep -Ei 'com/google/android/gms|com/google/firebase|com/google/android/play|com/android/vending'; then
-            echo "forbidden Google Play Services class in APK" >&2
-            exit 1
-          fi
-          DEX_CLASSES="$(for dex in $(unzip -Z1 "$APK" | grep -E '^classes[0-9]*\.dex$' || true); do unzip -p "$APK" "$dex" | strings; done)"
-          for cls in KeystoreBridge SyncScheduler SyncJobService; do
-            if ! printf '%s\n' "$DEX_CLASSES" | grep -q "Ldev/kolimi/android/glue/$cls;"; then
-              echo "missing Java glue class: $cls" >&2
-              exit 1
-            fi
-          done
-          unzip -p "$APK" lib/x86_64/libnsh.so > libnsh-x86_64.so
-          if ! nm -D libnsh-x86_64.so | grep -q 'Java_dev_kolimi_android_glue_SyncJobService_nativeOnStart'; then
-            echo "missing JNI callback symbol in libnsh.so" >&2
-            exit 1
-          fi
-          echo "APK verification, glue classes and no-GMS scan passed"
+          bash apps/kolimi-android/scripts/verify-apk.sh \
+            android-apk/Kolimi-android-debug.apk \
+            --abis arm64-v8a,x86_64 \
+            --manifest-out AndroidManifest.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

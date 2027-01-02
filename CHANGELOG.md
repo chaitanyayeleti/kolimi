@@ -41,6 +41,7 @@ follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Android signed release pipeline:** `.github/workflows/android-release.yml` builds and verifies signed `arm64`, `universal` and AAB release artifacts with native crash symbols and checksums, publishes them to GitHub Releases from `android-v*` tags, and supports a non-publishing `dry_run` dispatch with an ephemeral key. The shared `apps/kolimi-android/scripts/verify-apk.sh` check enforces package/version metadata, manifest hardening (`allowBackup=false`, no cleartext, non-debuggable), permissions, ABI/lib contents, Java glue, JNI callback symbols, no Google Play Services references, and release signing; CI runs the same verifier on the debug APK.
 - **Browser passkey-PRF keyring wrap (issue #16):** browser passkey registration requests the WebAuthn PRF extension, and **Settings → Encryption** can add/replace a passkey PRF wrap (salt and credential ID stored in the MAC-protected keyring wrap) and unlock with the passkey later or from a fresh tab, without plaintext key storage. Authenticators/browsers without PRF show a clear fallback message, the PRF output is never sent to the server, and Playwright E2E covers enroll/lock/passkey unlock. `GET /api/passkeys` now includes public credential IDs so the browser can target the assertion.
 
 ### Changed

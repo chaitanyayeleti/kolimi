@@ -10,7 +10,10 @@ separate workflows but should be tagged together when both changed.
   `.github/workflows/release.yml`.
 - Desktop app: tag **`desktop-vX.Y.Z`** →
   `.github/workflows/desktop-release.yml`.
-- For a paired release, both tags point at the same commit. Push both.
+- Android app: tag **`android-vX.Y.Z`** →
+  `.github/workflows/android-release.yml`; bumps must match
+  `apps/kolimi-android/nsh.json` and `apps/kolimi-android/Cargo.toml`.
+- For a paired release, tags point at the same commit. Push the tags you need.
 - For a server/web-only release, push only `vX.Y.Z` and leave the desktop
   version and tag on the previous release. The desktop is a native Rust
   client now, so server-side web UI changes only reach desktop users through
@@ -27,6 +30,7 @@ separate workflows but should be tagged together when both changed.
 | AUR | `kolimi-server` source package (PKGBUILD + `.SRCINFO`) | `release.yml`, gated on `AUR_SSH_KEY` |
 | One-command installer | `scripts/install.sh` downloads the release tarball and verifies it | `install.sh` against the tag |
 | Desktop | Linux `.deb`/AppImage/tarball, Windows `.zip`/Inno Setup installer, macOS `.app` zip, AUR `kolimi-desktop` | `desktop-release.yml` |
+| Android | Signed `arm64`/`universal` APK, AAB, native symbols zip, `SHA256SUMS.txt` | `android-release.yml` |
 
 ## Server release pipeline (`v*`)
 
@@ -71,6 +75,29 @@ configured; SmartScreen/Gatekeeper warnings are expected. The NSH desktop
 client has its own workspace and lockfile; it is not built by the server
 workspace. The AUR recipe bundles the pinned NSH CLI source to build the
 package.
+
+## Android release pipeline (`android-v*`)
+
+1. **prepare** — validates that the tag version matches
+   `apps/kolimi-android/nsh.json` and `apps/kolimi-android/Cargo.toml`, and
+   resolves the versionCode (input `build` override or workflow run number).
+2. **build** — builds signed `Kolimi-android-<version>-arm64.apk`,
+   `...-universal.apk`, `...aab` and `...-symbols.zip` from the release
+   keystore secrets, verifies both APKs with
+   `apps/kolimi-android/scripts/verify-apk.sh` (including no-GMS and
+   release-signature checks) and verifies the AAB with `jarsigner`.
+3. **publish** — downloads the verified artifacts, writes `SHA256SUMS.txt`
+   and creates/updates the GitHub Release.
+
+`workflow_dispatch` with `dry_run=true` builds and verifies the full release
+command path with an ephemeral key and uploads `*-dryrun*` artifacts without
+publishing. This works before release secrets are configured.
+
+Release secrets: `ANDROID_KEYSTORE_BASE64` (base64 of the keystore file),
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and optional
+`ANDROID_KEY_PASSWORD` when the key password differs from the store
+password. Never commit the keystore or passwords. F-Droid metadata/build
+reproduction is a later optional gate.
 
 ## Version bump checklist
 
@@ -137,5 +164,9 @@ the problem in `CHANGELOG.md`.
 
 - `GITHUB_TOKEN` is provided by Actions (release assets, GHCR).
 - `AUR_SSH_KEY` enables the AUR jobs; without it they are skipped.
+- Android release signing uses `ANDROID_KEYSTORE_BASE64`,
+  `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and optional
+  `ANDROID_KEY_PASSWORD`; without them release builds fail (dry-run dispatch
+  uses an ephemeral key and does not publish).
 - cosign uses GitHub OIDC keyless signing; no long-lived signing key is
   stored in the repository.

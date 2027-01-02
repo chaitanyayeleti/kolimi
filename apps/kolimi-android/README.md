@@ -25,8 +25,12 @@ encrypted link fragments. The Phase A0 build/no-GMS/emulator pipeline and
 TLS/Keystore/JobScheduler probes remain in Settings → Platform diagnostics.
 
 The tiny Java glue in `java/src/` is built to
-`java/build/kolimi-android-glue.jar` in CI (not committed). Background sync
-and Android admin screens arrive in later phases/sub-phases (see
+`java/build/kolimi-android-glue.jar` in CI (not committed). Signed release
+artifacts are produced by `.github/workflows/android-release.yml` from
+`android-v*` tags (with a dry-run dispatch that uses an ephemeral key and
+does not publish); release verification is shared with CI in
+`scripts/verify-apk.sh`. Background sync and Android admin screens arrive
+in later phases/sub-phases (see
 [`docs/plans/android.md`](../../docs/plans/android.md)).
 
 ## Hard rules
