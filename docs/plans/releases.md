@@ -83,10 +83,11 @@ package.
    resolves the versionCode (input `build` override or workflow run number).
 2. **build** — builds signed `Kolimi-android-<version>-arm64.apk`,
    `...-universal.apk`, `...aab` and `...-symbols.zip` from the release
-   keystore secrets, verifies both APKs with
-   `apps/kolimi-android/scripts/verify-apk.sh` (including no-GMS and
-   release-signature checks) and verifies the AAB with `jarsigner`.
-3. **publish** — downloads the verified artifacts, writes `SHA256SUMS.txt`
+   keystore secrets and uploads them.
+3. **verify** — runs `apps/kolimi-android/scripts/verify-apk.sh` on both APKs
+   (including no-GMS and release-signature checks), verifies the AAB with
+   `jarsigner` and checks the AAB and symbols archive layouts.
+4. **publish** — downloads the verified artifacts, writes `SHA256SUMS.txt`
    and creates/updates the GitHub Release.
 
 `workflow_dispatch` with `dry_run=true` builds and verifies the full release
