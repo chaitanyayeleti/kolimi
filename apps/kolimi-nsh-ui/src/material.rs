@@ -150,6 +150,8 @@ pub enum Tone {
     Danger,
 }
 
+nsh_core::static_reactive!(Tone: Tone);
+
 /// The primary action colour (system dynamic accent when available).
 pub fn primary() -> impl IntoReactive<AdaptiveColor> {
     accent_value
