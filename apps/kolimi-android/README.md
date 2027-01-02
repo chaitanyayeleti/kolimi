@@ -21,8 +21,12 @@ recovery phrase, Keystore-backed passphrase unlock, session-only recovery-code
 unlock, forget-passphrase lock, pending enrollment approval and this-device
 enrollment through a Keystore-backed device key store, plus encrypted folder
 browsing, encoded names, encrypted uploads/previews/decrypting downloads and
-encrypted link fragments. The Phase A0 build/no-GMS/emulator pipeline and
-TLS/Keystore/JobScheduler probes remain in Settings → Platform diagnostics.
+encrypted link fragments. The UI uses an opt-in Material 3/Material You skin
+from `kolimi-nsh-ui::material` (system dynamic accent on Android 12+ with an
+indigo fallback, press ripples, pill buttons, tonal cards/fields and a
+Material bottom navigation bar) without changing the desktop kit. The Phase A0
+build/no-GMS/emulator pipeline and TLS/Keystore/JobScheduler probes remain in
+Settings → Platform diagnostics.
 
 The tiny Java glue in `java/src/` is built to
 `java/build/kolimi-android-glue.jar` in CI (not committed). Signed release

@@ -50,6 +50,13 @@ Headless tests cover setup, encrypted Vault upload/preview/download/rename
 shares, Shared tab operations, locked-folder errors, wrong-passphrase errors,
 and passphrase/recovery unlock. Admin screens remain a later sub-phase.
 
+The Android UI now uses an opt-in **Material 3 (Material You) skin** in
+`kolimi-nsh-ui::material` while the desktop kit stays unchanged: Material 3
+colour roles seeded from Kolimi indigo with Android 12+ system dynamic accent
+(`accent_color()`) and tonal fallbacks, NSH press ripple on pressables, pill
+buttons, rounded cards/outlined fields, tonal badges/notices, and a bottom
+navigation bar with active pill indicators and wider touch slop.
+
 Builds on: [clients.md](clients.md), [native-desktop.md](native-desktop.md),
 [decision 0002](../decisions/0002-client-stack.md), RFC 0006 (sync client),
 RFC 0007 (E2EE), RFC 0008 (device enrollment)

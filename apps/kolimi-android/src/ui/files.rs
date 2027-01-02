@@ -4,7 +4,7 @@
 use nsh_base::button as base_button;
 use nsh_core::prelude::*;
 
-use kolimi_nsh_ui::kit::prelude::*;
+use kolimi_nsh_ui::material::prelude::*;
 
 use super::notice_bar;
 use crate::store::files::{self, BrowseEntry, ViewMode};
@@ -35,10 +35,8 @@ fn row_more_button(name: String, entry: BrowseEntry) -> impl IntoElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(radius::CONTROL))
+        .rounded(px(20.0))
         .bg(SURFACE)
-        .border_1()
-        .border_color(BORDER)
         .hover(|s| s.bg(SURFACE_2))
         .child(icon(Icon::More, 18.0).text_color(MUTED))
 }
@@ -71,7 +69,7 @@ fn entry_row(entry: BrowseEntry, selecting: bool, checked: bool) -> impl IntoEle
                 .flex_row()
                 .items_center()
                 .gap(px(space::MD))
-                .rounded(px(radius::CONTROL))
+                .rounded(px(16.0))
                 .border_1()
                 .border_color(if checked { ACCENT } else { BORDER })
                 .bg(if checked { ACCENT_SOFT } else { SURFACE })
@@ -144,7 +142,7 @@ fn entry_tile(entry: BrowseEntry, selecting: bool, checked: bool) -> impl IntoEl
         .items_center()
         .gap(px(space::XS))
         .p(px(space::MD))
-        .rounded(px(radius::INSET))
+        .rounded(px(16.0))
         .border_1()
         .border_color(if checked { ACCENT } else { BORDER })
         .bg(if checked { ACCENT_SOFT } else { SURFACE })
