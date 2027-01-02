@@ -260,7 +260,7 @@ jobs:
             echo "keystore=$keystore"
             echo "alias=$alias"
           } >> "$GITHUB_OUTPUT"
-      - name: Package and verify release artifacts
+      - name: Package release artifacts
         working-directory: apps/kolimi-android
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -314,11 +314,13 @@ jobs:
           cp "$universal_src" "dist/artifacts/$universal_name"
           cp "$aab_src" "dist/artifacts/$aab_name"
 
-          symbols_dir=".nsh/rust/android-rust-release/symbols"
-          if [ ! -d "$symbols_dir" ]; then
-            echo "missing native symbols directory: $symbols_dir" >&2
+          symbols_dir="$(find .nsh -type d -path '*/android-rust-release/symbols' -print -quit)"
+          if [ -z "$symbols_dir" ] || [ ! -d "$symbols_dir" ]; then
+            echo "missing native symbols directory under .nsh" >&2
+            find .nsh -maxdepth 4 -type d >&2 || true
             exit 1
           fi
+          echo "Native symbols: $symbols_dir"
           for abi in arm64-v8a armeabi-v7a x86_64; do
             if [ ! -s "$symbols_dir/$abi/libnsh.so" ]; then
               echo "missing native symbols for $abi" >&2
@@ -328,20 +330,72 @@ jobs:
           artifact_dir="$PWD/dist/artifacts"
           (cd "$symbols_dir" && zip -qr "$artifact_dir/$symbols_name" .)
 
-          bash scripts/verify-apk.sh "dist/artifacts/$arm64_name" \
-            --abis arm64-v8a --version "$VERSION" --build "$BUILD" \
-            --require-release-signature --manifest-out dist/AndroidManifest-arm64.txt
-          bash scripts/verify-apk.sh "dist/artifacts/$universal_name" \
-            --abis arm64-v8a,armeabi-v7a,x86_64 --version "$VERSION" --build "$BUILD" \
-            --require-release-signature --manifest-out dist/AndroidManifest-universal.txt
+          ls -lh dist/artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-release-artifacts
+          path: apps/kolimi-android/dist/artifacts/*
+          if-no-files-found: error
+          retention-days: 14
 
-          jarsigner -verify -strict "dist/artifacts/$aab_name" > /dev/null
-          aab_signers="$(jarsigner -verify -verbose -certs "dist/artifacts/$aab_name" 2>&1)"
-          if grep -q 'CN=Android Debug' <<<"$aab_signers"; then
+  verify:
+    name: Verify signed release artifacts
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.checkout_ref }}
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'build-tools;35.0.1'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-release-artifacts
+          path: dist
+      - name: Verify APKs, AAB and native symbols
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD: ${{ needs.prepare.outputs.build }}
+          DRY_RUN: ${{ needs.prepare.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "true" ]; then
+            suffix="-dryrun"
+          else
+            suffix=""
+          fi
+          arm64="dist/Kolimi-android-${VERSION}-arm64${suffix}.apk"
+          universal="dist/Kolimi-android-${VERSION}-universal${suffix}.apk"
+          aab="dist/Kolimi-android-${VERSION}${suffix}.aab"
+          symbols="dist/Kolimi-android-${VERSION}${suffix}-symbols.zip"
+
+          bash apps/kolimi-android/scripts/verify-apk.sh "$arm64" \
+            --abis arm64-v8a --version "$VERSION" --build "$BUILD" \
+            --require-release-signature --manifest-out "dist/AndroidManifest-arm64.txt"
+          bash apps/kolimi-android/scripts/verify-apk.sh "$universal" \
+            --abis arm64-v8a,armeabi-v7a,x86_64 --version "$VERSION" --build "$BUILD" \
+            --require-release-signature --manifest-out "dist/AndroidManifest-universal.txt"
+
+          if ! aab_verify="$(jarsigner -verify -verbose -certs "$aab" 2>&1)"; then
+            printf '%s\n' "$aab_verify" >&2
+            echo "AAB jarsigner verification failed" >&2
+            exit 1
+          fi
+          printf '%s\n' "$aab_verify" | grep -E 'jar verified|Signer|CN=' | head -n 12 || true
+          grep -q 'jar verified' <<<"$aab_verify" ||
+            { echo "AAB jarsigner output has no verification marker" >&2; exit 1; }
+          if grep -q 'CN=Android Debug' <<<"$aab_verify"; then
             echo "AAB is signed with the Android debug key" >&2
             exit 1
           fi
-          aab_entries="$(unzip -Z1 "dist/artifacts/$aab_name")"
+          aab_entries="$(unzip -Z1 "$aab")"
           grep -qx 'base/manifest/AndroidManifest.xml' <<<"$aab_entries" ||
             { echo "AAB missing base/manifest/AndroidManifest.xml" >&2; exit 1; }
           for abi in arm64-v8a armeabi-v7a x86_64; do
@@ -349,17 +403,16 @@ jobs:
               { echo "AAB missing base/lib/$abi/libnsh.so" >&2; exit 1; }
           done
 
-          ls -lh dist/artifacts
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ needs.prepare.outputs.dry_run == 'true' && 'android-dryrun-artifacts' || 'android-release-artifacts' }}
-          path: apps/kolimi-android/dist/artifacts/*
-          if-no-files-found: error
-          retention-days: 14
+          symbol_entries="$(unzip -Z1 "$symbols")"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            grep -qx "$abi/libnsh.so" <<<"$symbol_entries" ||
+              { echo "symbols archive missing $abi/libnsh.so" >&2; exit 1; }
+          done
+          unzip -l "$symbols"
 
   publish:
     name: Publish Android release
-    needs: [prepare, build]
+    needs: [prepare, build, verify]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:

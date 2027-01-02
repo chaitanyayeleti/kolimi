@@ -354,16 +354,20 @@ on the developer machine.
   - packages `Kolimi-android-<version>-arm64.apk` (`arm64-v8a`),
     `Kolimi-android-<version>-universal.apk` (`arm64-v8a`, `armeabi-v7a`,
     `x86_64`) and `Kolimi-android-<version>.aab` using NSH's default release
-    runner profile, plus `Kolimi-android-<version>-symbols.zip` from
-    `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so`;
-  - runs `apps/kolimi-android/scripts/verify-apk.sh` on both APKs (the same
-    script CI runs on the debug smoke APK): badging id/version/min+target SDK,
-    label/icon, `allowBackup=false`, cleartext disabled, non-debuggable,
-    permissions, SyncJobService, ABI set, Java glue classes, JNI callback
-    symbol, no-GMS manifest/DEX/archive scan, and `apksigner` verification;
-    release APKs must not be debug-signed. The AAB is verified with
-    `jarsigner` and checked for `base/manifest/AndroidManifest.xml` and each
-    ABI's `base/lib/<abi>/libnsh.so`.
+    runner profile, plus `Kolimi-android-<version>-symbols.zip` from NSH's
+    generated Android release symbols directory
+    (`.nsh/*/android-rust-release/symbols/<abi>/libnsh.so`, discovered by the
+    workflow), and uploads the artifacts;
+- `verify` downloads the release artifact and runs
+  `apps/kolimi-android/scripts/verify-apk.sh` on both APKs (the same script
+  CI runs on the debug smoke APK): badging id/version/min+target SDK,
+  label/icon, `allowBackup=false`, cleartext disabled, non-debuggable,
+  permissions, SyncJobService, ABI set, Java glue classes, JNI callback
+  symbol, no-GMS manifest/DEX/archive scan, and `apksigner` verification;
+  release APKs must not be debug-signed. The AAB is verified with
+  `jarsigner` and checked for `base/manifest/AndroidManifest.xml` and each
+  ABI's `base/lib/<abi>/libnsh.so`; the symbols zip is checked for each ABI's
+  `libnsh.so`;
 - `publish` downloads the verified artifacts, writes `SHA256SUMS.txt` and
   attaches them to the GitHub Release (`Kolimi-android-<version>-arm64.apk`,
   `...-universal.apk`, `...aab`, `...-symbols.zip`, `SHA256SUMS.txt`); body
