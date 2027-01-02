@@ -335,24 +335,40 @@ on the developer machine.
 
 ### Release workflow (`.github/workflows/android-release.yml`)
 
-- Trigger: tags `android-v*` and `workflow_dispatch` with tag/version/build.
-- Jobs: `build` on `ubuntu-24.04`:
-  - same SDK/NDK/NSH setup;
-  - decode release keystore from secrets to `$RUNNER_TEMP/release.jks`
-    (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
-    `ANDROID_KEY_ALIAS`, optional `ANDROID_KEY_PASSWORD` mapping to NSH's
-    supported keystore env/flags), chmod 600;
-  - `nsh package --target android --app-version <ver> --build <n> --format
-    apk --abi arm64-v8a,armeabi-v7a,x86_64 --keystore ... --key-alias ...`
-    with `NSH_KEYSTORE_PASSWORD`;
-  - optional `--format aab` for Play Store; keep symbol archives
-    (`symbols/<abi>/libnsh.so`) as workflow artifacts;
-  - verify APK with `aapt2 dump badging` (id `dev.kolimi.android`, version,
-    min/target SDK) and `apksigner verify --verbose`.
-- `publish` job downloads artifacts and attaches to GitHub Release
-  (`Kolimi-android-<version>-arm64.apk`, `...-universal.apk`,
-  `Kolimi-android-<version>.aab`, symbols zip); body notes signing/build
-  provenance and desktop/server version unaffected.
+- Trigger: tags `android-v*`, or `workflow_dispatch` with `tag` (existing
+  release tag for a real publish), optional `build` (versionCode override,
+  default the workflow run number) and `dry_run`.
+- **Dry runs** (`workflow_dispatch` with `dry_run=true`) build the full
+  release artifacts with an ephemeral signing key, run the release
+  verification, and upload clearly suffixed `*-dryrun*` workflow artifacts
+  without publishing a GitHub Release. They work without release secrets.
+- `prepare` validates the tag matches `apps/kolimi-android/nsh.json` and
+  `Cargo.toml` versions (`android-v<version>`), resolves the build number and
+  selects the signed or dry-run path.
+- `build` on `ubuntu-24.04` mirrors the CI SDK/NDK/NSH setup and:
+  - decodes the release keystore from GitHub secrets to a `0600` file under
+    `$RUNNER_TEMP` (`ANDROID_KEYSTORE_BASE64`,
+    `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, optional
+    `ANDROID_KEY_PASSWORD` — normalized to a PKCS12 with NSH's single
+    keystore password); missing secrets fail with a clear message;
+  - packages `Kolimi-android-<version>-arm64.apk` (`arm64-v8a`),
+    `Kolimi-android-<version>-universal.apk` (`arm64-v8a`, `armeabi-v7a`,
+    `x86_64`) and `Kolimi-android-<version>.aab` using NSH's default release
+    runner profile, plus `Kolimi-android-<version>-symbols.zip` from
+    `.nsh/rust/android-rust-release/symbols/<abi>/libnsh.so`;
+  - runs `apps/kolimi-android/scripts/verify-apk.sh` on both APKs (the same
+    script CI runs on the debug smoke APK): badging id/version/min+target SDK,
+    label/icon, `allowBackup=false`, cleartext disabled, non-debuggable,
+    permissions, SyncJobService, ABI set, Java glue classes, JNI callback
+    symbol, no-GMS manifest/DEX/archive scan, and `apksigner` verification;
+    release APKs must not be debug-signed. The AAB is verified with
+    `jarsigner` and checked for `base/manifest/AndroidManifest.xml` and each
+    ABI's `base/lib/<abi>/libnsh.so`.
+- `publish` downloads the verified artifacts, writes `SHA256SUMS.txt` and
+  attaches them to the GitHub Release (`Kolimi-android-<version>-arm64.apk`,
+  `...-universal.apk`, `...aab`, `...-symbols.zip`, `SHA256SUMS.txt`); body
+  notes signing/build provenance and that desktop/server are unaffected.
+  Dry runs skip `publish`.
 - `f-droid` job optional later: build recipe/metadata validation, never
   local; F-Droid's reproducible source build needs vendored crates/pinned
   toolchain/NDK/NSH CLI and must be proven in CI before claiming support.
@@ -360,7 +376,11 @@ on the developer machine.
   `android-v*` releases are independent of `desktop-v*` and server `v*`
   (server remains 0.7.3 until its own release). VersionName starts `0.1.0`
   for alpha or aligns with the current release train once beta; `versionCode`
-  strictly increments for every uploaded AAB/APK.
+  strictly increments for every uploaded AAB/APK. The release keystore must
+  have matching store/key passwords unless `ANDROID_KEY_PASSWORD` is set.
+  Documented secrets:
+  `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+  `ANDROID_KEY_ALIAS`, optional `ANDROID_KEY_PASSWORD`.
 
 ## Testing and acceptance
 
