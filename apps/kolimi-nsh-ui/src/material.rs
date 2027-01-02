@@ -216,14 +216,12 @@ pub fn button(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label = label.into_reactive();
-    let label_text = label.clone();
     let disabled = disabled.into_reactive();
     let disabled_state = disabled.clone();
     view()
         .ripple(press_ripple())
         .hit_slop(Edges::all(px(3.0)))
         .role(AccessibilityRole::Button)
-        .label(label)
         .accessibility_state(move || AccessibilityState {
             disabled: disabled_state.get(),
             ..AccessibilityState::default()
@@ -247,7 +245,7 @@ pub fn button(
                 .outline_offset(px(2.0))
         })
         .child(
-            text(label_text)
+            text(label)
                 .text_size(px(type_size::SMALL))
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)
@@ -303,14 +301,12 @@ pub fn button_icon(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label = label.into_reactive();
-    let label_text = label.clone();
     let disabled = disabled.into_reactive();
     let disabled_state = disabled.clone();
     view()
         .ripple(press_ripple())
         .hit_slop(Edges::all(px(3.0)))
         .role(AccessibilityRole::Button)
-        .label(label)
         .accessibility_state(move || AccessibilityState {
             disabled: disabled_state.get(),
             ..AccessibilityState::default()
@@ -335,7 +331,7 @@ pub fn button_icon(
         })
         .child(icon(glyph, 17.0).text_color(move || kind.fg()))
         .child(
-            text(label_text)
+            text(label)
                 .text_size(px(type_size::SMALL))
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)
@@ -349,12 +345,10 @@ pub fn text_button(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label = label.into_reactive();
-    let label_text = label.clone();
     view()
         .ripple(press_ripple())
         .hit_slop(Edges::all(px(5.0)))
         .role(AccessibilityRole::Button)
-        .label(label)
         .on_press(on_press)
         .h(px(30.0))
         .px(px(10.0))
@@ -368,7 +362,7 @@ pub fn text_button(
                 .outline_offset(px(1.0))
         })
         .child(
-            text(label_text)
+            text(label)
                 .text_size(px(type_size::SMALL))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(accent_value),
@@ -382,7 +376,6 @@ pub fn segment(
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
     let label = label.into_reactive();
-    let label_text = label.clone();
     let selected = selected.into_reactive();
     let state = selected.clone();
     let bg = selected.clone();
@@ -390,7 +383,6 @@ pub fn segment(
     view()
         .ripple(press_ripple())
         .role(AccessibilityRole::Tab)
-        .label(label)
         .accessibility_state(move || AccessibilityState {
             selected: state.get(),
             ..AccessibilityState::default()
@@ -415,7 +407,7 @@ pub fn segment(
                 .outline_offset(px(1.0))
         })
         .child(
-            text(label_text)
+            text(label)
                 .text_size(px(type_size::SMALL))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
